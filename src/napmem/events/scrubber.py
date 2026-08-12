@@ -1,0 +1,94 @@
+"""Basic regex secret scrubber.
+
+Decided scope (see the Phase 1 plan): basic pattern-based scrubbing now,
+applied to every string field in an event's ``payload`` and to
+``large_payload`` bytes *before either touches disk* (segment or artifact
+store). Full classification/redaction is Phase 3's job (the dataset
+compiler); this is cheap, local insurance for local-first capture that will
+eventually get synchronized off the device.
+
+Matches are replaced with a fixed ``[REDACTED:<pattern-name>]`` marker.
+Every redaction is itself logged (pattern name + event_id only -- never the
+matched text) via :func:`napmem.config.append_capture_log`, so scrubbing
+activity is auditable without the audit log itself becoming a secret leak.
+"""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+from typing import Any
+
+from napmem.config import append_capture_log
+
+# Each pattern is (name, compiled regex). Order matters only for overlapping
+# matches within a single string, which `re.sub` resolves left-to-right.
+_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    ("aws_access_key_id", re.compile(r"\b(AKIA|ASIA)[0-9A-Z]{16}\b")),
+    (
+        "aws_secret_access_key",
+        re.compile(r"(?<![A-Za-z0-9/+=])[A-Za-z0-9/+=]{40}(?![A-Za-z0-9/+=])"),
+    ),
+    ("openai_style_secret_key", re.compile(r"\bsk-[A-Za-z0-9]{16,}\b")),
+    ("github_token", re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b")),
+    (
+        "bearer_token",
+        re.compile(r"\bBearer\s+[A-Za-z0-9\-._~+/]{16,}=*", re.IGNORECASE),
+    ),
+    (
+        "pem_private_key_block",
+        re.compile(
+            r"-----BEGIN (?:RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----"
+            r".*?"
+            r"-----END (?:RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----",
+            re.DOTALL,
+        ),
+    ),
+]
+
+
+def _redact_string(text: str, event_id: str, home: Path | None) -> str:
+    for name, pattern in _PATTERNS:
+        def _replace(match: re.Match[str], _name: str = name) -> str:
+            append_capture_log(
+                {"type": "redaction", "pattern": _name, "event_id": event_id},
+                home=home,
+            )
+            return f"[REDACTED:{_name}]"
+
+        text = pattern.sub(_replace, text)
+    return text
+
+
+def scrub_value(value: Any, event_id: str, home: Path | None = None) -> Any:
+    """Recursively scrub string fields inside dicts/lists/tuples; pass everything else through."""
+    if isinstance(value, str):
+        return _redact_string(value, event_id, home)
+    if isinstance(value, dict):
+        return {k: scrub_value(v, event_id, home) for k, v in value.items()}
+    if isinstance(value, list):
+        return [scrub_value(v, event_id, home) for v in value]
+    if isinstance(value, tuple):
+        return tuple(scrub_value(v, event_id, home) for v in value)
+    return value
+
+
+def scrub_payload(payload: dict[str, Any], event_id: str, home: Path | None = None) -> dict[str, Any]:
+    """Scrub every string field in an event payload dict."""
+    return scrub_value(payload, event_id, home)
+
+
+def scrub_bytes(data: bytes, event_id: str, home: Path | None = None) -> bytes:
+    """Scrub a large_payload's bytes, if it decodes as UTF-8 text.
+
+    Binary payloads (e.g. images) can't be safely scanned for text patterns
+    without risking corruption, so non-UTF-8 bytes are passed through
+    unscrubbed. This mirrors the Phase 1 scope decision: basic insurance for
+    the common case (patches, command output, logs), not a general-purpose
+    binary redactor.
+    """
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return data
+    return _redact_string(text, event_id, home).encode("utf-8")

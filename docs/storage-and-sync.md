@@ -1,0 +1,123 @@
+# Storage and sync
+
+Phase 1 ships storage only -- everything below lives under a local root
+directory (no network I/O anywhere in this codebase yet). It is,
+deliberately, laid out exactly as AGENTS.md's Phase 2 object-store key
+layout, rooted locally, so that Phase 2 sync becomes "read these
+directories and upload them," not a rewrite.
+
+## Root directory
+
+`~/.napmem` by default; override with `NAPMEM_HOME` (see
+`src/napmem/config.py`). Tests always use an isolated `NAPMEM_HOME` (see
+`tests/conftest.py`) so nothing ever touches a real `~/.napmem`.
+
+```
+~/.napmem/
+  device.json                                                       # 0600
+  events/v1/{device_id}/{yyyy}/{mm}/{dd}/{segment_id}.jsonl.part    # active segment
+  events/v1/{device_id}/{yyyy}/{mm}/{dd}/{segment_id}.jsonl.zst     # closed, immutable
+  events/v1/{device_id}/.write.lock
+  seq/{device_id}.state
+  artifacts/v1/{sha256[:2]}/{sha256}
+  capture.errors.log
+```
+
+## Device identity (`device.json`)
+
+Created on first run: `0700` directory, `0600` file, atomic tmp-then-rename
+write. `device_id` is a plain random `uuid4()` -- deliberately **not**
+derived from hostname, username, MAC address, or any other
+sensitive/mutable machine attribute, per AGENTS.md. No ordering guarantees
+are needed from it; that's what `seq` is for.
+
+## Per-device sequence (`seq/{device_id}.state`)
+
+A single fixed-width 20-digit zero-padded ASCII counter. Fixed width means
+every update is an in-place `seek(0)` + write of the same byte count -- the
+file's length never changes, so a crash mid-write can never leave a
+truncated, ambiguous value on disk.
+
+**Durability protocol**: the incremented value is fsync'd *before*
+`next()` returns it. A crash between "value durable on disk" and "value
+used for an event" can therefore produce a **gap** (a sequence number that
+was persisted but never attached to an event) but never a **duplicate** or
+a **regression**. This is a deliberate, documented tradeoff -- see
+`tests/integration/test_crash_recovery.py` for the scenario proven end to
+end. A corrupted/non-numeric state file raises `SequenceCorruptionError`
+loudly; it is never silently treated as zero (which would produce
+duplicate sequence numbers for already-recorded events).
+
+## Write locking (`events/v1/{device_id}/.write.lock`)
+
+A single `flock`-based advisory lock per device, held for exactly
+"allocate the next sequence number and append the resulting line to the
+active segment" as one critical section -- the same pattern OpenHands's
+own `EventLog` uses (confirmed in the PoC this plan is based on).
+
+## Event segments (`events/v1/{device_id}/{yyyy}/{mm}/{dd}/`)
+
+- **Active**: `{segment_id}.jsonl.part`, one JSON-encoded `EventEnvelope`
+  per line, `segment_id` a ULID (so the filename itself is
+  chronologically sortable). Dated by the local day it was opened in.
+- **Rotation** triggers (checked before every append): size (default
+  16 MB), age (default 1 hour, measured from the ULID's embedded
+  timestamp), or a local-midnight day-boundary crossing -- segments never
+  straddle a date bucket.
+- **Finalization**: compress the `.part` with zstandard into
+  `{segment_id}.jsonl.zst.tmp`, fsync, atomically rename to
+  `{segment_id}.jsonl.zst`, then remove the `.part`. Once a segment is
+  `.zst`, it is never touched again -- immutable, matching AGENTS.md's "no
+  overwrite of an object with different bytes."
+- **Crash recovery on open**: if a resumed `.part` has a truncated
+  trailing line (a partial write from an unclean shutdown), that line is
+  dropped -- corrupted bytes are never reinterpreted as data
+  (`_fix_truncated_tail` in `store/segment_store.py`, itself using
+  tmp-then-rename so the fix can't itself leave a half-written file).
+  `recover_orphaned_segments()` additionally sweeps a device's whole tree
+  for stale `.part` files an unclean shutdown left behind (e.g. from a
+  previous day) and finalizes them; this runs automatically at
+  `EventRecorder` startup and explicitly via `napmem doctor`.
+
+## Artifact store (`artifacts/v1/{sha256[:2]}/{sha256}`)
+
+Content-addressed, sha256-sharded (2-char prefix directory, matching
+AGENTS.md's Phase 2 layout). `put(data, content_type) -> ArtifactRef` is
+idempotent: if the target path already exists, the write is a no-op (the
+content is provably identical, by construction of the path); otherwise
+it's written to a temp file and atomically renamed into place, so a reader
+can never observe a partial artifact. `get(sha256, verify=True)`
+recomputes the hash on read and raises `ArtifactCorruptionError` on
+mismatch.
+
+Patch diffs, command stdout/stderr, system prompts, and raw tool results
+always go through here rather than being inlined in an event's `payload`,
+even when small -- see `docs/event-schema.md` for why.
+
+## Operational log (`capture.errors.log`)
+
+A shared, best-effort, append-only JSON-lines log for two kinds of
+non-fatal capture-subsystem activity:
+
+- `{"type": "capture_failure", "event_type": ..., "exception_type": ..., "exception_message": ...}`
+  -- a swallowed exception from `EventRecorder.record()`'s fail-open path.
+  Never contains payload content.
+- `{"type": "redaction", "pattern": ..., "event_id": ...}` -- an audit
+  trail entry for the secret scrubber (`docs/privacy.md`). Never contains
+  the matched text itself.
+
+Appending to this log itself never raises -- a logging failure must not
+compound a capture failure (`napmem.config.append_capture_log`).
+
+## What Phase 2 adds on top of this (not implemented yet)
+
+Per AGENTS.md's "Immutable synchronization" requirements: each device
+periodically uploads its closed `.zst` segments and referenced artifacts to
+an S3-compatible object store behind a narrow storage-abstraction
+interface; idempotent upload; content hashes verified before events are
+marked durable; safe retry after interruption; no overwrite of an object
+with different bytes; local retention until remote durability is
+confirmed; deterministic union/dedup by `event_id` and content hash;
+observable sync state/errors; and the ability to rebuild indexes/datasets
+from durable raw objects alone. None of that exists in this codebase yet
+-- Phase 1 is local-only by design.

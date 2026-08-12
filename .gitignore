@@ -1,0 +1,13 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# uv / venv
+.venv/
+
+# napmem runtime data (should never live in the repo; default root is ~/.napmem)
+/.napmem/

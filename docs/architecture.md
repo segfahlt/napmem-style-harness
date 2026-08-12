@@ -1,0 +1,144 @@
+# Architecture
+
+Phase 1 scope: a **capture-only daily driver**. This document covers the
+system as it exists today; see `Agents.md` for the full multi-phase mission
+and `docs/adr/0001-harness-selection.md` for why OpenHands is the first
+delivery vehicle. A second, parallel layer sits on top of this one:
+`docs/episode-architecture.md` covers episode assembly and the derived-data
+tree (episodes/nodes/relationships) built from these raw events without
+changing anything described below.
+
+## The one seam that matters: harness-agnostic capture
+
+ADR 0001's framing: the coding-agent harness (OpenHands today; opencode in
+Phase 2; OpenClaw as an additional capture channel in Phase 3) is a
+*delivery vehicle* for the capture/memory/dataset system, not the product
+itself. Concretely, that means napmem is built around one seam:
+
+```
+ harness-native events                napmem-native events
+┌─────────────────────┐   thin per-  ┌──────────────────────┐
+│ OpenHands: Conversation│  harness   │  EventEnvelope        │
+│  callbacks=[...]      │─ adapter ─▶│  (one canonical schema)│
+│ (Phase 2: opencode's   │            │                        │
+│  event/hook system)    │            └──────────┬─────────────┘
+└─────────────────────┘                          │
+                                                   ▼
+                                    EventRecorder.record(...)
+                                    (fail-open, single write path)
+                                                   │
+                                    ┌──────────────┴──────────────┐
+                                    ▼                              ▼
+                          SegmentStore                    ArtifactStore
+                    (append-only JSONL,              (content-addressed,
+                     rotate + compress)                sha256-sharded)
+```
+
+Everything left of the adapter boundary is harness-specific
+(`src/napmem/adapters/openhands.py` is the *only* OpenHands-specific file
+in the codebase). Everything right of it is harness-agnostic and does not
+change when Phase 2 adds opencode.
+
+## Module map
+
+```
+src/napmem/
+  config.py        napmem_home() resolution (NAPMEM_HOME override), shared paths
+  device.py         persistent device_id (plain uuid4, not machine-derived)
+  sequence.py       per-device monotonic seq counter (fixed-width, fsync'd)
+  locking.py        flock-based device_lock() critical section
+  events/
+    envelope.py      EventEnvelope, EventType, classification/eligibility enums
+    hashing.py        the integrity-hash recipe (see docs/event-schema.md)
+    scrubber.py        basic regex secret scrubber, applied before anything hits disk
+  artifacts/store.py  content-addressed artifact store (sha256-sharded)
+  store/segment_store.py  append-only JSONL segments: rotation, crash recovery
+  recorder.py           EventRecorder -- the single fail-open write path
+  annotations.py        accept/reject/edit/correct/rate -- new events, never mutation
+  adapters/
+    base.py              shared, harness-agnostic adapter helpers
+    openhands.py          the only OpenHands-specific file
+  query.py               read-side raw-event scanning helpers (no index; see below)
+  derived/                episode/node/relationship layer -- see docs/episode-architecture.md
+    record.py              DerivedRecord: the derived-layer's frozen, hashed envelope
+    recorder.py             fail-loud writer (record_episode/record_node/record_relationship)
+    assembler.py             default one-session-to-one-episode heuristic
+    store.py, query.py       storage/read-side helpers, mirroring events/ and query.py
+  cli/main.py            `napmem` Typer CLI
+```
+
+## Data flow: a captured OpenHands session
+
+1. `napmem demo-openhands` (or any future daily-driver wrapper) builds an
+   OpenHands `Agent`/`LLM` and calls
+   `napmem.adapters.openhands.captured_conversation(...)`.
+2. That context manager constructs an `EventRecorder` for the session (or,
+   if `incognito=True`, one whose `record()` is an unconditional no-op),
+   wraps it in `OpenHandsCaptureCallback`, and passes the callback into a
+   real `Conversation(callbacks=[callback])`.
+3. OpenHands invokes the callback **synchronously**, once per native event,
+   inside its own agent loop (confirmed in the PoC this plan is based on:
+   `Conversation(callbacks=[...])` accepts `Callable[[Event], None]`).
+4. The callback's dispatch table (keyed on `type(event).__name__`) maps
+   each native event onto zero, one, or two `EventType`s (e.g. an
+   `ActionEvent` on the file-editor tool produces both `tool.invoked` and
+   `patch.proposed`) and calls `recorder.record(...)` for each.
+5. `EventRecorder.record()`:
+   - scrubs known secret patterns out of the payload and any large content
+     (`events/scrubber.py`),
+   - stores large content (diffs, command output, system prompts) in the
+     artifact store, keeping `payload` small,
+   - under a single `device_lock()` critical section: allocates the next
+     per-device `seq`, builds the frozen, hashed `EventEnvelope`, and
+     appends it as one JSON line to the active segment,
+   - and swallows **any** exception along the way, logging it (never
+     payload content) to `capture.errors.log` -- a capture bug must never
+     abort the user's live session (see `recorder.py`'s module docstring).
+6. OpenHands emits no native session-end signal, so `session.started` /
+   `session.ended` are driven explicitly by `captured_conversation`'s
+   `with` block, including on the exception path (`session.ended` with
+   `status="error:<ExceptionType>"` before the exception re-raises).
+
+## Local-first, fail-open, incognito-capable
+
+Three properties run through the whole design, per AGENTS.md:
+
+- **Local-first**: every event is written to `~/.napmem` before anything
+  else happens. There is no network dependency in Phase 1 at all (sync is
+  Phase 2).
+- **Fail-open for capture**: a broken disk, a corrupted sequence file, or
+  any other internal capture failure must never abort or corrupt the
+  user's live session -- see `recorder.py`. This is explicitly *not* the
+  behavior of `annotations.annotate()`, which is a direct, interactive CLI
+  action the user is waiting on and should see failures for (also, per
+  AGENTS.md: "Capture failures must fail closed for remote upload and
+  training eligibility" -- silently swallowing an annotation write would
+  violate that for a signal a human explicitly asked to be durable).
+- **Incognito**: `EventRecorder(incognito=True)` never constructs a
+  `SegmentStore`, `DeviceSequence`, or `ArtifactStore`, and `record()`
+  short-circuits to `None` before touching any of them. Zero bytes are
+  written under `events/` or `artifacts/` -- verified in
+  `tests/integration/test_incognito.py` via before/after directory
+  snapshot diffing. `device.json` is the one exception (see
+  `docs/privacy.md`).
+
+## No local index database (yet)
+
+`napmem sessions list/show` and `napmem export` do a direct scan of
+`.part`/`.zst` segment files -- there is no SQLite (or other) index in
+Phase 1. This is a deliberate simplification for personal-scale capture
+volume; revisit only if it proves too slow in practice (see the plan's
+"Decided items"). The derived-data layer (`docs/episode-architecture.md`)
+makes the same choice for the same reason: `napmem.derived.query` scans
+`derived/v1` directly rather than maintaining an index.
+
+## What's explicitly out of scope for Phase 1
+
+- Multi-machine sync / object storage upload (Phase 2).
+- A local index database.
+- Full classification/redaction (Phase 3's dataset compiler) -- Phase 1
+  ships only the basic regex scrubber described in `docs/privacy.md`.
+- Any daily-driver wrapper beyond `demo-openhands`, which is deliberately
+  a thin verification-only demo of the capture plumbing, not a full
+  interactive coding assistant CLI.
+- Training, evaluation, dataset compilation.

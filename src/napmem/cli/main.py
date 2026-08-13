@@ -13,6 +13,8 @@ from __future__ import annotations
 import base64
 import json
 import os
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -805,9 +807,38 @@ def demo_openhands(
 _CHAT_HELP_TEXT = """\
 /profile <name>  switch the active model/provider mid-session
 /profiles        list saved profiles
+/mcp             list registered MCP servers (and whether each is enabled)
+!<command>       run <command> in the session workspace on the host (e.g. !ls)
 /help            show this text
 exit | quit      end the session (Ctrl-D/Ctrl-C also work)\
 """
+
+
+def _run_host_command(command: str, cwd: Path) -> None:
+    """Run ``!command`` from a chat session in the session's workspace.
+
+    This is a host-side convenience for the user (peeking at files, git
+    status, grep, watching a log), deliberately *not* routed through the agent
+    or the napmem capture stream -- it's the operator inspecting their own
+    machine, not an agent action. Output goes straight to the terminal.
+    """
+    if not command.strip():
+        print("(empty command)")
+        return
+    proc = subprocess.run(
+        command,
+        shell=True,
+        cwd=cwd,
+        executable=os.environ.get("SHELL") or "/bin/sh",
+        text=True,
+        capture_output=True,
+    )
+    if proc.stdout:
+        print(proc.stdout, end="" if proc.stdout.endswith("\n") else "\n")
+    if proc.stderr:
+        print(proc.stderr, end="" if proc.stderr.endswith("\n") else "\n", file=sys.stderr)
+    if proc.returncode != 0:
+        print(f"(!) exit status {proc.returncode}")
 
 
 @app.command("chat")
@@ -978,6 +1009,18 @@ def chat(
                     marker = " (default)" if row["is_default"] else ""
                     prompt_note = "  [custom system prompt]" if row["system_prompt_source"] else ""
                     typer.echo(f"  {row['name']}  {row['model']}  provider={row['provider']}{marker}{prompt_note}")
+                continue
+            if stripped == "/mcp":
+                rows = mcp_mod.list_servers(home)
+                if not rows:
+                    typer.echo("no MCP servers registered -- `napmem mcp add <name> --command ...`")
+                else:
+                    for row in rows:
+                        tag = "(disabled)" if not row["enabled"] else ""
+                        typer.echo(f"  {row['name']}  {row['label']}  {tag}".rstrip())
+                continue
+            if stripped.startswith("!"):
+                _run_host_command(stripped[1:].lstrip(), cwd=workdir)
                 continue
             if stripped.startswith("/profile "):
                 name = stripped[len("/profile ") :].strip()

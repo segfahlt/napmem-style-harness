@@ -467,3 +467,67 @@ def test_chat_resume_reuses_stored_identity(napmem_home: Path, monkeypatch) -> N
     assert kwargs_seen.get("workspace") == str(workspace)
     assert kwargs_seen.get("persistence_dir") == str(persistence_base)
     assert "[resumed session]" in res.output
+
+
+# --------------------------------------------------------------------------
+# chat in-session commands: /mcp list and !<shell escape>
+# --------------------------------------------------------------------------
+
+
+def _drive_chat_loop(napmem_home: Path, monkeypatch, scripted_inputs: list[str]):
+    """Run chat with a faked input stream and faked conversation/no-extract.
+
+    Returns the CliRunner result so assertions can check captured output.
+    """
+    import builtins
+
+    fake = iter(scripted_inputs)
+    monkeypatch.setattr(builtins, "input", lambda prompt="": next(fake))
+
+    class FakeSessionContext:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            class _S:
+                session_id = "chat-loop-session"
+                conversation = _FakeConversation()
+            return _S()
+
+        def __exit__(self, *exc):
+            return False
+
+    monkeypatch.setattr("napmem.cli.main._build_openhands_agent", lambda resolved: object())
+    monkeypatch.setattr("napmem.adapters.openhands.captured_conversation", FakeSessionContext)
+    monkeypatch.setattr(
+        "napmem.cli.main.assemble_episode_from_session", lambda *a, **k: (_ for _ in ()).throw(ValueError("boom"))
+    )
+    return runner.invoke(
+        cli_main.app,
+        ["chat", "--incognito", "--no-extract", "--model", "deepseek/deepseek-chat"],
+    )
+
+
+def test_chat_slash_mcp_lists_registered_servers(napmem_home: Path, monkeypatch) -> None:
+    cli_main.mcp_mod.add_server("fs", command="npx", args=["server-fs"], home=napmem_home)
+
+    res = _drive_chat_loop(napmem_home, monkeypatch, ["/mcp", "exit"])
+    assert res.exit_code == 0, res.output
+    assert "fs" in res.output
+    assert "stdio" in res.output
+
+
+def test_chat_slash_mcp_empty_state(napmem_home: Path, monkeypatch) -> None:
+    res = _drive_chat_loop(napmem_home, monkeypatch, ["/mcp", "exit"])
+    assert "no MCP servers registered" in res.output
+
+
+def test_chat_bang_runs_host_command_in_workspace(napmem_home: Path, monkeypatch) -> None:
+    res = _drive_chat_loop(napmem_home, monkeypatch, ["!echo hello-from-workspace", "/mcp", "exit"])
+    assert res.exit_code == 0, res.output
+    assert "hello-from-workspace" in res.output
+
+
+def test_chat_bang_reports_nonzero_exit(napmem_home: Path, monkeypatch) -> None:
+    res = _drive_chat_loop(napmem_home, monkeypatch, ["!exit 3", "exit"])
+    assert "exit status 3" in res.output

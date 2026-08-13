@@ -39,5 +39,12 @@ Repo root (dev machine): `/home/segfahlt/development/napmem-style-harness`
 - Test seam: `pytest.importorskip("openhands.sdk")`, then
   `from openhands.sdk.mcp.config import MCPServer`.
 
+## chat in-session commands (src/napmem/cli/main.py chat loop)
+- `/profile <name>` / `/profiles` / `/mcp` / `/help` — napmem-handled, never sent to
+  the agent.
+- `!<command>` — host-shell escape (run in `workdir`), uses the user's `$SHELL` via
+  `subprocess.run(shell=True)`. Deliberately NOT captured as napmem events.
+- Anything else (non-`/`, non-`!`) is sent to the agent via `conversation.send_message`.
+
 ## Test run
-`uv run pytest -q` (or `.venv/bin/python -m pytest -q`). Full suite green (180 tests).
+`uv run pytest -q` (or `.venv/bin/python -m pytest -q`). Full suite green.

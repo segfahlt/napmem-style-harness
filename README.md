@@ -73,6 +73,17 @@ assembled episode 01H... from 8 event(s)
 extracted 3 node(s), 2 relationship(s)
 ```
 
+In-session commands let you inspect things without leaving the session:
+
+- `/profile <name>` / `/profiles` -- switch or list model profiles
+- `/mcp` -- list registered MCP servers without leaving chat
+- `!<command>` -- run a shell command in the session's workspace on the host
+  (e.g. `!ls`, `!git status`, `!grep ...`); handy for peeking at the same
+  files the agent sees. Output goes straight to your terminal and is *not*
+  captured as napmem events (it's you inspecting your own machine, not an
+  agent action).
+- `/help` -- full list
+
 ```bash
 uv run napmem episodes show   # defaults to the episode chat just produced
 ```

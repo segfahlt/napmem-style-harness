@@ -21,7 +21,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
-from napmem.config import device_file, napmem_home
+from napmem.config import atomic_write_json, device_file, napmem_home
 
 _DIR_MODE = 0o700
 _FILE_MODE = 0o600
@@ -31,24 +31,6 @@ _FILE_MODE = 0o600
 class DeviceIdentity:
     device_id: str
     created_at: str
-
-
-def _atomic_write_json(path: Path, data: dict, mode: int) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    os.chmod(path.parent, _DIR_MODE)
-    tmp_path = path.with_name(f".{path.name}.tmp-{os.getpid()}")
-    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
-    try:
-        with os.fdopen(fd, "w") as f:
-            json.dump(data, f, indent=2, sort_keys=True)
-            f.write("\n")
-            f.flush()
-            os.fsync(f.fileno())
-        os.chmod(tmp_path, mode)
-        os.replace(tmp_path, path)
-    except BaseException:
-        tmp_path.unlink(missing_ok=True)
-        raise
 
 
 def get_or_create_device_identity(home: Path | None = None) -> DeviceIdentity:
@@ -73,7 +55,7 @@ def get_or_create_device_identity(home: Path | None = None) -> DeviceIdentity:
         device_id=str(uuid.uuid4()),
         created_at=datetime.now(timezone.utc).isoformat(),
     )
-    _atomic_write_json(
+    atomic_write_json(
         path,
         {"device_id": identity.device_id, "created_at": identity.created_at},
         _FILE_MODE,

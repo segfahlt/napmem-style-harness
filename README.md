@@ -26,29 +26,116 @@ conversation, install the optional extra:
 uv sync --extra openhands
 ```
 
+Every command below is shown as `uv run napmem ...`, which activates the
+project's virtualenv for that one command. If you'd rather not type `uv run`
+every time, activate it once per shell instead and drop the prefix:
+
+```bash
+source .venv/bin/activate
+napmem sessions list   # etc.
+```
+
 ## Quickstart
 
 All runtime data (device identity, event segments, artifacts, error log)
 lives under `~/.napmem` by default. Override with `NAPMEM_HOME` -- useful
-for isolated tests/demos:
+for isolated tests/demos (only lasts for that one shell session):
 
 ```bash
 export NAPMEM_HOME=$(mktemp -d)
 ```
 
-Run a single-turn, fully-captured OpenHands conversation (requires the
-`openhands` extra and a model API key -- see `--help` for provider/API-key
-options):
+**One-time setup** -- save a named model profile so you never have to type
+`--model`/`--provider` again:
 
 ```bash
-uv run napmem demo-openhands --model deepseek/deepseek-chat --provider deepseek "Say hello"
+uv run napmem profile save mine --model deepseek/deepseek-chat
+uv run napmem profile use mine
 ```
 
-Inspect what got captured:
+**Then just chat.** `chat` is the actual daily-driver: a real, multi-turn
+interactive session, fully captured, that automatically turns itself into
+an episode (and runs model-based extraction against it) the moment you end
+it -- nothing further to run by hand. Type `exit`/`quit` or press Ctrl-D to
+end the session; `/profile <name>` switches models mid-conversation,
+`/profiles` lists saved ones, `/help` lists in-session commands:
+
+```bash
+uv run napmem chat
+```
+
+```
+workspace=/tmp/napmem-chat-xxxx  model=deepseek/deepseek-chat  (type 'exit'/Ctrl-D to end, '/help' for in-session commands)
+> ...have your conversation...
+> exit
+done. workspace=/tmp/napmem-chat-xxxx
+assembled episode 01H... from 8 event(s)
+extracted 3 node(s), 2 relationship(s)
+```
+
+```bash
+uv run napmem episodes show   # defaults to the episode chat just produced
+```
+
+Pass `--no-extract` to still auto-assemble but skip the extraction step
+(no API call spent); `--incognito` skips both entirely (nothing was
+captured to act on).
+
+### Resuming a dropped session
+
+Every `chat` session records its OpenHands conversation identity (OpenHands
+persists its own event tree under `NAPMEM_HOME/openhands_state`, separately
+from napmem's raw capture). That means if you get dropped mid-session, you
+can pick the thread right back up -- same working directory, same file
+state, same conversation history for the model -- and capture keeps
+appending to the *same* napmem session, so final assembly is one episode:
+
+```bash
+uv run napmem sessions list                      # find the [resume] session_id
+uv run napmem chat --resume <session_id>
+```
+
+Model/provider on the resume line can differ from the original run (only
+the tool set must match OpenHands' persisted tree); omit them to continue
+with whatever the original profile resolved to.
+
+### Attaching MCP servers
+
+Register MCP servers once -- OpenHands turns each enabled one into agent
+tools on every `chat`/`demo-openhands` run, and reconnects the same servers
+on a resumed session:
+
+```bash
+# stdio server
+uv run napmem mcp add time --command npx --arg @modelcontextprotocol/server-time
+
+# remote (streamable-http) server
+uv run napmem mcp add search --url https://mcp.example.com/mcp --transport http
+
+uv run napmem mcp list       # see what's registered
+uv run napmem mcp remove time
+```
+
+Server config (including any `--env`/`--header` credentials) lives at
+`NAPMEM_HOME/mcp.json`, written `0600`. Use `--disabled` to keep a server
+configured without connecting it.
+
+### Under the hood / more control
+
+Everything `chat` does automatically is also available as separate,
+explicit commands, if you want to drive a specific step yourself:
 
 ```bash
 uv run napmem sessions list
 uv run napmem sessions show <session_id>
+
+uv run napmem episodes assemble <session_id>
+uv run napmem episodes extract [<episode_id>] --dry-run   # preview, nothing written
+uv run napmem episodes extract [<episode_id>]              # both default to the latest
+
+uv run napmem nodes add --episode <episode_id> --type constraint --content "must be idempotent"
+uv run napmem relate <from_id> <to_id> --type satisfies --reason "..."
+uv run napmem episodes show [<episode_id>]
 ```
 
 Explicitly annotate a captured event (accept/reject/edit/correct/rate --
@@ -58,19 +145,6 @@ edits):
 ```bash
 uv run napmem accept <event_id> --note "used as-is"
 uv run napmem rate <event_id> --score 5
-```
-
-Assemble a session's raw events into an episode, then record structured
-nodes and typed relationships on top of it (see
-`docs/episode-architecture.md` -- these are a separate, regenerable derived
-layer; raw capture above is never touched by any of this):
-
-```bash
-uv run napmem episodes assemble <session_id>
-uv run napmem nodes add --episode <episode_id> --type constraint --content "must be idempotent"
-uv run napmem nodes add --episode <episode_id> --type decision --content "inspect output instead of a marker file"
-uv run napmem relate <decision_node_id> <constraint_node_id> --type satisfies --reason "no marker file created"
-uv run napmem episodes show <episode_id>
 ```
 
 Export a session as a portable, self-contained JSONL bundle:
@@ -84,11 +158,19 @@ still written -- see `docs/privacy.md` for why -- but nothing under
 `events/` or `artifacts/` is touched):
 
 ```bash
-uv run napmem demo-openhands --model deepseek/deepseek-chat --incognito "..."
+uv run napmem chat --incognito
+```
+
+`demo-openhands` is a thin, single-turn, verification-only demo of the
+capture plumbing (not something you'd actually use day to day -- that's
+`chat`):
+
+```bash
+uv run napmem demo-openhands --profile-name mine "Say hello"
 ```
 
 Check the health of local capture state (recovers any segments left behind
-by an unclean shutdown):
+by an unclean shutdown, for both the raw and derived trees):
 
 ```bash
 uv run napmem doctor

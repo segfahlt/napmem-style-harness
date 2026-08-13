@@ -14,6 +14,7 @@ extra isn't installed.
 
 from __future__ import annotations
 
+import uuid
 from pathlib import Path
 
 import pytest
@@ -22,7 +23,16 @@ openhands_sdk = pytest.importorskip("openhands.sdk")
 
 from napmem.events.envelope import EventType  # noqa: E402
 from napmem.recorder import EventRecorder  # noqa: E402
-from napmem.adapters.openhands import OpenHandsCaptureCallback  # noqa: E402
+from napmem.adapters.openhands import (  # noqa: E402
+    OpenHandsCaptureCallback,
+    TerminalEchoCallback,
+    captured_conversation,
+)
+from napmem.cli import main as cli_main  # noqa: E402
+from napmem.session_registry import record_session as record_resumable_session  # noqa: E402
+from typer.testing import CliRunner  # noqa: E402
+
+runner = CliRunner()
 
 
 def _load_fixture_events(fixtures_dir: Path) -> list:
@@ -187,3 +197,273 @@ def test_unmapped_event_kind_is_not_silently_dropped_but_logged(
 
     assert list(_iter_all_events(napmem_home)) == []
     assert any("unmapped" in rec.message for rec in caplog.records)
+
+
+# --------------------------------------------------------------------------
+# TerminalEchoCallback: printing only, never touches capture/disk
+# --------------------------------------------------------------------------
+
+
+def test_terminal_echo_prints_assistant_message_and_skips_user(fixtures_dir: Path, capsys):
+    events = _load_fixture_events(fixtures_dir)
+    echo = TerminalEchoCallback()
+    for ev in events:
+        echo(ev)
+
+    out = capsys.readouterr().out
+    # The one MessageEvent in this fixture set is the user's -- must not be echoed.
+    message_events = [e for e in events if type(e).__name__ == "MessageEvent"]
+    assert len(message_events) == 1
+    assert getattr(message_events[0], "source", None) == "user"
+    assert "assistant:" not in out
+
+
+class _FakeContent:
+    type = "text"
+
+    def __init__(self, text):
+        self.text = text
+
+
+class _FakeLLMMessage:
+    def __init__(self, text):
+        self.content = [_FakeContent(text)]
+
+    def model_dump(self, mode="json"):
+        return {"content": [{"type": "text", "text": c.text} for c in self.content]}
+
+
+class _FakeAssistantMessageEventImpl:
+    # The real SDK's MessageEvent.source for the model's own turn is
+    # "agent", not "assistant" -- confirmed against a live captured
+    # session's message.assistant payload ({"source": "agent"}).
+    source = "agent"
+
+    def __init__(self, text):
+        self.llm_message = _FakeLLMMessage(text)
+
+
+# Dispatch keys off type(event).__name__, so this must be literally named
+# "MessageEvent" -- same convention as _FakeUserRejectObservation above.
+_FakeAssistantMessageEvent = type("MessageEvent", (_FakeAssistantMessageEventImpl,), {})
+
+
+def test_terminal_echo_prints_assistant_text_for_assistant_message():
+    echo = TerminalEchoCallback()
+    import io
+    import contextlib
+
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        echo(_FakeAssistantMessageEvent("here is my plan"))
+
+    assert "assistant: here is my plan" in buf.getvalue()
+
+
+def test_terminal_echo_prints_tool_invocation(fixtures_dir: Path, capsys):
+    events = _load_fixture_events(fixtures_dir)
+    echo = TerminalEchoCallback()
+    for ev in events:
+        echo(ev)
+
+    out = capsys.readouterr().out
+    action_events = [e for e in events if type(e).__name__ == "ActionEvent"]
+    assert len(action_events) == 1
+    tool_name = getattr(action_events[0], "tool_name", None)
+    assert f"[tool] {tool_name}" in out
+
+
+class _FakeErrorObservationEventImpl:
+    tool_name = "terminal"
+    observation = {"is_error": True}
+
+
+_FakeErrorObservationEvent = type("ObservationEvent", (_FakeErrorObservationEventImpl,), {})
+
+
+def test_terminal_echo_prints_tool_failure_when_is_error():
+    echo = TerminalEchoCallback()
+    import io
+    import contextlib
+
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        echo(_FakeErrorObservationEvent())
+
+    assert "terminal failed" in buf.getvalue()
+
+
+def test_terminal_echo_prints_rejection(capsys):
+    fake = _FakeUserRejectObservation(tool_name="terminal")
+    echo = TerminalEchoCallback()
+    echo(fake)
+    out = capsys.readouterr().out
+    assert "rejected" in out
+    assert "user said no" in out
+
+
+def test_terminal_echo_prints_agent_error(capsys):
+    fake = _FakeAgentErrorEvent(tool_name="terminal")
+    echo = TerminalEchoCallback()
+    echo(fake)
+    out = capsys.readouterr().out
+    assert "[error]" in out
+    assert "boom" in out
+
+
+class _BrokenMessageEventImpl:
+    source = "agent"
+
+    @property
+    def llm_message(self):
+        raise RuntimeError("boom")
+
+
+_BrokenMessageEvent = type("MessageEvent", (_BrokenMessageEventImpl,), {})
+
+
+def test_terminal_echo_never_raises_on_handler_exception(caplog):
+    echo = TerminalEchoCallback()
+    with caplog.at_level("DEBUG", logger="napmem.adapters.openhands"):
+        echo(_BrokenMessageEvent())  # must not raise
+
+    assert any("failed to render" in rec.message for rec in caplog.records)
+
+
+# --------------------------------------------------------------------------
+# captured_conversation: conversation_id / session_id threading (resume)
+# --------------------------------------------------------------------------
+
+
+class _FakeState:
+    def __init__(self, conv_id: str) -> None:
+        self.id = conv_id
+
+
+class _FakeConversation:
+    def __init__(self, **kwargs) -> None:
+        self.state = _FakeState(kwargs.get("conversation_id") or "fresh-uuid")
+
+    def close(self) -> None:
+        pass
+
+
+def test_captured_conversation_threads_conversation_id_and_session_id(
+    monkeypatch, napmem_home: Path
+) -> None:
+    captured_kwargs: dict = {}
+
+    def fake_conversation(agent=None, workspace=None, **kwargs):
+        captured_kwargs.update(kwargs)
+        return _FakeConversation(**kwargs)
+
+    monkeypatch.setattr("openhands.sdk.Conversation", fake_conversation)
+
+    with captured_conversation(
+        agent=object(),
+        workspace="/tmp/ws",
+        home=napmem_home,
+        session_id="resumed-session",
+        conversation_id="11111111-2222-3333-4444-555555555555",
+    ) as session:
+        assert session.session_id == "resumed-session"
+
+    # OpenHands needs a uuid.UUID (it uses conversation_id.hex for the
+    # persistence dir), so the adapter converts the stored string.
+    assert captured_kwargs["conversation_id"] == uuid.UUID("11111111-2222-3333-4444-555555555555")
+
+
+def test_captured_conversation_without_conversation_id_leaves_openhands_to_mint(
+    monkeypatch, napmem_home: Path
+) -> None:
+    captured_kwargs: dict = {}
+
+    def fake_conversation(agent=None, workspace=None, **kwargs):
+        captured_kwargs.update(kwargs)
+        return _FakeConversation(**kwargs)
+
+    monkeypatch.setattr("openhands.sdk.Conversation", fake_conversation)
+
+    with captured_conversation(
+        agent=object(),
+        workspace="/tmp/ws",
+        home=napmem_home,
+    ) as session:
+        assert session.conversation.state.id == "fresh-uuid"
+
+    assert "conversation_id" not in captured_kwargs
+
+
+def test_captured_conversation_rejects_malformed_conversation_id(
+    monkeypatch, napmem_home: Path
+) -> None:
+    monkeypatch.setattr("openhands.sdk.Conversation", _FakeConversation)
+    with pytest.raises(ValueError):
+        with captured_conversation(
+            agent=object(),
+            workspace="/tmp/ws",
+            home=napmem_home,
+            conversation_id="not-a-uuid",
+        ):
+            pass
+
+
+# --------------------------------------------------------------------------
+# chat --resume: look up the stored session and thread resume metadata
+# --------------------------------------------------------------------------
+
+
+def test_chat_resume_unknown_session_errors(napmem_home: Path, monkeypatch) -> None:
+    monkeypatch.setattr("napmem.cli.main._build_openhands_agent", lambda resolved: object())
+    res = runner.invoke(
+        cli_main.app,
+        ["chat", "--resume", "does-not-exist", "--model", "deepseek/deepseek-chat"],
+    )
+    assert res.exit_code == 1
+    assert "no resumable session 'does-not-exist'" in res.output
+
+
+def test_chat_resume_reuses_stored_identity(napmem_home: Path, monkeypatch) -> None:
+    workspace = napmem_home / "ws"
+    workspace.mkdir(parents=True)
+    persistence_base = napmem_home / "state"
+    record_resumable_session(
+        "resumed-session",
+        openhands_conversation_id="11111111-2222-3333-4444-555555555555",
+        workspace=str(workspace),
+        persistence_dir=str(persistence_base),
+        home=napmem_home,
+    )
+
+    kwargs_seen: dict = {}
+
+    class FakeSessionContext:
+        def __enter__(self):
+            class _S:
+                session_id = "resumed-session"
+                conversation = _FakeConversation()
+            return _S()
+
+        def __exit__(self, *exc):
+            return False
+
+    def fake_captured_conversation(**kwargs):
+        kwargs_seen.update(kwargs)
+        return FakeSessionContext()
+
+    monkeypatch.setattr("napmem.adapters.openhands.captured_conversation", fake_captured_conversation)
+    monkeypatch.setattr("napmem.cli.main._build_openhands_agent", lambda resolved: object())
+    # Don't actually assemble/extract at the end.
+    monkeypatch.setattr(
+        "napmem.cli.main.assemble_episode_from_session", lambda *a, **k: (_ for _ in ()).throw(ValueError("boom"))
+    )
+
+    # Provide a model so resolution doesn't need a default profile.
+    res = runner.invoke(cli_main.app, ["chat", "--resume", "resumed-session", "--model", "deepseek/deepseek-chat"])
+    assert res.exit_code == 0, res.output
+
+    assert kwargs_seen.get("session_id") == "resumed-session"
+    assert kwargs_seen.get("conversation_id") == "11111111-2222-3333-4444-555555555555"
+    assert kwargs_seen.get("workspace") == str(workspace)
+    assert kwargs_seen.get("persistence_dir") == str(persistence_base)
+    assert "[resumed session]" in res.output

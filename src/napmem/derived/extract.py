@@ -1,0 +1,306 @@
+"""Model-based node/relationship extraction from an assembled episode.
+
+Turns an episode's raw events into proposed ``node``/``relationship``
+derived records (see ``docs/episode-architecture.md``) via a single LLM
+completion call, instead of requiring every element to be typed by hand via
+``napmem nodes add``/``napmem relate``. Written records carry
+``derivation_method="model"`` and ``derivation_tool=<model>`` provenance, so
+they can be reviewed and corrected exactly like any other derived data --
+this module never claims certainty, only proposes.
+
+Split into two steps on purpose:
+
+- :func:`propose_extraction` -- privacy gate, transcript building, the LLM
+  call, and strict parsing. Never touches disk.
+- :func:`write_extraction` -- turns an already-parsed :class:`ExtractionResult`
+  into real ``DerivedRecord``s via ``napmem.derived.recorder``.
+
+:func:`run_extraction` combines both, with the write step skipped when
+``dry_run=True``. The LLM call itself is a pluggable ``llm_complete``
+callable (``(system_prompt, transcript) -> raw response text``) so tests can
+exercise this whole pipeline against a stub, never a real API call -- the
+default implementation is the only thing that touches ``openhands.sdk``.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+from typing import Callable, Optional
+
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
+from napmem.artifacts.store import ArtifactStore
+from napmem.config import artifacts_root, napmem_home
+from napmem.derived.query import derived_by_id
+from napmem.derived.record import DerivedKind, DerivedRecord
+from napmem.derived.recorder import EndpointKind, record_node, record_relationship
+from napmem.events.envelope import DataClassification
+from napmem.query import events_by_id
+
+LLMCompleteFn = Callable[[str, str], str]
+
+_MAX_ARTIFACT_CHARS = 4000
+
+_BLOCKED_CLASSIFICATIONS = {DataClassification.SENSITIVE, DataClassification.EXCLUDED}
+
+_SYSTEM_PROMPT = """You are analyzing a transcript of a coding-agent session to extract \
+structured experience data.
+
+Read the transcript (raw events in order: messages, patch proposals, corrections, \
+tool/command outcomes -- each line starts with the event's id in brackets) and propose:
+
+1. "nodes": structured elements observed in the transcript. Each node has:
+   - "local_id": a short id you invent (e.g. "n0", "n1"), unique within your response
+   - "node_type": one of "objective", "constraint", "observation", "alternative", \
+"decision", "outcome"
+   - "text": a concise, grounded description (do not invent facts not present in the \
+transcript)
+   - "source_event_ids": the bracketed event ids this node is grounded in
+
+2. "relationships": typed edges between nodes or events. Each relationship has:
+   - "relationship_type": one of "supports", "contradicts", "causes", "depends_on", \
+"constrained_by", "satisfies", "violates", "corrects", "supersedes", "derived_from", \
+"alternative_to", "preferred_over", "resulted_in", "failed_because", "verified_by" \
+(or another short snake_case verb if none fit)
+   - "from_ref" / "to_ref": either a node's "local_id" from this response, or a raw \
+event id from the transcript
+   - "reason": brief justification, when observable in the transcript
+
+Only propose what is directly observable or clearly implied by the transcript. Do not \
+fabricate objectives, constraints, or alternatives that were never actually discussed. \
+If nothing meaningful can be extracted, return empty lists.
+
+Respond with ONLY a single JSON object of this exact shape, no prose, no markdown fences:
+{"nodes": [...], "relationships": [...]}
+"""
+
+
+class SensitiveEpisodeError(RuntimeError):
+    """Raised when extraction is attempted on a sensitive/excluded episode
+    without an explicit override -- sending content to an external LLM
+    provider is a materially different exposure than local storage."""
+
+
+class ExtractionParseError(RuntimeError):
+    """Raised when the LLM's response isn't the strict JSON shape expected.
+    No best-effort salvage -- fail loud, matching the rest of the derived
+    layer's write path."""
+
+
+class ProposedNode(BaseModel):
+    local_id: str
+    node_type: str
+    text: str
+    source_event_ids: list[str] = Field(default_factory=list)
+
+
+class ProposedRelationship(BaseModel):
+    relationship_type: str
+    from_ref: str
+    to_ref: str
+    reason: Optional[str] = None
+
+
+class ExtractionResult(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    nodes: list[ProposedNode] = Field(default_factory=list)
+    relationships: list[ProposedRelationship] = Field(default_factory=list)
+
+
+def build_transcript(home: Path, episode: DerivedRecord) -> str:
+    """Render the episode's raw source events as a compact text transcript.
+
+    Large artifact content is included when it's ``text/plain``, truncated
+    past ``_MAX_ARTIFACT_CHARS`` with an explicit note -- never silently
+    expanded past the cap.
+    """
+    events = events_by_id(home, set(episode.source_event_ids))
+    ordered = sorted(events.values(), key=lambda e: e.seq)
+    store = ArtifactStore(artifacts_root(home))
+
+    lines: list[str] = []
+    for e in ordered:
+        payload = json.dumps(e.payload, sort_keys=True, default=str)
+        lines.append(f"[{e.event_id}] {e.event_type.value} {payload}")
+        if e.artifact_ref is not None and e.artifact_ref.content_type == "text/plain":
+            try:
+                text = store.get(e.artifact_ref.sha256).decode("utf-8", errors="replace")
+            except Exception:
+                text = ""
+            if text:
+                if len(text) > _MAX_ARTIFACT_CHARS:
+                    text = text[:_MAX_ARTIFACT_CHARS] + f"\n...[truncated, {len(text)} chars total]"
+                lines.append(text)
+    return "\n".join(lines)
+
+
+def _default_llm_complete(
+    model: str,
+    provider: str,
+    api_key: Optional[str],
+    ollama_base_url: Optional[str],
+) -> LLMCompleteFn:
+    """The production ``llm_complete``: a real ``openhands.sdk.llm.LLM``
+    completion call. Lazily imports ``openhands.sdk`` -- same optional-extra
+    gate as ``demo-openhands``/``chat`` -- so nothing outside this closure
+    requires ``napmem[openhands]`` to be installed."""
+
+    def _complete(system_prompt: str, transcript: str) -> str:
+        try:
+            from pydantic import SecretStr
+
+            from openhands.sdk.llm import LLM, Message, TextContent
+        except ImportError as exc:
+            raise RuntimeError(f"napmem[openhands] extra is required for extraction: {exc}") from exc
+
+        resolved_api_key = api_key or os.environ.get(f"{provider.upper()}_API_KEY", "")
+        llm_kwargs: dict = dict(usage_id="extract", model=model, api_key=SecretStr(resolved_api_key))
+        if ollama_base_url:
+            llm_kwargs["ollama_base_url"] = ollama_base_url
+        llm = LLM(**llm_kwargs)
+
+        messages = [
+            Message(role="system", content=[TextContent(text=system_prompt)]),
+            Message(role="user", content=[TextContent(text=transcript)]),
+        ]
+        response = llm.completion(messages)
+        parts = [c.text for c in response.message.content if hasattr(c, "text") and c.text]
+        return "\n".join(parts)
+
+    return _complete
+
+
+def _parse_response(raw: str) -> ExtractionResult:
+    try:
+        return ExtractionResult.model_validate_json(raw)
+    except (ValidationError, ValueError) as exc:
+        raise ExtractionParseError(f"LLM extraction response was not valid: {exc}\n---\n{raw}") from exc
+
+
+def propose_extraction(
+    home: Optional[Path],
+    episode_id: str,
+    llm_complete: Optional[LLMCompleteFn] = None,
+    model: str = "",
+    provider: str = "unknown",
+    api_key: Optional[str] = None,
+    ollama_base_url: Optional[str] = None,
+    allow_sensitive: bool = False,
+) -> tuple[DerivedRecord, ExtractionResult]:
+    """Build the transcript, call the LLM, and parse its response.
+
+    Never writes anything to disk. Returns the episode record (so callers
+    don't need a second lookup) and the parsed proposal.
+    """
+    home = home or napmem_home()
+    episode = derived_by_id(home, episode_id)
+    if episode is None or episode.derived_type != DerivedKind.EPISODE:
+        raise ValueError(f"no episode found for {episode_id!r}")
+
+    if episode.classification in _BLOCKED_CLASSIFICATIONS and not allow_sensitive:
+        raise SensitiveEpisodeError(
+            f"episode {episode.derived_id} is classified {episode.classification.value}; "
+            "extraction sends its content to an external LLM provider. Pass "
+            "allow_sensitive=True (CLI: --allow-sensitive) to proceed anyway."
+        )
+
+    transcript = build_transcript(home, episode)
+    complete = llm_complete or _default_llm_complete(model, provider, api_key, ollama_base_url)
+    raw = complete(_SYSTEM_PROMPT, transcript)
+    return episode, _parse_response(raw)
+
+
+def write_extraction(
+    home: Optional[Path],
+    episode: DerivedRecord,
+    proposal: ExtractionResult,
+    derivation_tool: str,
+) -> list[DerivedRecord]:
+    """Write a parsed proposal as real ``node``/``relationship`` records.
+
+    Relationship endpoints are resolved against the just-written nodes'
+    ``local_id``s first, then against the episode's raw ``source_event_ids``
+    -- an endpoint matching neither raises loudly rather than being
+    silently dropped.
+    """
+    home = home or napmem_home()
+    local_to_derived: dict[str, str] = {}
+    written: list[DerivedRecord] = []
+
+    for node in proposal.nodes:
+        record = record_node(
+            home,
+            episode_id=episode.derived_id,
+            node_type=node.node_type,
+            content={"text": node.text},
+            source_event_ids=node.source_event_ids,
+            derivation_method="model",
+            derivation_version="v1",
+            derivation_tool=derivation_tool,
+        )
+        local_to_derived[node.local_id] = record.derived_id
+        written.append(record)
+
+    valid_event_ids = set(episode.source_event_ids)
+
+    def _resolve(ref: str) -> tuple[str, EndpointKind]:
+        if ref in local_to_derived:
+            return local_to_derived[ref], "derived"
+        if ref in valid_event_ids:
+            return ref, "event"
+        raise ExtractionParseError(
+            f"relationship references {ref!r}, which is neither a proposed node's "
+            "local_id nor one of the episode's source event ids"
+        )
+
+    for rel in proposal.relationships:
+        from_id, from_kind = _resolve(rel.from_ref)
+        to_id, to_kind = _resolve(rel.to_ref)
+        record = record_relationship(
+            home,
+            from_id=from_id,
+            from_kind=from_kind,
+            to_id=to_id,
+            to_kind=to_kind,
+            relationship_type=rel.relationship_type,
+            episode_id=episode.derived_id,
+            reason=rel.reason,
+            derivation_method="model",
+            derivation_version="v1",
+            derivation_tool=derivation_tool,
+        )
+        written.append(record)
+
+    return written
+
+
+def run_extraction(
+    home: Optional[Path],
+    episode_id: str,
+    llm_complete: Optional[LLMCompleteFn] = None,
+    model: str = "",
+    provider: str = "unknown",
+    api_key: Optional[str] = None,
+    ollama_base_url: Optional[str] = None,
+    allow_sensitive: bool = False,
+    dry_run: bool = False,
+) -> tuple[ExtractionResult, list[DerivedRecord]]:
+    """Propose, then (unless ``dry_run``) write. ``written`` is empty on a dry run."""
+    home = home or napmem_home()
+    episode, proposal = propose_extraction(
+        home,
+        episode_id,
+        llm_complete=llm_complete,
+        model=model,
+        provider=provider,
+        api_key=api_key,
+        ollama_base_url=ollama_base_url,
+        allow_sensitive=allow_sensitive,
+    )
+    if dry_run:
+        return proposal, []
+    written = write_extraction(home, episode, proposal, derivation_tool=model or "unknown")
+    return proposal, written

@@ -221,3 +221,132 @@ napmem nodes add --episode <episode_id> --type constraint --content "..." \
 napmem relate <from_id> <to_id> --type constrained_by --reason "..." \
   [--from-kind derived|event] [--to-kind derived|event] [--episode <episode_id>]
 ```
+
+## Model-based extraction (`napmem episodes extract`)
+
+Source: `src/napmem/derived/extract.py`. Populates the derived layer without
+hand-typing every `nodes add`/`relate` call: one LLM completion call over an
+assembled episode's raw events, proposing `node`s and `relationship`s, which
+are then written with `derivation_method="model"` and
+`derivation_tool=<model name>` provenance -- reviewable and correctable
+exactly like anything else in this layer, never treated as ground truth.
+
+Split into two steps on purpose (`propose_extraction` / `write_extraction`,
+combined by `run_extraction`):
+
+- **Propose** never touches disk: builds a compact transcript of the
+  episode's raw events (large `text/plain` artifact content included up to
+  a size cap, truncated with an explicit note past it -- never silently
+  expanded), sends it to the model with a system prompt describing the
+  exact JSON contract (`node_type`/`relationship_type` vocabulary, ids to
+  cite), and strictly parses the response (`ExtractionResult`, pydantic).
+  Malformed output raises `ExtractionParseError` — no best-effort salvage.
+- **Write** resolves each relationship's endpoints against the just-written
+  nodes' `local_id`s first, then against the episode's raw
+  `source_event_ids`; an endpoint matching neither raises loudly rather
+  than being silently dropped. Not transactional: nodes already written
+  before a bad relationship reference stays on disk (consistent with the
+  rest of the derived layer's append-only, fail-loud design — nothing here
+  is ever rolled back or mutated).
+
+**Privacy gate.** Extraction sends an episode's content to an external LLM
+provider -- a materially different exposure than local storage, which
+nothing before this command has ever done with captured content. If the
+episode's `classification` is `SENSITIVE` or `EXCLUDED`, extraction refuses
+by default; `--allow-sensitive` overrides it explicitly.
+
+**`--dry-run`** parses and prints the proposal without writing anything --
+lets a human review (or decide not to trust the extraction at all) before
+spending a write, directly serving the redesign doc's "objectives may
+initially be inferred and later corrected."
+
+Reuses `openhands.sdk.llm.LLM.completion()` (lazily imported, same
+`napmem[openhands]` extra and import pattern as `demo-openhands`/`chat`)
+rather than adding a second, independent LLM client dependency -- see
+`src/napmem/derived/extract.py`'s module docstring for the full trade-off.
+The LLM call itself is a pluggable `llm_complete` callable, so every test
+of this pipeline runs against a stub, never a real API call.
+`derived/extract.py` itself has no dependency on the profile system below
+-- `episodes extract` resolves a profile in the CLI layer first, then passes
+plain `model`/`provider`/`api_key` strings down.
+
+`episode_id` defaults to the most recently assembled episode on this
+device (`napmem.derived.query.latest_episode`) if omitted:
+
+```bash
+napmem episodes extract [<episode_id>] --profile-name mine [--allow-sensitive] [--dry-run]
+```
+
+## Named model profiles (`napmem profile`)
+
+Source: `src/napmem/cli/profiles.py`. Reuses
+`openhands.sdk.llm.llm_profile_store.LLMProfileStore` for persistence
+(model, API key) at `~/.openhands/profiles/{name}.json` -- OpenHands' own
+model-agnostic profile mechanism, not a parallel napmem config format.
+`LLMProfileStore.save()` doesn't restrict the saved file's permissions
+itself, so `save_profile` chmods it `0600` afterward as defense in depth
+(same convention as `device.json`); it's still plaintext at rest, the same
+local-trust posture the rest of napmem already documents in
+`docs/privacy.md`, not a new gap.
+
+A tiny napmem-side sidecar (`profiles.json` under `NAPMEM_HOME`, written via
+the same atomic tmp-then-rename + `0600` pattern as `device.json`) holds
+the metadata `LLMProfileStore` has no slot for: a `provider` label per
+profile (auto-derived from the model string's `provider/model` prefix when
+not given explicitly) and which profile is the persisted default. No
+secrets live in the sidecar.
+
+```bash
+napmem profile save mine --model deepseek/deepseek-chat   # provider auto-derived
+napmem profile use mine                                    # persisted default
+napmem profile list
+napmem profile delete mine
+```
+
+Every command that needs a model (`chat`, `demo-openhands`,
+`episodes extract`) resolves the same way, in order: `--profile-name` ->
+`--model` -> the persisted default profile -> a clear error naming both
+ways to fix it.
+
+## The interactive daily-driver (`napmem chat`)
+
+Source: `src/napmem/adapters/openhands.py` (`TerminalEchoCallback`,
+`CapturedSession`, `captured_conversation`'s `extra_callbacks`) and
+`src/napmem/cli/main.py` (`chat` command). `napmem demo-openhands` is
+deliberately single-turn and verification-only; `chat` is the actual
+daily-driver -- a loop of `send_message`/`run()` (confirmed
+synchronous/blocking against the installed `openhands-sdk`), with a
+`TerminalEchoCallback` printing assistant messages and tool activity live,
+appended alongside the existing capture callback via a purely additive
+`extra_callbacks` parameter (so `demo-openhands`, which passes none, is
+unaffected). Terminal-printing bugs are swallowed (logged at debug level),
+never allowed to abort a live agent turn -- the mirror image of why raw
+capture itself is fail-open.
+
+`captured_conversation` yields a `CapturedSession` (conversation + recorder
++ session_id), not the bare conversation, so `chat` can record its own
+additional events and knows its own `session_id` without having to mint and
+thread one through manually.
+
+**In-session model switching (`/profile <name>`).** `Agent` is frozen
+(pydantic `frozen=True`) -- `agent.llm = x` isn't possible -- but
+`Conversation.agent` is a plain, reassignable attribute. `/profile` swaps it
+via `conversation.agent = conversation.agent.model_copy(update={"llm":
+new_llm})`, the identical pattern the SDK's own internal ACP
+model-switching code uses (confirmed by reading `openhands-sdk` v1.41.0's
+source) -- not a documented public method for this case, though, so this is
+a soft dependency on current SDK internals worth re-checking after any
+`openhands-sdk` version bump. The switch is recorded as a
+`model.request_metadata` capture event, same type as the one already
+recorded at session start, so the raw stream reflects it. `/profiles` lists
+saved profiles; `/help` lists in-session commands.
+
+**Automatic assemble + extract on exit.** Unless `--incognito`, `chat`
+always assembles the session into an episode when it ends (free, local, no
+reason to gate it) and -- unless `--no-extract` -- immediately runs
+extraction against the last-active model/provider (tracked across any
+`/profile` switches), writing directly rather than dry-run. If the episode
+turns out `SENSITIVE`/`EXCLUDED`, the `SensitiveEpisodeError` is caught and
+printed as a skip notice rather than failing the exit -- this is now an
+*implicit* background action, so it fails soft; the explicit
+`episodes extract` CLI command stays fail-loud, as documented above.

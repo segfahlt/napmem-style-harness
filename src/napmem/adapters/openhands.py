@@ -37,7 +37,9 @@ from __future__ import annotations
 
 import json
 import logging
+import uuid
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterator, Optional
 
@@ -253,6 +255,76 @@ class OpenHandsCaptureCallback:
         )
 
 
+class TerminalEchoCallback:
+    """``Callable[[Event], None]`` -- an *extra* callback (see
+    ``captured_conversation``'s ``extra_callbacks``) that prints a live,
+    human-readable trace of a conversation to stdout, for ``napmem chat``.
+
+    Same ``type(event).__name__``-keyed dispatch pattern as
+    ``OpenHandsCaptureCallback``, deliberately a *separate* class: printing
+    and capturing are independent concerns with independent failure modes.
+    A rendering bug here must never abort a live agent turn, so ``__call__``
+    swallows any exception from a handler (logged at debug level) rather
+    than letting it propagate -- the mirror image of why capture itself is
+    fail-open (see ``napmem.recorder``).
+    """
+
+    def __call__(self, event: Any) -> None:
+        kind = type(event).__name__
+        handler = getattr(self, f"_handle_{kind}", None)
+        if handler is None:
+            return
+        try:
+            handler(event)
+        except Exception:
+            logger.debug("TerminalEchoCallback failed to render %s", kind, exc_info=True)
+
+    def _handle_MessageEvent(self, event: Any) -> None:
+        # Mirrors OpenHandsCaptureCallback._handle_MessageEvent's source
+        # check: MessageEvent.source is "user" for the user and "agent"
+        # (not "assistant") for the model -- confirmed against a live
+        # captured session, where message.assistant's payload was
+        # {"source": "agent"}. Comparing against "user" and treating
+        # everything else as the model's turn is the same convention
+        # already used (correctly) by the capture callback.
+        if getattr(event, "source", None) == "user":
+            return  # the user already sees what they just typed
+        text = _extract_message_text(event)
+        if text:
+            print(f"\nassistant: {text}\n")
+
+    def _handle_ActionEvent(self, event: Any) -> None:
+        tool_name = getattr(event, "tool_name", None)
+        action = _model_dump(getattr(event, "action", None)) or {}
+        detail = action.get("path") or action.get("command") or ""
+        print(f"  [tool] {tool_name} {detail}".rstrip())
+
+    def _handle_ObservationEvent(self, event: Any) -> None:
+        tool_name = getattr(event, "tool_name", None)
+        observation = _model_dump(getattr(event, "observation", None)) or {}
+        if observation.get("is_error"):
+            print(f"  [tool] {tool_name} failed")
+
+    def _handle_UserRejectObservation(self, event: Any) -> None:
+        print(f"  [tool] rejected: {getattr(event, 'rejection_reason', None)}")
+
+    def _handle_AgentErrorEvent(self, event: Any) -> None:
+        print(f"  [error] {getattr(event, 'error', None)}")
+
+
+@dataclass
+class CapturedSession:
+    """What :func:`captured_conversation` yields: the live OpenHands
+    ``Conversation`` plus the napmem plumbing behind it, for callers (like
+    ``chat``) that need to record their own additional events (e.g. a
+    ``/profile`` switch) or know their own ``session_id`` (e.g. to assemble
+    an episode once the session ends)."""
+
+    conversation: Any
+    recorder: EventRecorder
+    session_id: str
+
+
 @contextmanager
 def captured_conversation(
     agent: Any,
@@ -263,15 +335,32 @@ def captured_conversation(
     model: str = "",
     provider: str = "",
     profile_name: Optional[str] = None,
+    conversation_id: Optional[str] = None,
+    extra_callbacks: Optional[list[Any]] = None,
     **conversation_kwargs: Any,
-) -> Iterator[Any]:
+) -> Iterator[CapturedSession]:
     """Wrap a real OpenHands ``Conversation`` with full napmem capture.
+
+    Yields a :class:`CapturedSession` (conversation + recorder + session_id),
+    not the bare conversation -- see that class's docstring for why.
+
+    ``conversation_id`` is OpenHands' own conversation UUID. ``None`` (default)
+    lets OpenHands mint a fresh one; a non-``None`` value resumes that
+    conversation from ``conversation_kwargs["persistence_dir"]`` (the replay
+    the harness ADR proved). A resumed napmem session should reuse its original
+    ``session_id`` so capture appends to the same session and assembly yields
+    one episode across both runs.
 
     OpenHands emits no native session-end signal, so ``session.started`` /
     ``session.ended`` are driven here rather than by any harness event.
     On an exception inside the ``with`` block, ``session.ended`` is still
     recorded (with ``status="error:<ExceptionType>"``) before the exception
     propagates -- capture must observe failures too, not just happy paths.
+
+    ``extra_callbacks`` are appended after the capture callback (e.g.
+    ``napmem chat`` passes a :class:`TerminalEchoCallback` here) -- purely
+    additive, so callers that don't pass any (like ``demo-openhands``) are
+    unaffected.
 
     Requires the ``napmem[openhands]`` extra; imports ``openhands.sdk``
     lazily so the rest of napmem stays importable without it.
@@ -290,10 +379,21 @@ def captured_conversation(
         recorder, model=model, provider=provider, profile_name=profile_name
     )
 
+    if conversation_id is not None:
+        # OpenHands expects a uuid.UUID (conversation_id.hex is used for the
+        # persistence dir); the session registry stores it as a string, so
+        # parse it here and surface a bad value cleanly (not a raw traceback
+        # mid-resume) -- the registry is ours, but the value is still opaque.
+        try:
+            conversation_kwargs.setdefault("conversation_id", uuid.UUID(conversation_id))
+        except ValueError as exc:
+            raise ValueError(
+                f"invalid OpenHands conversation_id for resume: {conversation_id!r}"
+            ) from exc
     conversation = Conversation(
         agent=agent,
         workspace=workspace,
-        callbacks=[callback],
+        callbacks=[callback, *(extra_callbacks or [])],
         **conversation_kwargs,
     )
     capture.session_started(
@@ -303,7 +403,7 @@ def captured_conversation(
         openhands_conversation_id=str(conversation.state.id),
     )
     try:
-        yield conversation
+        yield CapturedSession(conversation=conversation, recorder=recorder, session_id=session_id)
     except Exception as exc:
         capture.session_ended(status=f"error:{type(exc).__name__}", message=str(exc))
         raise

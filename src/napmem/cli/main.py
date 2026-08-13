@@ -14,17 +14,39 @@ import base64
 import json
 import os
 import tempfile
+import threading
+import time
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional
+from typing import Any, Iterator, Optional
+
+# Never referenced directly -- importing readline is itself what makes the
+# stdlib input() (used by `chat`'s interactive loop) get real line editing:
+# backspace-erase, arrow keys, history. Without it, input() falls back to a
+# much more primitive mode where backspace can visibly fail to erase the
+# character under the cursor. Not available on Windows without pyreadline3,
+# hence the guard.
+try:
+    import readline  # noqa: F401
+except ImportError:
+    pass
 
 import typer
 
 from napmem.annotations import AnnotationKind, annotate
 from napmem.artifacts.store import ArtifactStore
+from napmem.cli import profiles as profiles_mod
+from napmem.cli.profiles import ProfileNotFoundError, ProfileResolutionError
 from napmem.config import artifacts_root, events_root, napmem_home, seq_root
 from napmem.derived.assembler import assemble_episode_from_session
-from napmem.derived.query import derived_by_id, members_of_episode
+from napmem import mcp as mcp_mod
+from napmem.derived.extract import (
+    ExtractionParseError,
+    SensitiveEpisodeError,
+    run_extraction,
+)
+from napmem.derived.query import derived_by_id, latest_episode, members_of_episode
 from napmem.derived.record import DerivedKind
 from napmem.derived.recorder import record_node, record_relationship
 from napmem.derived.store import recover_orphaned_derived_segments
@@ -34,15 +56,62 @@ from napmem.query import (
     iter_segment_files as _iter_segment_files,
 )
 from napmem.sequence import sequence_for_device
+from napmem.session_registry import (
+    get_session as get_resumable_session,
+    list_sessions as list_resumable_sessions,
+    record_session as record_resumable_session,
+)
 from napmem.store.segment_store import recover_orphaned_segments
 
 app = typer.Typer(add_completion=False, no_args_is_help=True)
 sessions_app = typer.Typer(add_completion=False, no_args_is_help=True)
 episodes_app = typer.Typer(add_completion=False, no_args_is_help=True)
 nodes_app = typer.Typer(add_completion=False, no_args_is_help=True)
+profile_app = typer.Typer(add_completion=False, no_args_is_help=True)
+mcp_app = typer.Typer(add_completion=False, no_args_is_help=True)
 app.add_typer(sessions_app, name="sessions")
 app.add_typer(episodes_app, name="episodes")
 app.add_typer(nodes_app, name="nodes")
+app.add_typer(profile_app, name="profile")
+app.add_typer(mcp_app, name="mcp")
+
+
+# --------------------------------------------------------------------------
+# live "Thinking... (Ns)" indicator for blocking calls (agent turns,
+# extraction) -- chat and episodes-extract only; nothing here is on the
+# fail-open raw-capture path.
+# --------------------------------------------------------------------------
+
+
+@contextmanager
+def _thinking_indicator(label: str) -> Iterator[None]:
+    """Show a live spinner + elapsed-second counter for the duration of the
+    ``with`` block. Silently does nothing if ``rich`` isn't importable
+    (should always be present -- it's a transitive dependency of
+    ``openhands-sdk`` -- but this must never be what breaks a chat session).
+    """
+    try:
+        from rich.console import Console
+    except ImportError:
+        yield
+        return
+
+    console = Console()
+    stop = threading.Event()
+    start = time.monotonic()
+
+    def _tick(status: Any) -> None:
+        while not stop.wait(0.25):
+            status.update(f"{label}... ({time.monotonic() - start:.0f}s)")
+
+    with console.status(f"{label}...") as status:
+        ticker = threading.Thread(target=_tick, args=(status,), daemon=True)
+        ticker.start()
+        try:
+            yield
+        finally:
+            stop.set()
+            ticker.join(timeout=1)
 
 
 # --------------------------------------------------------------------------
@@ -95,12 +164,17 @@ def sessions_list(
         typer.echo("no sessions found")
         return
 
+    resumable = {r["session_id"] for r in list_resumable_sessions(home)}
+
     for session_id, info in rows:
+        marker = "  [resume]" if session_id in resumable else ""
         typer.echo(
             f"{session_id}  {info['first_seen'].isoformat()}  "
             f"source_harness={info['source_harness']}  device={info['device_id']}  "
-            f"events={info['count']}"
+            f"events={info['count']}{marker}"
         )
+    if resumable:
+        typer.echo("note: `napmem chat --resume <session_id>` reopens a [resume] session")
 
 
 @sessions_app.command("show")
@@ -148,12 +222,22 @@ def episodes_assemble(session_id: str) -> None:
 
 
 @episodes_app.command("show")
-def episodes_show(episode_id: str) -> None:
+def episodes_show(
+    episode_id: Optional[str] = typer.Argument(
+        None, help="Defaults to the most recently assembled episode on this device"
+    ),
+) -> None:
     home = napmem_home()
-    episode = derived_by_id(home, episode_id)
-    if episode is None or episode.derived_type != DerivedKind.EPISODE:
-        typer.echo(f"no episode found for {episode_id}", err=True)
-        raise typer.Exit(code=1)
+    if episode_id is None:
+        episode = latest_episode(home)
+        if episode is None:
+            typer.echo("no episodes found -- run `napmem episodes assemble <session_id>` first", err=True)
+            raise typer.Exit(code=1)
+    else:
+        episode = derived_by_id(home, episode_id)
+        if episode is None or episode.derived_type != DerivedKind.EPISODE:
+            typer.echo(f"no episode found for {episode_id}", err=True)
+            raise typer.Exit(code=1)
 
     typer.echo(
         f"episode {episode.derived_id}  produced_at={episode.produced_at.isoformat()}  "
@@ -173,6 +257,84 @@ def episodes_show(episode_id: str) -> None:
                 f"  [rel]  {rec.derived_id}  {c.get('from_id')} "
                 f"--{c.get('relationship_type')}--> {c.get('to_id')}{reason}"
             )
+
+
+@episodes_app.command("extract")
+def episodes_extract(
+    episode_id: Optional[str] = typer.Argument(
+        None, help="Defaults to the most recently assembled episode on this device"
+    ),
+    profile_name: Optional[str] = typer.Option(None, "--profile-name"),
+    model: Optional[str] = typer.Option(None, "--model", help='e.g. "deepseek/deepseek-chat"'),
+    provider: Optional[str] = typer.Option(None, "--provider"),
+    api_key: Optional[str] = typer.Option(
+        None, "--api-key", help="Defaults to ${PROVIDER}_API_KEY from the environment"
+    ),
+    ollama_base_url: Optional[str] = typer.Option(None, "--ollama-base-url"),
+    allow_sensitive: bool = typer.Option(
+        False, "--allow-sensitive", help="Send a sensitive/excluded episode's content anyway"
+    ),
+    dry_run: bool = typer.Option(
+        False, "--dry-run", help="Print the proposed nodes/relationships without writing them"
+    ),
+) -> None:
+    """Propose nodes/relationships for an assembled episode via one LLM call.
+
+    Written records carry derivation_method="model" -- review, correct, or
+    supersede them exactly like any other derived data (``napmem relate ...
+    --type corrects``, etc.). Model/provider resolve via --profile-name ->
+    --model -> the persisted default profile (``napmem profile use``).
+    Requires ``napmem[openhands]``.
+    """
+    home = napmem_home()
+    if episode_id is None:
+        episode = latest_episode(home)
+        if episode is None:
+            typer.echo("no episodes found -- run `napmem episodes assemble <session_id>` first", err=True)
+            raise typer.Exit(code=1)
+        episode_id = episode.derived_id
+
+    try:
+        resolved = profiles_mod.resolve_llm(
+            home,
+            profile_name=profile_name,
+            model=model,
+            provider=provider,
+            api_key=api_key,
+            ollama_base_url=ollama_base_url,
+        )
+        with _thinking_indicator("Extracting"):
+            proposal, written = run_extraction(
+                home,
+                episode_id,
+                model=resolved.model,
+                provider=resolved.provider,
+                api_key=resolved.api_key,
+                ollama_base_url=resolved.ollama_base_url,
+                allow_sensitive=allow_sensitive,
+                dry_run=dry_run,
+            )
+    except (
+        ValueError,
+        SensitiveEpisodeError,
+        ExtractionParseError,
+        RuntimeError,
+        ProfileResolutionError,
+        ProfileNotFoundError,
+    ) as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=1)
+
+    if dry_run:
+        typer.echo(f"proposed {len(proposal.nodes)} node(s), {len(proposal.relationships)} relationship(s):")
+        for node in proposal.nodes:
+            typer.echo(f"  [node] {node.local_id}  type={node.node_type}  text={node.text!r}")
+        for rel in proposal.relationships:
+            reason = f"  reason={rel.reason}" if rel.reason else ""
+            typer.echo(f"  [rel]  {rel.from_ref} --{rel.relationship_type}--> {rel.to_ref}{reason}")
+        typer.echo("(dry run -- nothing was written)")
+    else:
+        typer.echo(f"wrote {len(written)} derived record(s) for episode {episode_id}")
 
 
 # --------------------------------------------------------------------------
@@ -308,6 +470,280 @@ app.command("rate")(_make_annotate_command("rate"))
 
 
 # --------------------------------------------------------------------------
+# profile save / list / use / delete
+# --------------------------------------------------------------------------
+
+
+@profile_app.command("save")
+def profile_save(
+    name: str,
+    model: str = typer.Option(..., "--model", help='e.g. "deepseek/deepseek-chat"'),
+    provider: Optional[str] = typer.Option(None, "--provider", help="Derived from --model if omitted"),
+    api_key: Optional[str] = typer.Option(
+        None, "--api-key", help="Defaults to ${PROVIDER}_API_KEY from the environment"
+    ),
+    ollama_base_url: Optional[str] = typer.Option(None, "--ollama-base-url"),
+    system_prompt: Optional[str] = typer.Option(
+        None, "--system-prompt", help="Inline full system-prompt override, remembered by this profile"
+    ),
+    system_prompt_file: Optional[Path] = typer.Option(
+        None,
+        "--system-prompt-file",
+        help="Path to a system-prompt override, re-read fresh every time this profile is used",
+    ),
+) -> None:
+    """Persist a named model/provider (and optionally system-prompt) profile
+    (via openhands.sdk's LLMProfileStore) for --profile-name/--no-flags-needed
+    use later."""
+    home = napmem_home()
+    try:
+        resolved_provider = profiles_mod.save_profile(
+            name,
+            model=model,
+            provider=provider,
+            api_key=api_key,
+            ollama_base_url=ollama_base_url,
+            system_prompt=system_prompt,
+            system_prompt_file=system_prompt_file,
+            home=home,
+        )
+    except (RuntimeError, ValueError, OSError) as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=1)
+    typer.echo(f"saved profile '{name}': {model} (provider={resolved_provider})")
+
+
+@profile_app.command("list")
+def profile_list() -> None:
+    home = napmem_home()
+    try:
+        rows = profiles_mod.list_profiles(home)
+    except RuntimeError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=1)
+    if not rows:
+        typer.echo("no saved profiles -- `napmem profile save <name> --model ...`")
+        return
+    for row in rows:
+        marker = " (default)" if row["is_default"] else ""
+        prompt_note = ""
+        if row["system_prompt_source"] == "inline":
+            prompt_note = "  [custom system prompt]"
+        elif row["system_prompt_source"]:
+            prompt_note = f"  [system prompt: {row['system_prompt_source']}]"
+        typer.echo(f"{row['name']}  {row['model']}  provider={row['provider']}{marker}{prompt_note}")
+
+
+@profile_app.command("use")
+def profile_use(name: str) -> None:
+    """Set the persisted default profile -- omit --model/--profile-name everywhere else."""
+    home = napmem_home()
+    try:
+        profiles_mod.use_profile(name, home=home)
+    except (ProfileNotFoundError, RuntimeError) as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=1)
+    typer.echo(f"default profile set to '{name}'")
+
+
+@profile_app.command("delete")
+def profile_delete(name: str) -> None:
+    home = napmem_home()
+    try:
+        profiles_mod.delete_profile(name, home=home)
+    except RuntimeError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=1)
+    typer.echo(f"deleted profile '{name}'")
+
+
+# --------------------------------------------------------------------------
+# mcp: register/remove MCP servers that every chat/demo-openhands agent loads
+# --------------------------------------------------------------------------
+
+
+def _env_dict(values: Optional[list[str]]) -> Optional[dict[str, str]]:
+    """Parse ``--env KEY=VALUE`` repeats into a dict (later wins on dup key)."""
+    if not values:
+        return None
+    env: dict[str, str] = {}
+    for item in values:
+        key, _, value = item.partition("=")
+        if not key:
+            raise ValueError(f"malformed --env value {item!r}: expected KEY=VALUE")
+        env[key] = value
+    return env
+
+
+@mcp_app.command("add")
+def mcp_add(
+    name: str,
+    command: Optional[str] = typer.Option(None, "--command", help="stdio server command"),
+    url: Optional[str] = typer.Option(None, "--url", help="remote server URL (http/streamable-http/sse)"),
+    transport: Optional[str] = typer.Option(
+        None, "--transport", help='explicit transport: "stdio", "http", "streamable-http", "sse"'
+    ),
+    args: Optional[list[str]] = typer.Option(None, "--arg", help='repeatable --arg "..."' ),
+    env: Optional[list[str]] = typer.Option(None, "--env", help="repeatable --env KEY=VALUE"),
+    cwd: Optional[str] = typer.Option(None, "--cwd"),
+    description: Optional[str] = typer.Option(None, "--description"),
+    header: Optional[list[str]] = typer.Option(
+        None, "--header", help="repeatable --header 'Name: value' (or 'Name=value')"
+    ),
+    disabled: bool = typer.Option(False, "--disabled", help="Register but don't connect this server"),
+) -> None:
+    """Register a named MCP server that every agent will load (overwrites on re-add).
+
+    Either a stdio server (``--command`` + optional ``--arg``/``--env``/
+    ``--cwd``) or a remote server (``--url`` + optional ``--transport``).
+    Header/env values may carry credentials -- the config is stored at
+    ``0600`` under ``NAPMEM_HOME/mcp.json``, like the profiles sidecar.
+    """
+    home = napmem_home()
+    parsed_env = _env_dict(env)
+    parsed_headers: Optional[dict[str, str]] = None
+    if header:
+        parsed_headers = {}
+        for item in header:
+            if ":" in item:
+                k, _, v = item.partition(":")
+                key, value = k.strip(), v.strip()
+            else:
+                key, _, value = item.partition("=")
+            if not key:
+                raise ValueError(f"malformed --header value {item!r}: expected 'Name: value'")
+            parsed_headers[key] = value
+    try:
+        mcp_mod.add_server(
+            name,
+            command=command,
+            args=args,
+            env=parsed_env,
+            cwd=cwd,
+            url=url,
+            transport=transport,
+            description=description,
+            headers=parsed_headers,
+            enabled=not disabled,
+            home=home,
+        )
+    except ValueError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=1)
+    typer.echo(f"registered MCP server '{name}' ({mcp_mod.get_server(name, home=home)['transport']})")
+
+
+@mcp_app.command("list")
+def mcp_list() -> None:
+    home = napmem_home()
+    rows = mcp_mod.list_servers(home)
+    if not rows:
+        typer.echo("no MCP servers registered -- `napmem mcp add <name> --command ...`")
+        return
+    for row in rows:
+        tag = "(disabled)" if not row["enabled"] else ""
+        typer.echo(f"{row['name']}  {row['label']}  {tag}".rstrip())
+
+
+@mcp_app.command("remove")
+def mcp_remove(name: str) -> None:
+    home = napmem_home()
+    if not mcp_mod.remove_server(name, home=home):
+        typer.echo(f"no such MCP server: {name!r}", err=True)
+        raise typer.Exit(code=1)
+    typer.echo(f"removed MCP server '{name}'")
+
+
+# --------------------------------------------------------------------------
+# shared OpenHands agent construction + model/profile resolution
+# (demo-openhands + chat + episodes extract)
+# --------------------------------------------------------------------------
+
+
+def _resolve_or_exit(
+    home: Path,
+    profile_name: Optional[str],
+    model: Optional[str],
+    provider: Optional[str],
+    api_key: Optional[str],
+    ollama_base_url: Optional[str],
+    system_prompt: Optional[str] = None,
+    system_prompt_file: Optional[Path] = None,
+) -> profiles_mod.ResolvedModel:
+    """``profiles_mod.resolve_llm`` with a clean CLI exit instead of a raised
+    exception -- shared by every command that needs a model (and optionally a
+    system-prompt override) before it can do anything else. An explicit
+    ``system_prompt``/``system_prompt_file`` here always wins over whatever
+    the resolved profile has stored, same "explicit beats implicit"
+    precedence as model/provider."""
+    try:
+        return profiles_mod.resolve_llm(
+            home,
+            profile_name=profile_name,
+            model=model,
+            provider=provider,
+            api_key=api_key,
+            ollama_base_url=ollama_base_url,
+            system_prompt=system_prompt,
+            system_prompt_file=system_prompt_file,
+        )
+    except (ProfileResolutionError, ProfileNotFoundError, ValueError, RuntimeError) as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=1)
+
+
+def _build_openhands_agent(resolved: profiles_mod.ResolvedModel) -> Any:
+    """Build a real OpenHands ``Agent`` (LLM + terminal/file-editor tools)
+    from an already-resolved model/profile. Raises ``typer.Exit`` with a
+    clear message if the ``napmem[openhands]`` extra isn't installed.
+
+    ``resolved.system_prompt``, when set, replaces OpenHands' entire
+    built-in system prompt verbatim (its own tool-use/safety instructions
+    included -- the SDK's own docs call this "not recommended unless you
+    know what you are doing"). ``None`` (the default) leaves OpenHands' own
+    template in place, unchanged.
+
+    Registered MCP servers (see :mod:`napmem.mcp`) are attached to the agent
+    as ``mcp_config`` so they become agent tools at run time -- and, on a
+    resumed conversation, are reconnected from the same config during
+    ``run()`` (OpenHands re-creates MCP tools from ``agent.mcp_config``).
+    A ``ValueError`` from an invalid stored server is surfaced as a clean CLI
+    exit (correct the entry with ``napmem mcp add``) rather than a raw
+    traceback mid-session.
+    """
+    try:
+        from openhands.sdk import Agent
+        from openhands.sdk.tool import Tool
+        from openhands.tools.file_editor import FileEditorTool
+        from openhands.tools.terminal import TerminalTool
+    except ImportError as exc:
+        typer.echo(f"napmem[openhands] extra is required: {exc}", err=True)
+        raise typer.Exit(code=1)
+
+    mcp_config = {}
+    try:
+        mcp_config = mcp_mod.load_mcp_config()
+    except (ValueError, RuntimeError) as exc:
+        typer.echo(f"invalid MCP configuration: {exc}", err=True)
+        raise typer.Exit(code=1)
+
+    try:
+        llm = profiles_mod.build_llm(resolved)
+    except RuntimeError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=1)
+    tools = [Tool(name=TerminalTool.name), Tool(name=FileEditorTool.name)]
+    if resolved.system_prompt is not None:
+        typer.echo("using a custom system prompt -- OpenHands' built-in instructions are fully replaced")
+    return Agent(
+        llm=llm,
+        tools=tools,
+        system_prompt=resolved.system_prompt,
+        mcp_config=mcp_config,
+    )
+
+
+# --------------------------------------------------------------------------
 # demo-openhands
 # --------------------------------------------------------------------------
 
@@ -315,44 +751,33 @@ app.command("rate")(_make_annotate_command("rate"))
 @app.command("demo-openhands")
 def demo_openhands(
     prompt: str = typer.Argument(..., help="Single message to send the agent"),
-    model: str = typer.Option(..., "--model", help='e.g. "deepseek/deepseek-chat"'),
-    provider: str = typer.Option("unknown", "--provider"),
     profile_name: Optional[str] = typer.Option(None, "--profile-name"),
+    model: Optional[str] = typer.Option(None, "--model", help='e.g. "deepseek/deepseek-chat"'),
+    provider: Optional[str] = typer.Option(None, "--provider"),
     api_key: Optional[str] = typer.Option(
         None, "--api-key", help="Defaults to ${PROVIDER}_API_KEY from the environment"
     ),
     ollama_base_url: Optional[str] = typer.Option(None, "--ollama-base-url"),
     workspace: Optional[Path] = typer.Option(None, "--workspace"),
+    system_prompt: Optional[str] = typer.Option(
+        None, "--system-prompt", help="Inline full system-prompt override (replaces OpenHands' built-in one)"
+    ),
+    system_prompt_file: Optional[Path] = typer.Option(
+        None, "--system-prompt-file", help="Read the full system-prompt override from this file"
+    ),
     incognito: bool = typer.Option(False, "--incognito"),
 ) -> None:
     """Thin verification-only demo of the capture plumbing against a real
-    OpenHands conversation. NOT the daily-driver wrapper (deliberate,
-    per the plan)."""
-    try:
-        from pydantic import SecretStr
-
-        from openhands.sdk import LLM, Agent
-        from openhands.sdk.tool import Tool
-        from openhands.tools.file_editor import FileEditorTool
-        from openhands.tools.terminal import TerminalTool
-    except ImportError as exc:
-        typer.echo(f"napmem[openhands] extra is required for demo-openhands: {exc}", err=True)
-        raise typer.Exit(code=1)
+    OpenHands conversation. NOT the daily-driver wrapper -- see ``chat``.
+    Model/provider resolve via --profile-name -> --model -> the persisted
+    default profile (``napmem profile use``)."""
+    home = napmem_home()
+    resolved = _resolve_or_exit(
+        home, profile_name, model, provider, api_key, ollama_base_url, system_prompt, system_prompt_file
+    )
+    agent = _build_openhands_agent(resolved)
 
     from napmem.adapters.openhands import captured_conversation
-
-    resolved_api_key = api_key or os.environ.get(f"{provider.upper()}_API_KEY", "")
-    llm_kwargs: dict = dict(
-        usage_id="agent",
-        model=model,
-        api_key=SecretStr(resolved_api_key),
-        reasoning_effort="none",
-    )
-    if ollama_base_url:
-        llm_kwargs["ollama_base_url"] = ollama_base_url
-    llm = LLM(**llm_kwargs)
-    tools = [Tool(name=TerminalTool.name), Tool(name=FileEditorTool.name)]
-    agent = Agent(llm=llm, tools=tools)
 
     workdir = workspace or Path(tempfile.mkdtemp(prefix="napmem-demo-"))
     workdir.mkdir(parents=True, exist_ok=True)
@@ -360,15 +785,272 @@ def demo_openhands(
     with captured_conversation(
         agent=agent,
         workspace=str(workdir),
-        model=model,
-        provider=provider,
-        profile_name=profile_name,
+        home=home,
+        model=resolved.model,
+        provider=resolved.provider,
+        profile_name=resolved.profile_name,
         incognito=incognito,
-    ) as conversation:
-        conversation.send_message(prompt)
-        conversation.run()
+    ) as session:
+        session.conversation.send_message(prompt)
+        session.conversation.run()
 
     typer.echo(f"done. workspace={workdir}")
+
+
+# --------------------------------------------------------------------------
+# chat: the interactive daily-driver
+# --------------------------------------------------------------------------
+
+
+_CHAT_HELP_TEXT = """\
+/profile <name>  switch the active model/provider mid-session
+/profiles        list saved profiles
+/help            show this text
+exit | quit      end the session (Ctrl-D/Ctrl-C also work)\
+"""
+
+
+@app.command("chat")
+def chat(
+    profile_name: Optional[str] = typer.Option(None, "--profile-name"),
+    model: Optional[str] = typer.Option(None, "--model", help='e.g. "deepseek/deepseek-chat"'),
+    provider: Optional[str] = typer.Option(None, "--provider"),
+    api_key: Optional[str] = typer.Option(
+        None, "--api-key", help="Defaults to ${PROVIDER}_API_KEY from the environment"
+    ),
+    ollama_base_url: Optional[str] = typer.Option(None, "--ollama-base-url"),
+    workspace: Optional[Path] = typer.Option(None, "--workspace"),
+    persistence_dir: Optional[Path] = typer.Option(
+        None,
+        "--persistence-dir",
+        help="Base dir for OpenHands' own conversation-state persistence (default: NAPMEM_HOME/openhands_state)",
+    ),
+    system_prompt: Optional[str] = typer.Option(
+        None, "--system-prompt", help="Inline full system-prompt override (replaces OpenHands' built-in one)"
+    ),
+    system_prompt_file: Optional[Path] = typer.Option(
+        None, "--system-prompt-file", help="Read the full system-prompt override from this file"
+    ),
+    incognito: bool = typer.Option(False, "--incognito"),
+    no_extract: bool = typer.Option(
+        False, "--no-extract", help="Still auto-assemble the episode when the session ends, but skip extraction"
+    ),
+    resume: Optional[str] = typer.Option(
+        None,
+        "--resume",
+        help="Resume a previous session by its napmem session_id (use `napmem sessions list` to find one)",
+    ),
+) -> None:
+    """Interactive, multi-turn OpenHands session with full capture.
+
+    Unlike ``demo-openhands`` (one message, one run, exit), this loops: type
+    a message, watch the agent work (echoed live to the terminal), get
+    prompted again. Type ``exit``/``quit``, or press Ctrl-D/Ctrl-C, to end.
+    ``/profile <name>`` switches the active model mid-conversation (``/help``
+    for the full list of in-session commands).
+
+    When the session ends (unless --incognito), it is automatically
+    assembled into an episode, and -- unless --no-extract -- extraction runs
+    against it immediately: nothing further to run by hand. Model/provider
+    resolve via --profile-name -> --model -> the persisted default profile
+    (``napmem profile use``).
+
+    This is *OpenHands'* own conversation-state persistence (recoverable if
+    the process crashes mid-turn) -- separate from, and in addition to,
+    napmem's own raw-event capture, which happens unconditionally either
+    way. Every chat session records its OpenHands conversation identity
+    (``napmem sessions list``), so if you get dropped mid-session you can
+    pick the thread back up with ``napmem chat --resume <session_id>`` -- the
+    OpenHands event tree (including the working directory) is reloaded and
+    capture appends to the *same* napmem session, so assembly produces one
+    episode across both runs.
+    """
+    # A daily driver needs to be quiet. OpenHands' own default console
+    # output -- startup banner, INFO-level logging (profile loads,
+    # conversation/tool init, ...), and a rich "Message from Agent"/tool
+    # panel renderer -- is all opt-out, not opt-in, and was drowning out
+    # (and duplicating) our own TerminalEchoCallback output. Both env vars
+    # are read by openhands.sdk at import time, so this must happen before
+    # _build_openhands_agent (or anything else) imports it; `setdefault`
+    # so an operator who explicitly wants verbose logs (LOG_LEVEL=DEBUG)
+    # isn't silently overridden. The rich panel renderer itself is disabled
+    # per-conversation below via `visualizer=None` -- deliberately only for
+    # `chat`; `demo-openhands` keeps full verbosity, since showing
+    # everything is that command's actual job.
+    os.environ.setdefault("OPENHANDS_SUPPRESS_BANNER", "1")
+    os.environ.setdefault("LOG_LEVEL", "WARNING")
+
+    home = napmem_home()
+    resolved = _resolve_or_exit(
+        home, profile_name, model, provider, api_key, ollama_base_url, system_prompt, system_prompt_file
+    )
+    agent = _build_openhands_agent(resolved)
+    active = resolved  # tracks the last-active model/provider/system_prompt across /profile switches
+
+    from napmem.adapters.openhands import TerminalEchoCallback, captured_conversation
+    from napmem.events.envelope import EventType
+
+    # --resume reopens a prior chat's OpenHands conversation in-place: reuse
+    # the recorded OpenHands conversation UUID + persistence dir + workspace so
+    # OpenHands reloads its persisted event tree (and we land back in the same
+    # working directory, file state intact), and reuse the napmem session_id so
+    # capture keeps appending to the same session.
+    resume_session = None
+    if resume is not None:
+        resume_session = get_resumable_session(resume, home=home)
+        if resume_session is None:
+            typer.echo(
+                f"no resumable session '{resume}' -- see `napmem sessions list` "
+                "for sessions recorded by a prior `napmem chat` run",
+                err=True,
+            )
+            raise typer.Exit(code=1)
+        workspace = Path(resume_session.workspace)
+
+    workdir = workspace or Path(tempfile.mkdtemp(prefix="napmem-chat-"))
+    workdir.mkdir(parents=True, exist_ok=True)
+    if resume_session is not None:
+        # The persisted OpenHands state lives under the recorded base dir, not
+        # under any --persistence-dir the user might pass on the resume line.
+        persistence_base = Path(resume_session.persistence_dir)
+    else:
+        persistence_base = persistence_dir or (home / "openhands_state")
+    persistence_base.mkdir(parents=True, exist_ok=True)
+    typer.echo(
+        f"workspace={workdir}  model={active.model}"
+        f"  {'[resumed session]' if resume_session else ''}"
+        "  (type 'exit'/Ctrl-D to end, '/help' for in-session commands)"
+    )
+
+    with captured_conversation(
+        agent=agent,
+        workspace=str(workdir),
+        home=home,
+        model=active.model,
+        provider=active.provider,
+        profile_name=active.profile_name,
+        persistence_dir=str(persistence_base),
+        incognito=incognito,
+        extra_callbacks=[TerminalEchoCallback()],
+        visualizer=None,  # see the quiet-daily-driver comment above
+        session_id=resume_session.session_id if resume_session else None,
+        conversation_id=resume_session.openhands_conversation_id if resume_session else None,
+    ) as session:
+        if resume_session is not None:
+            # Refresh metadata (workspace/persistence now canonicalized) on
+            # resume so a later resume stays consistent.
+            record_resumable_session(
+                resume_session.session_id,
+                openhands_conversation_id=resume_session.openhands_conversation_id,
+                workspace=str(workdir),
+                persistence_dir=str(persistence_base),
+                home=home,
+            )
+        else:
+            record_resumable_session(
+                session.session_id,
+                openhands_conversation_id=str(session.conversation.state.id),
+                workspace=str(workdir),
+                persistence_dir=str(persistence_base),
+                home=home,
+            )
+        conversation = session.conversation
+        while True:
+            try:
+                line = input("> ")
+            except (EOFError, KeyboardInterrupt):
+                typer.echo("\nending session.")
+                break
+            stripped = line.strip()
+
+            if stripped in {"exit", "quit"}:
+                break
+            if not stripped:
+                continue
+            if stripped == "/help":
+                typer.echo(_CHAT_HELP_TEXT)
+                continue
+            if stripped == "/profiles":
+                rows = profiles_mod.list_profiles(home)
+                if not rows:
+                    typer.echo("no saved profiles -- `napmem profile save <name> --model ...`")
+                for row in rows:
+                    marker = " (default)" if row["is_default"] else ""
+                    prompt_note = "  [custom system prompt]" if row["system_prompt_source"] else ""
+                    typer.echo(f"  {row['name']}  {row['model']}  provider={row['provider']}{marker}{prompt_note}")
+                continue
+            if stripped.startswith("/profile "):
+                name = stripped[len("/profile ") :].strip()
+                try:
+                    new_resolved = profiles_mod.resolve_llm(home, profile_name=name)
+                except (ProfileNotFoundError, ProfileResolutionError) as exc:
+                    typer.echo(str(exc), err=True)
+                    continue
+                # Agent is frozen (pydantic), but Conversation.agent is a
+                # plain reassignable attribute -- the same swap pattern the
+                # SDK's own internal ACP model-switching code uses (see
+                # docs/episode-architecture.md for the verified-against-
+                # installed-SDK caveat this relies on). Switching profiles
+                # switches everything about it, including system_prompt --
+                # if the new profile has none stored, that means reverting
+                # to OpenHands' own default, not keeping whatever was active
+                # before (consistent with model/provider/api_key, which are
+                # fully replaced too, never merged).
+                new_llm = profiles_mod.build_llm(new_resolved)
+                conversation.agent = conversation.agent.model_copy(
+                    update={"llm": new_llm, "system_prompt": new_resolved.system_prompt}
+                )
+                session.recorder.record(
+                    EventType.MODEL_REQUEST_METADATA,
+                    payload={
+                        "model": new_resolved.model,
+                        "provider": new_resolved.provider,
+                        "profile_name": new_resolved.profile_name,
+                        "reason": "profile_switch",
+                    },
+                )
+                active = new_resolved
+                prompt_note = "  [custom system prompt]" if new_resolved.system_prompt else ""
+                typer.echo(f"switched to '{name}' ({active.model}){prompt_note}")
+                continue
+
+            conversation.send_message(line)
+            with _thinking_indicator("Thinking"):
+                conversation.run()
+
+        session_id = session.session_id
+
+    typer.echo(f"done. workspace={workdir}")
+
+    if incognito:
+        return
+
+    try:
+        episode = assemble_episode_from_session(home, session_id)
+    except ValueError as exc:
+        typer.echo(f"could not assemble episode: {exc}", err=True)
+        return
+    typer.echo(f"assembled episode {episode.derived_id} from {len(episode.source_event_ids)} event(s)")
+
+    if no_extract:
+        return
+    try:
+        with _thinking_indicator("Extracting"):
+            proposal, written = run_extraction(
+                home,
+                episode.derived_id,
+                model=active.model,
+                provider=active.provider,
+                api_key=active.api_key,
+                ollama_base_url=active.ollama_base_url,
+            )
+    except SensitiveEpisodeError as exc:
+        typer.echo(f"skipped extraction: {exc}", err=True)
+        return
+    except (ExtractionParseError, RuntimeError) as exc:
+        typer.echo(f"extraction failed: {exc}", err=True)
+        return
+    typer.echo(f"extracted {len(proposal.nodes)} node(s), {len(proposal.relationships)} relationship(s)")
 
 
 # --------------------------------------------------------------------------

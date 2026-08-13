@@ -9,11 +9,13 @@ data and makes the on-disk layout trivially relocatable for tests (via the
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 
 NAPMEM_HOME_ENV_VAR = "NAPMEM_HOME"
 _DEFAULT_HOME = "~/.napmem"
+_DIR_MODE = 0o700
 
 
 def napmem_home() -> Path:
@@ -73,6 +75,35 @@ def device_file(home: Path | None = None) -> Path:
 
 def capture_errors_log(home: Path | None = None) -> Path:
     return (home or napmem_home()) / "capture.errors.log"
+
+
+def profiles_file(home: Path | None = None) -> Path:
+    return (home or napmem_home()) / "profiles.json"
+
+
+def atomic_write_json(path: Path, data: dict, mode: int) -> None:
+    """Write ``data`` as JSON to ``path`` via tmp-then-rename, ``mode``-permissioned.
+
+    Shared by :mod:`napmem.device` (``device.json``) and
+    :mod:`napmem.cli.profiles` (``profiles.json``) -- a crash mid-write can
+    never leave a corrupt/partial file behind, and the parent directory is
+    locked to ``0700`` along the way.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    os.chmod(path.parent, _DIR_MODE)
+    tmp_path = path.with_name(f".{path.name}.tmp-{os.getpid()}")
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(data, f, indent=2, sort_keys=True)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp_path, mode)
+        os.replace(tmp_path, path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def append_capture_log(record: dict, home: Path | None = None) -> None:

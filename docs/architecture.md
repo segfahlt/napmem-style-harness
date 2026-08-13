@@ -59,18 +59,48 @@ src/napmem/
     base.py              shared, harness-agnostic adapter helpers
     openhands.py          the only OpenHands-specific file
   query.py               read-side raw-event scanning helpers (no index; see below)
+  mcp.py                 persistent MCP-server config (NAPMEM_HOME/mcp.json)
+  session_registry.py    resume metadata: napmem session_id -> OpenHands conversation identity
   derived/                episode/node/relationship layer -- see docs/episode-architecture.md
     record.py              DerivedRecord: the derived-layer's frozen, hashed envelope
     recorder.py             fail-loud writer (record_episode/record_node/record_relationship)
     assembler.py             default one-session-to-one-episode heuristic
     store.py, query.py       storage/read-side helpers, mirroring events/ and query.py
-  cli/main.py            `napmem` Typer CLI
+    extract.py               model-based node/relationship proposals -- see docs/episode-architecture.md
+  cli/
+    profiles.py            named model/provider profiles (LLMProfileStore-backed) -- see docs/episode-architecture.md
+    main.py                 `napmem` Typer CLI
 ```
+
+`napmem demo-openhands` stays a single-turn, verification-only demo of the
+capture plumbing. `napmem chat` is the actual interactive daily-driver --
+same underlying `captured_conversation`, looped, with a
+`TerminalEchoCallback` (also in `adapters/openhands.py`) printing the
+conversation live via an additive `extra_callbacks` seam that
+`demo-openhands` doesn't use. `chat` also auto-assembles (and, unless
+`--no-extract`, auto-extracts) an episode when the session ends, and
+supports switching models mid-session via `/profile <name>` -- see
+`docs/episode-architecture.md` for both.
+
+Two napmem-side storefronts extend that driver:
+
+- **MCP servers** (`napmem.mcp`): registered once via `napmem mcp add`,
+  persisted at `NAPMEM_HOME/mcp.json` (`0600`), and attached to every
+  `Agent` as `mcp_config`. OpenHands turns each enabled server into agent
+  tools at run time, and re-connects the same servers when a conversation is
+  resumed.
+- **Session resume** (`napmem.session_registry`): every `chat` run writes a
+  small `sessions.json` sidecar mapping its napmem `session_id` to the
+  OpenHands conversation identity (conversation UUID + persistence dir +
+  workspace). `napmem chat --resume <session_id>` reopens that conversation
+  in place -- OpenHands reloads its persisted event tree and the same working
+  directory, while capture keeps appending to the *same* napmem session, so
+  final assembly is one episode across both runs.
 
 ## Data flow: a captured OpenHands session
 
-1. `napmem demo-openhands` (or any future daily-driver wrapper) builds an
-   OpenHands `Agent`/`LLM` and calls
+1. `napmem demo-openhands` (single-turn) or `napmem chat` (interactive,
+   looped) builds an OpenHands `Agent`/`LLM` and calls
    `napmem.adapters.openhands.captured_conversation(...)`.
 2. That context manager constructs an `EventRecorder` for the session (or,
    if `incognito=True`, one whose `record()` is an unconditional no-op),

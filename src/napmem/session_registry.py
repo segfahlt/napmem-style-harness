@@ -15,6 +15,14 @@ atomic-write/``0600`` convention as ``profiles.json``/``mcp.json`` -- metadata
 only, no secrets). There is deliberately no OpenHands import here, so the
 module stays importable, and ``sessions list`` usable, without the
 ``napmem[openhands]`` extra.
+
+Each entry also carries an ``archived`` flag. Auto-resume (the ``napmem chat``
+prompt that offers to continue the most recent non-archived session for a
+workspace) keys off that flag: :func:`latest_active_session` returns the newest
+non-archived session for a directory, and :func:`mark_archived` lets a session
+be "parked" so the heuristic stops offering it -- a pure, reversible metadata
+bit (the raw events, OpenHands persistence, and any episode stay on disk, and
+the session is still resumable explicitly by id).
 """
 
 from __future__ import annotations
@@ -63,6 +71,7 @@ class SessionResume:
         "persistence_dir",
         "created_at",
         "updated_at",
+        "archived",
     )
 
     def __init__(
@@ -73,6 +82,7 @@ class SessionResume:
         persistence_dir: str,
         created_at: str,
         updated_at: str,
+        archived: bool = False,
     ) -> None:
         self.session_id = session_id
         self.openhands_conversation_id = openhands_conversation_id
@@ -80,6 +90,7 @@ class SessionResume:
         self.persistence_dir = persistence_dir
         self.created_at = created_at
         self.updated_at = updated_at
+        self.archived = archived
 
 
 def record_session(
@@ -88,13 +99,15 @@ def record_session(
     openhands_conversation_id: str,
     workspace: str,
     persistence_dir: str,
+    archived: bool = False,
     home: Optional[Path] = None,
 ) -> None:
     """Remember the OpenHands identity of ``session_id`` so it can be resumed.
 
     Called once when a chat session opens. Overwrites any prior entry (a
     re-entered session_id is a programming error upstream, but last-write-wins
-    keeps this sidecar trivially idempotent).
+    keeps this sidecar trivially idempotent). ``archived`` marks a session the
+    auto-resume heuristic should skip (see :func:`mark_archived`).
     """
     now = datetime.now(timezone.utc).isoformat()
     home = home or napmem_home()
@@ -103,6 +116,7 @@ def record_session(
         "openhands_conversation_id": openhands_conversation_id,
         "workspace": workspace,
         "persistence_dir": persistence_dir,
+        "archived": bool(archived),
         "created_at": now,
         "updated_at": now,
     }
@@ -122,11 +136,54 @@ def get_session(session_id: str, home: Optional[Path] = None) -> Optional[Sessio
         persistence_dir=entry.get("persistence_dir", ""),
         created_at=entry.get("created_at", ""),
         updated_at=entry.get("updated_at", ""),
+        archived=bool(entry.get("archived", False)),
     )
 
 
+def mark_archived(session_id: str, home: Optional[Path] = None) -> bool:
+    """Mark ``session_id`` archived so auto-resume stops offering it.
+
+    Pure metadata -- the raw events, OpenHands persistence, and any assembled
+    episode are all left on disk, and the session can always be reopened
+    explicitly with ``napmem chat --resume <session_id>``. Returns ``True`` if
+    the session existed and was updated, ``False`` if it was already unknown.
+    """
+    home = home or napmem_home()
+    sidecar = _read_sidecar(home)
+    entry = sidecar["sessions"].get(session_id)
+    if entry is None:
+        return False
+    entry["archived"] = True
+    entry["updated_at"] = datetime.now(timezone.utc).isoformat()
+    _write_sidecar(home, sidecar)
+    return True
+
+
+def latest_active_session(workspace: str, home: Optional[Path] = None) -> Optional[SessionResume]:
+    """Return the most recent non-archived session for ``workspace``, or ``None``.
+
+    This is the auto-resume heuristic: for a given working directory, the
+    session worth offering to continue is the newest one that hasn't been
+    archived (see :func:`mark_archived`). ``workspace`` is matched as a string
+    against each recorded session's ``workspace``.
+    """
+    home = home or napmem_home()
+    best: Optional[SessionResume] = None
+    for row in list_sessions(home):
+        if row.get("archived"):
+            continue
+        if row.get("workspace") != workspace:
+            continue
+        candidate = get_session(row["session_id"], home)
+        if candidate is None:
+            continue
+        if best is None or row["updated_at"] > best.updated_at:
+            best = candidate
+    return best
+
+
 def list_sessions(home: Optional[Path] = None) -> list[dict]:
-    """Return ``[{"session_id", "workspace", "updated_at"}, ...]``, newest first."""
+    """Return ``[{"session_id", "workspace", "updated_at", "archived"}, ...]`` newest first."""
     home = home or napmem_home()
     sidecar = _read_sidecar(home)
     rows = []
@@ -138,7 +195,33 @@ def list_sessions(home: Optional[Path] = None) -> list[dict]:
                 "workspace": entry.get("workspace", ""),
                 "persistence_dir": entry.get("persistence_dir", ""),
                 "updated_at": entry.get("updated_at", ""),
+                "archived": bool(entry.get("archived", False)),
             }
         )
     rows.sort(key=lambda r: r["updated_at"], reverse=True)
     return rows
+
+
+def list_workspaces(home: Optional[Path] = None) -> list[dict]:
+    """Return deduplicated workspaces used by chat sessions, newest first.
+
+    Every chat session records the workspace it ran in (see
+    :func:`record_session`), so this is a simple aggregate of that sidecar:
+    ``[{"workspace", "session_count", "last_used"}, ...]`` ordered by most
+    recently used. Unknown/blank workspaces are dropped. This is how an
+    operator can survey every ``napmem chat`` working directory they've
+    created.
+    """
+    home = home or napmem_home()
+    by_workspace: dict[str, dict] = {}
+    for session in list_sessions(home):
+        ws = session.get("workspace")
+        if not ws:
+            continue
+        aggregate = by_workspace.setdefault(
+            ws, {"workspace": ws, "session_count": 0, "last_used": ""}
+        )
+        aggregate["session_count"] += 1
+        if session.get("updated_at") and session.get("updated_at") > aggregate["last_used"]:
+            aggregate["last_used"] = session["updated_at"]
+    return sorted(by_workspace.values(), key=lambda r: r["last_used"], reverse=True)

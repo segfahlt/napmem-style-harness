@@ -43,8 +43,67 @@ Repo root (dev machine): `/home/segfahlt/development/napmem-style-harness`
 - `/profile <name>` / `/profiles` / `/mcp` / `/help` — napmem-handled, never sent to
   the agent.
 - `!<command>` — host-shell escape (run in `workdir`), uses the user's `$SHELL` via
-  `subprocess.run(shell=True)`. Deliberately NOT captured as napmem events.
+  `subprocess.Popen(shell=True)`. Output is streamed line-by-line back into the session
+  (two reader threads drain stdout/stderr concurrently, so a mixed stdio burst can't
+  deadlock the chat loop) rather than buffered until exit — keeps `!tail -f`/`!watch`
+  live. Deliberately NOT captured as napmem events.
+- `_run_host_command` prints `(ok, no output)` when a command exits 0 with zero lines
+  echoed, so a successful-but-silent command (e.g. `!ls` on an empty dir) isn't mistaken
+  for a broken command.
+- **Default workspace is `~/napmem`**, not a throwaway `mkdtemp` (`chat` line:
+  `workdir = workspace or (Path.home() / "napmem")`). Changing this was the real fix for
+  `!ls` showing nothing — the old behavior dropped every session into a fresh empty temp
+  dir. `demo-openhands` keeps its `mkdtemp` sandbox (it's a verification demo).
+- `napmem workspaces list` (CLI) **and** the in-chat `/workspaces` both aggregate **unique**
+  workspaces from the resume sidecar `sessions.json` (`session_registry.list_workspaces`):
+  one row per directory with `session_count` + `last_used`, sorted newest-first. Each chat
+  records its workspace on open, so `/workspaces` at minimum always shows the current
+  session's dir (`~/napmem` by default) — the "no workspaces yet" branch is effectively
+  unreachable mid-session.
 - Anything else (non-`/`, non-`!`) is sent to the agent via `conversation.send_message`.
+
+## Segment sweep safety (DATA-LOSS BUG, fixed)
+- `napmem doctor` calls bare `recover_orphaned_segments(events_root, device)` which, before
+  the fix, finalized **every** `.part` for the device with no `exclude`/marker. Running it
+  while a `napmem chat` is live races the recorder's active segment and **drops events** —
+  this actually happened (lost target session's 123 raw events). Never run `doctor`/recovery
+  while a chat is running, and prefer a freshly-restarted recorder.
+- Fix: `SegmentStore` writes a `{device_dir}/.active` pidfile naming its current active
+  `.part` (on open/resume/rotate; dropped on `close()`/`__del__`). `recover_orphaned_segments`
+  honors it: if the recorded pid is alive the live segment is skipped, so a separate process's
+  sweep can't stomp it; once the pid dies it's swept normally. Regression tests:
+  `test_recover_does_not_finalize_segment_of_live_recorder`,
+  `test_recover_finalizes_after_recorder_stops`.
+
+## Model extraction: relationship endpoint resolution (FIXED noisiness)
+- Source `src/napmem/derived/extract.py`. `write_extraction` used to be
+  **fail-loud on a single unresolved relationship endpoint** (`from_ref`/`to_ref`
+  that matched neither a proposed node's `local_id` nor one of the episode's raw
+  `source_event_ids`) — one dangling edge aborted the entire write, so the
+  chat-on-exit extraction kept printing "extraction failed" and threw away every
+  valid node + edge whenever the model (esp. local Ollama) invented/garbled an id.
+- Fix: unresolvable relationship endpoints are now a **skip, not a fatal**. The
+  relationship is dropped and surfaced via `ExtractionWriteResult.skipped_relationships`
+  (new result object returned by both `write_extraction` and `run_extraction`,
+  replacing the old bare `list[DerivedRecord]`); every node and every resolvable
+  relationship still lands. Both CLI paths (`episodes extract` and chat-on-exit)
+  print a `(skipped N relationship(s) with unresolvable endpoints)` note instead of
+  failing. Malformed LLM *output* still raises `ExtractionParseError` — only
+  unresolved *endpoints* fail soft. Tests: `tests/unit/test_extract.py`.
+
+## Auto-resume + archiving sessions (chat ergonomics)
+- `chat` (no `--resume`/`--new`) offers to continue the **most recent
+  non-archived** session for the workspace (`session_registry.latest_active_session`)
+  via an `input()` prompt `Resume session <id> ...? [Y/n]`. Enter resumes, `n`/
+  `--new` starts fresh. Workspace is only a *hint* for which thread to offer,
+  never the session's identity; resume is never silent (always prompted).
+- `session_registry.SessionResume` gained an `archived` flag (+ `mark_archived`,
+  `latest_active_session`). `/archive` in-chat and `napmem sessions archive <id>`
+  (with `--unarchive`) park a thread so auto-resume skips it. Pure metadata:
+  raw events / OpenHands persistence / episode stay on disk; the session remains
+  explicitly resumable by id. Re-recording a session clears archived unless
+  passed again.
+- `--resume` and `--new` are mutually exclusive (CLI errors on both).
 
 ## Test run
 `uv run pytest -q` (or `.venv/bin/python -m pytest -q`). Full suite green.

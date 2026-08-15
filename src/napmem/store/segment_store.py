@@ -21,6 +21,14 @@ whole tree for stale ``.part`` files (e.g. left behind by an unclean
 shutdown on a previous day) and finalizes them into ``.zst``; this runs
 automatically when :class:`napmem.recorder.EventRecorder` starts up, and
 explicitly via ``napmem doctor``.
+
+Sweep safety: each :class:`SegmentStore` keeps a ``.active`` pidfile naming
+the ``.part`` it currently owns. ``recover_orphaned_segments`` honors that
+pidfile, so a sweep from a *different* process (``napmem doctor``) while
+another capture is still running will skip the live segment and never race
+it -- finalizing a concurrently-written segment would drop its unwritten
+events. When the owning process dies the pid goes stale and the segment is
+swept normally on a later run.
 """
 
 from __future__ import annotations
@@ -39,6 +47,7 @@ DEFAULT_MAX_AGE = timedelta(hours=1)
 
 _PART_SUFFIX = ".jsonl.part"
 _ZST_SUFFIX = ".jsonl.zst"
+_ACTIVE_MARKER_NAME = ".active"
 
 
 class AppendableRecord(Protocol):
@@ -121,19 +130,58 @@ def _finalize_segment(part_path: Path) -> Path:
     return zst_path
 
 
+def _live_active_segment(device_dir: Path) -> Path | None:
+    """Return the ``.part`` a currently-running recorder owns, if any.
+
+    Reads the ``.active`` pidfile the live :class:`SegmentStore` keeps. If
+    the recorded pid is still alive we treat that segment as owned by a live
+    capture (finalizing it would race the concurrent writer and drop events);
+    a stale pidfile -- dead process, whether clean exit or crash, since flock
+    died with it -- names nothing live and is ignored.
+    """
+    marker = device_dir / _ACTIVE_MARKER_NAME
+    if not marker.exists():
+        return None
+    try:
+        pid_s, seg_name = marker.read_text(encoding="utf-8").strip().split()
+    except (OSError, ValueError):
+        return None
+    try:
+        os.kill(int(pid_s), 0)
+    except ProcessLookupError:
+        return None  # pid not alive -> not a live owner
+    except PermissionError:
+        pass  # exists but not ours; treat as live
+    except (ValueError, OSError):
+        return None
+    # Locate the owned segment under its actual day directory.
+    matches = list(device_dir.glob(f"*/*/*/{seg_name}"))
+    return matches[0] if matches else None
+
+
 def recover_orphaned_segments(events_root: Path, device_id: str, exclude: Path | None = None) -> list[str]:
     """Finalize any stale ``.part`` files for a device, fixing truncation first.
 
     ``exclude`` lets a live :class:`SegmentStore` skip its own currently-open
-    active segment when it calls this at startup.
+    active segment when it calls this at startup. Independently, the ``.active``
+    pidfile is honored so a *different* concurrently-running capture process's
+    active segment is never finalized either -- finalizing it would race the
+    live writer and silently drop its events (the failure mode fixed here).
     """
     device_dir = events_root / device_id
     finalized: list[str] = []
     if not device_dir.exists():
         return finalized
 
-    for part_path in sorted(device_dir.glob("*/*/*/*" + _PART_SUFFIX)):
+    live = _live_active_segment(device_dir)
+
+    def _is_live(part_path: Path) -> bool:
         if exclude is not None and part_path.resolve() == exclude.resolve():
+            return True
+        return live is not None and part_path.resolve() == live.resolve()
+
+    for part_path in sorted(device_dir.glob("*/*/*/*" + _PART_SUFFIX)):
+        if _is_live(part_path):
             continue
         _fix_truncated_tail(part_path)
         zst_path = _finalize_segment(part_path)
@@ -168,6 +216,35 @@ class SegmentStore:
     def active_path(self) -> Path | None:
         return self._active_path
 
+    def _marker_path(self) -> Path:
+        return (self._events_root / self._device_id) / _ACTIVE_MARKER_NAME
+
+    def _write_active_marker(self) -> None:
+        """Record which ``.part`` this store owns, so orphan-recovery won't touch it."""
+        assert self._active_path is not None
+        self._marker_path().write_text(
+            f"{os.getpid()} {self._active_path.name}\n", encoding="utf-8"
+        )
+
+    def _drop_active_marker(self) -> None:
+        """Remove the pidfile only if it still names this store's active segment."""
+        marker = self._marker_path()
+        try:
+            if marker.exists() and self._active_path is not None:
+                if marker.read_text(encoding="utf-8").strip().endswith(self._active_path.name):
+                    marker.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    def close(self) -> None:
+        self._drop_active_marker()
+
+    def __del__(self) -> None:  # noqa: D105 - best-effort pidfile hygiene
+        try:
+            self._drop_active_marker()
+        except Exception:
+            pass
+
     def _open_or_resume_active(self, now: datetime) -> None:
         day_dir = _day_dir(self._events_root, self._device_id, now)
         day_dir.mkdir(parents=True, exist_ok=True)
@@ -184,6 +261,7 @@ class SegmentStore:
             segment_id = str(ULID())
             self._active_path = day_dir / f"{segment_id}{_PART_SUFFIX}"
             self._active_path.touch(mode=0o600, exist_ok=True)
+        self._write_active_marker()
 
     def _segment_id(self) -> str:
         assert self._active_path is not None

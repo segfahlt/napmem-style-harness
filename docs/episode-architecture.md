@@ -243,11 +243,16 @@ combined by `run_extraction`):
   Malformed output raises `ExtractionParseError` — no best-effort salvage.
 - **Write** resolves each relationship's endpoints against the just-written
   nodes' `local_id`s first, then against the episode's raw
-  `source_event_ids`; an endpoint matching neither raises loudly rather
-  than being silently dropped. Not transactional: nodes already written
-  before a bad relationship reference stays on disk (consistent with the
-  rest of the derived layer's append-only, fail-loud design — nothing here
-  is ever rolled back or mutated).
+  `source_event_ids`. A relationship whose endpoint matches neither is a bad
+  *proposal* (real models routinely invent or garble ids), so it is skipped
+  and reported via `ExtractionWriteResult.skipped_relationships` rather than
+  allowed to abort the write — every node and every resolvable edge still
+  lands, because dropping one dangling edge beats throwing away the whole
+  extraction. Not transactional: what has been written before a skipped edge
+  stays on disk (consistent with the rest of the derived layer's append-only,
+  fail-loud design — nothing here is ever rolled back or mutated, and
+  malformed *output* still raises `ExtractionParseError`, only unresolvable
+  relationship endpoints fail soft).
 
 **Privacy gate.** Extraction sends an episode's content to an external LLM
 provider -- a materially different exposure than local storage, which

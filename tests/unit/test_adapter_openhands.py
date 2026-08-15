@@ -470,6 +470,41 @@ def test_chat_resume_reuses_stored_identity(napmem_home: Path, monkeypatch) -> N
 
 
 # --------------------------------------------------------------------------
+# workspaces list: aggregate unique workspaces from the resume registry
+# --------------------------------------------------------------------------
+
+
+def test_workspaces_list_empty(napmem_home: Path) -> None:
+    res = runner.invoke(cli_main.app, ["workspaces", "list"])
+    assert res.exit_code == 0, res.output
+    assert "no workspaces yet" in res.output
+
+
+def test_workspaces_list_aggregates_unique_dirs(napmem_home: Path) -> None:
+    record_resumable_session(
+        "s1", openhands_conversation_id="1" * 36, workspace=str(napmem_home / "ws-a"),
+        persistence_dir=str(napmem_home / "state-a"), home=napmem_home,
+    )
+    record_resumable_session(
+        "s2", openhands_conversation_id="2" * 36, workspace=str(napmem_home / "ws-b"),
+        persistence_dir=str(napmem_home / "state-b"), home=napmem_home,
+    )
+    # Second use of ws-a collapses to one row with session_count=2.
+    record_resumable_session(
+        "s3", openhands_conversation_id="3" * 36, workspace=str(napmem_home / "ws-a"),
+        persistence_dir=str(napmem_home / "state-a"), home=napmem_home,
+    )
+
+    res = runner.invoke(cli_main.app, ["workspaces", "list"])
+    assert res.exit_code == 0, res.output
+    out = res.output
+    # ws-a was used most recently (recorded last), so it lists first.
+    assert out.index(str(napmem_home / "ws-a")) < out.index(str(napmem_home / "ws-b"))
+    assert "sessions=2" in out.split(str(napmem_home / "ws-a"))[1]
+    assert "sessions=1" in out.split(str(napmem_home / "ws-b"))[1]
+
+
+# --------------------------------------------------------------------------
 # chat in-session commands: /mcp list and !<shell escape>
 # --------------------------------------------------------------------------
 
@@ -522,6 +557,33 @@ def test_chat_slash_mcp_empty_state(napmem_home: Path, monkeypatch) -> None:
     assert "no MCP servers registered" in res.output
 
 
+def test_chat_slash_workspaces_shows_current_session_workspace(napmem_home: Path, monkeypatch) -> None:
+    # A session records its own workspace as soon as it opens, so by the time
+    # /workspaces runs there is always at least the default `~/napmem` entry.
+    res = _drive_chat_loop(napmem_home, monkeypatch, ["/workspaces", "exit"])
+    assert res.exit_code == 0, res.output
+    assert str(Path.home() / "napmem") in res.output
+    assert "sessions=1" in res.output
+    assert "/workspaces" not in res.output  # handled locally, never sent to the agent
+
+
+def test_chat_slash_workspaces_lists_known_workspaces(napmem_home: Path, monkeypatch) -> None:
+    record_resumable_session(
+        "ws1", openhands_conversation_id="1" * 36, workspace=str(napmem_home / "ws-a"),
+        persistence_dir=str(napmem_home / "state"), home=napmem_home,
+    )
+    record_resumable_session(
+        "ws2", openhands_conversation_id="2" * 36, workspace=str(napmem_home / "ws-b"),
+        persistence_dir=str(napmem_home / "state"), home=napmem_home,
+    )
+
+    res = _drive_chat_loop(napmem_home, monkeypatch, ["/workspaces", "exit"])
+    assert res.exit_code == 0, res.output
+    assert str(napmem_home / "ws-a") in res.output
+    assert str(napmem_home / "ws-b") in res.output
+    assert "sessions=1" in res.output
+
+
 def test_chat_bang_runs_host_command_in_workspace(napmem_home: Path, monkeypatch) -> None:
     res = _drive_chat_loop(napmem_home, monkeypatch, ["!echo hello-from-workspace", "/mcp", "exit"])
     assert res.exit_code == 0, res.output
@@ -531,3 +593,28 @@ def test_chat_bang_runs_host_command_in_workspace(napmem_home: Path, monkeypatch
 def test_chat_bang_reports_nonzero_exit(napmem_home: Path, monkeypatch) -> None:
     res = _drive_chat_loop(napmem_home, monkeypatch, ["!exit 3", "exit"])
     assert "exit status 3" in res.output
+
+
+def test_chat_bang_streams_stdout_and_stderr(napmem_home: Path, monkeypatch) -> None:
+    # Both streams must flow through into the session. The old
+    # capture_output+replay implementation withheld stderr too, so assert both
+    # appear. The threaded reader is what keeps a mixed stdio burst from
+    # deadlocking the chat loop.
+    res = _drive_chat_loop(
+        napmem_home, monkeypatch, ["!echo OUT-LINE; echo ERR-LINE 1>&2", "exit"]
+    )
+    assert res.exit_code == 0, res.output
+    assert "OUT-LINE" in res.output
+    assert "ERR-LINE" in res.output
+
+
+def test_chat_bang_streams_output_produced_before_exit(napmem_home: Path, monkeypatch) -> None:
+    # Regression: output emitted partway through a long-running command must be
+    # delivered, not dropped when the process later exits (the buffered
+    # capture path delivered it, but only *after* exit -- invisible vs. a
+    # session that never returns). All three lines must be present.
+    cmd = "printf 'line-A\\n'; sleep 1; echo line-B"
+    res = _drive_chat_loop(napmem_home, monkeypatch, [f"!{cmd}", "exit"])
+    assert res.exit_code == 0, res.output
+    assert "line-A" in res.output
+    assert "line-B" in res.output

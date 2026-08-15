@@ -60,18 +60,23 @@ from napmem.query import (
 from napmem.sequence import sequence_for_device
 from napmem.session_registry import (
     get_session as get_resumable_session,
+    latest_active_session,
     list_sessions as list_resumable_sessions,
+    list_workspaces as list_known_workspaces,
+    mark_archived as mark_session_archived,
     record_session as record_resumable_session,
 )
 from napmem.store.segment_store import recover_orphaned_segments
 
 app = typer.Typer(add_completion=False, no_args_is_help=True)
 sessions_app = typer.Typer(add_completion=False, no_args_is_help=True)
+workspaces_app = typer.Typer(add_completion=False, no_args_is_help=True)
 episodes_app = typer.Typer(add_completion=False, no_args_is_help=True)
 nodes_app = typer.Typer(add_completion=False, no_args_is_help=True)
 profile_app = typer.Typer(add_completion=False, no_args_is_help=True)
 mcp_app = typer.Typer(add_completion=False, no_args_is_help=True)
 app.add_typer(sessions_app, name="sessions")
+app.add_typer(workspaces_app, name="workspaces")
 app.add_typer(episodes_app, name="episodes")
 app.add_typer(nodes_app, name="nodes")
 app.add_typer(profile_app, name="profile")
@@ -166,17 +171,28 @@ def sessions_list(
         typer.echo("no sessions found")
         return
 
-    resumable = {r["session_id"] for r in list_resumable_sessions(home)}
+    registry = {r["session_id"]: r for r in list_resumable_sessions(home)}
 
     for session_id, info in rows:
-        marker = "  [resume]" if session_id in resumable else ""
+        entry = registry.get(session_id)
+        if entry is None:
+            marker = ""
+        elif entry["archived"]:
+            marker = "  [archived]"
+        else:
+            marker = "  [resume]"
         typer.echo(
             f"{session_id}  {info['first_seen'].isoformat()}  "
             f"source_harness={info['source_harness']}  device={info['device_id']}  "
             f"events={info['count']}{marker}"
         )
-    if resumable:
-        typer.echo("note: `napmem chat --resume <session_id>` reopens a [resume] session")
+    active = registry and any(not e["archived"] for e in registry.values())
+    if active:
+        typer.echo(
+            "note: `napmem chat` auto-offers the [resume] session for your workspace; "
+            "`napmem chat --resume <session_id>` reopens any session by id; "
+            "`napmem sessions archive <session_id>` parks one so it's skipped"
+        )
 
 
 @sessions_app.command("show")
@@ -201,6 +217,67 @@ def sessions_show(session_id: str) -> None:
                 f"              artifact={e.artifact_ref.sha256[:12]}... "
                 f"({e.artifact_ref.size}B, {e.artifact_ref.content_type})"
             )
+
+
+@sessions_app.command("archive")
+def sessions_archive(
+    session_id: str,
+    unarchive: bool = typer.Option(False, "--unarchive", help="Undo; make the session resumable again"),
+) -> None:
+    """Park a session so auto-resume stops offering it.
+
+    Pure metadata -- the raw events, OpenHands persistence, and any assembled
+    episode all stay on disk. An archived session no longer shows up as the
+    auto-resume candidate for its workspace (``napmem chat`` starts fresh there
+    instead), but it can still be reopened explicitly with
+    ``napmem chat --resume <session_id>``. Re-run with ``--unarchive`` to
+    restore it as a resume candidate.
+    """
+    if unarchive:
+        # Unarchive is just re-recording the current metadata without the flag.
+        entry = get_resumable_session(session_id, home=napmem_home())
+        if entry is None:
+            typer.echo(f"no resumable session '{session_id}'", err=True)
+            raise typer.Exit(code=1)
+        record_resumable_session(
+            session_id,
+            openhands_conversation_id=entry.openhands_conversation_id,
+            workspace=entry.workspace,
+            persistence_dir=entry.persistence_dir,
+            home=napmem_home(),
+        )
+        typer.echo(f"session {session_id} marked resumable")
+        return
+
+    if not mark_session_archived(session_id, home=napmem_home()):
+        typer.echo(f"no resumable session '{session_id}' to archive", err=True)
+        raise typer.Exit(code=1)
+    typer.echo(f"session {session_id} archived (auto-resume will skip it)")
+
+
+# --------------------------------------------------------------------------
+# workspaces list
+# --------------------------------------------------------------------------
+
+
+@workspaces_app.command("list")
+def workspaces_list() -> None:
+    """List every workspace a ``napmem chat`` session has run in.
+
+    Derived from the resume registry: each chat session records the workspace
+    it opened (``napmem chat --workspace <dir>``, or the default ``~/napmem``),
+    so this aggregates them into one line per unique directory with how many
+    sessions used it and when it was last used.
+    """
+    rows = list_known_workspaces()
+    if not rows:
+        typer.echo("no workspaces yet -- start a chat (`napmem chat`) to create one")
+        return
+    for row in rows:
+        typer.echo(
+            f"{row['workspace']}  sessions={row['session_count']}  "
+            f"last={row['last_used'] or 'n/a'}"
+        )
 
 
 # --------------------------------------------------------------------------
@@ -306,7 +383,7 @@ def episodes_extract(
             ollama_base_url=ollama_base_url,
         )
         with _thinking_indicator("Extracting"):
-            proposal, written = run_extraction(
+            proposal, result = run_extraction(
                 home,
                 episode_id,
                 model=resolved.model,
@@ -336,7 +413,11 @@ def episodes_extract(
             typer.echo(f"  [rel]  {rel.from_ref} --{rel.relationship_type}--> {rel.to_ref}{reason}")
         typer.echo("(dry run -- nothing was written)")
     else:
-        typer.echo(f"wrote {len(written)} derived record(s) for episode {episode_id}")
+        message = f"wrote {len(result.written)} derived record(s) for episode {episode_id}"
+        skipped = len(result.skipped_relationships)
+        if skipped:
+            message += f" (skipped {skipped} relationship(s) with unresolvable endpoints)"
+        typer.echo(message)
 
 
 # --------------------------------------------------------------------------
@@ -808,6 +889,8 @@ _CHAT_HELP_TEXT = """\
 /profile <name>  switch the active model/provider mid-session
 /profiles        list saved profiles
 /mcp             list registered MCP servers (and whether each is enabled)
+/workspaces      list every workspace chat sessions have run in
+/archive         park this session so auto-resume stops offering it (undo: napmem sessions archive <id> --unarchive)
 !<command>       run <command> in the session workspace on the host (e.g. !ls)
 /help            show this text
 exit | quit      end the session (Ctrl-D/Ctrl-C also work)\
@@ -820,25 +903,56 @@ def _run_host_command(command: str, cwd: Path) -> None:
     This is a host-side convenience for the user (peeking at files, git
     status, grep, watching a log), deliberately *not* routed through the agent
     or the napmem capture stream -- it's the operator inspecting their own
-    machine, not an agent action. Output goes straight to the terminal.
+    machine, not an agent action. Output streams straight to the terminal.
     """
     if not command.strip():
         print("(empty command)")
         return
-    proc = subprocess.run(
+    proc = subprocess.Popen(
         command,
         shell=True,
         cwd=cwd,
         executable=os.environ.get("SHELL") or "/bin/sh",
         text=True,
-        capture_output=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
     )
-    if proc.stdout:
-        print(proc.stdout, end="" if proc.stdout.endswith("\n") else "\n")
-    if proc.stderr:
-        print(proc.stderr, end="" if proc.stderr.endswith("\n") else "\n", file=sys.stderr)
-    if proc.returncode != 0:
-        print(f"(!) exit status {proc.returncode}")
+
+    # Drain the child's stdout/stderr on separate threads and echo each line
+    # through to this session's own stdout/stderr as it arrives. Streaming --
+    # rather than capture_output + replay-on-exit -- keeps long-running
+    # commands (`!tail -f log`, `!watch`, `!top`) live instead of withholding
+    # output until the process exits (in the worst case "forever", which made
+    # non-terminating commands look broken). Two threads, not a sequential
+    # read, so a child writing a lot to one pipe can't deadlock us while we're
+    # blocked reading the other.
+    emitted = 0  # lines of output echoed back to the session (success on empty)
+
+    def _echo(stream, out) -> None:
+        nonlocal emitted
+        for line in iter(stream.readline, ""):
+            emitted += 1
+            out.write(line)
+            out.flush()
+        stream.close()
+
+    readers = [
+        threading.Thread(target=_echo, args=(proc.stdout, sys.stdout), daemon=True),
+        threading.Thread(target=_echo, args=(proc.stderr, sys.stderr), daemon=True),
+    ]
+    for reader in readers:
+        reader.start()
+    returncode = proc.wait()
+    for reader in readers:
+        reader.join()
+    if returncode != 0:
+        print(f"(!) exit status {returncode}")
+    elif emitted == 0:
+        # A fresh `napmem chat` starts in an empty workspace, so a bare but
+        # *successful* command like `!ls` produces no output at all -- silence
+        # that reads as "didn't run". Confirm the exit instead of leaving the
+        # operator staring at nothing.
+        print("(ok, no output)")
 
 
 @app.command("chat")
@@ -850,7 +964,9 @@ def chat(
         None, "--api-key", help="Defaults to ${PROVIDER}_API_KEY from the environment"
     ),
     ollama_base_url: Optional[str] = typer.Option(None, "--ollama-base-url"),
-    workspace: Optional[Path] = typer.Option(None, "--workspace"),
+    workspace: Optional[Path] = typer.Option(
+        None, "--workspace", help="Working directory (also used by `!` commands); default: ~/napmem"
+    ),
     persistence_dir: Optional[Path] = typer.Option(
         None,
         "--persistence-dir",
@@ -870,6 +986,11 @@ def chat(
         None,
         "--resume",
         help="Resume a previous session by its napmem session_id (use `napmem sessions list` to find one)",
+    ),
+    new: bool = typer.Option(
+        False,
+        "--new",
+        help="Start a fresh session, skipping the auto-resume prompt for this workspace",
     ),
 ) -> None:
     """Interactive, multi-turn OpenHands session with full capture.
@@ -895,6 +1016,16 @@ def chat(
     OpenHands event tree (including the working directory) is reloaded and
     capture appends to the *same* napmem session, so assembly produces one
     episode across both runs.
+
+    By default, running ``napmem chat`` in a ``--workspace`` that already has a
+    most-recent, non-archived session *offers* to resume it (``Resume session
+    ...? [Y/n]``), so "just walk back in and keep going" works without looking
+    up the id -- press Enter to continue the last thread, or answer ``n`` /
+    pass ``--new`` to start a fresh session instead. Resume is never silent:
+    you always see the prompt (or opt out with ``--new``), and workspace is
+    only a *hint* for which session to offer, never the session's identity.
+    ``/archive`` parks the current session so auto-resume stops offering it
+    (reversible via ``napmem sessions archive <id> --unarchive``).
     """
     # A daily driver needs to be quiet. OpenHands' own default console
     # output -- startup banner, INFO-level logging (profile loads,
@@ -921,6 +1052,10 @@ def chat(
     from napmem.adapters.openhands import TerminalEchoCallback, captured_conversation
     from napmem.events.envelope import EventType
 
+    if resume is not None and new:
+        typer.echo("--resume and --new are mutually exclusive", err=True)
+        raise typer.Exit(code=1)
+
     # --resume reopens a prior chat's OpenHands conversation in-place: reuse
     # the recorded OpenHands conversation UUID + persistence dir + workspace so
     # OpenHands reloads its persisted event tree (and we land back in the same
@@ -938,8 +1073,29 @@ def chat(
             raise typer.Exit(code=1)
         workspace = Path(resume_session.workspace)
 
-    workdir = workspace or Path(tempfile.mkdtemp(prefix="napmem-chat-"))
+    workdir = workspace or (Path.home() / "napmem")
     workdir.mkdir(parents=True, exist_ok=True)
+
+    # Auto-resume: with no explicit --resume and no --new, if this workspace
+    # has a most-recent, non-archived session, offer to continue it. Workspace
+    # is a *hint* for which thread to offer, never the session's identity --
+    # the operator always sees the prompt (or opted out with --new), so resume
+    # is never silent. Answering "n" (or a bad interactive read) starts fresh.
+    if resume_session is None and not new:
+        candidate = latest_active_session(str(workdir), home=home)
+        if candidate is not None:
+            try:
+                answer = input(
+                    f"Resume session {candidate.session_id} "
+                    f"(workspace {candidate.workspace!r}, last {candidate.updated_at})? [Y/n] "
+                )
+            except (EOFError, KeyboardInterrupt):
+                answer = ""
+            typer.echo("")
+            if not answer.strip() or answer.strip().lower() in {"y", "yes"}:
+                resume_session = candidate
+                workspace = Path(candidate.workspace) if candidate.workspace else workdir
+
     if resume_session is not None:
         # The persisted OpenHands state lives under the recorded base dir, not
         # under any --persistence-dir the user might pass on the resume line.
@@ -1019,6 +1175,25 @@ def chat(
                         tag = "(disabled)" if not row["enabled"] else ""
                         typer.echo(f"  {row['name']}  {row['label']}  {tag}".rstrip())
                 continue
+            if stripped == "/workspaces":
+                rows = list_known_workspaces()
+                if not rows:
+                    typer.echo("no workspaces yet -- this session records its own on the next chat run")
+                else:
+                    for row in rows:
+                        typer.echo(
+                            f"  {row['workspace']}  sessions={row['session_count']}  "
+                            f"last={row['last_used'] or 'n/a'}"
+                        )
+                continue
+            if stripped == "/archive":
+                mark_session_archived(session.session_id, home=home)
+                typer.echo(
+                    f"session {session.session_id} archived -- "
+                    "auto-resume will start fresh here next time "
+                    "(undo: `napmem sessions archive <id> --unarchive`)"
+                )
+                continue
             if stripped.startswith("!"):
                 _run_host_command(stripped[1:].lstrip(), cwd=workdir)
                 continue
@@ -1079,7 +1254,7 @@ def chat(
         return
     try:
         with _thinking_indicator("Extracting"):
-            proposal, written = run_extraction(
+            proposal, result = run_extraction(
                 home,
                 episode.derived_id,
                 model=active.model,
@@ -1093,7 +1268,11 @@ def chat(
     except (ExtractionParseError, RuntimeError) as exc:
         typer.echo(f"extraction failed: {exc}", err=True)
         return
-    typer.echo(f"extracted {len(proposal.nodes)} node(s), {len(proposal.relationships)} relationship(s)")
+    skipped = len(result.skipped_relationships)
+    summary = f"extracted {len(proposal.nodes)} node(s), {len(result.written) - len(proposal.nodes)} relationship(s)"
+    if skipped:
+        summary += f" (skipped {skipped} relationship(s) with unresolvable endpoints)"
+    typer.echo(summary)
 
 
 # --------------------------------------------------------------------------

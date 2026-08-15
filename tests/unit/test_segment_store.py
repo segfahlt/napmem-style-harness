@@ -149,3 +149,32 @@ def test_recover_orphaned_segments_excludes_active(tmp_path: Path):
     recovered = recover_orphaned_segments(tmp_path, "dev-1", exclude=store.active_path)
     assert recovered == []
     assert store.active_path.exists()
+
+
+def test_recover_does_not_finalize_segment_of_live_recorder(tmp_path: Path):
+    # A live SegmentStore owns its active .part (marker names a live pid).
+    # Recovery from another process (e.g. `napmem doctor`) must NOT finalize
+    # it -- that races the concurrent writer and drops its events. This is
+    # the regression for the data-loss bug: doctor finalizing a live .part.
+    store = SegmentStore(tmp_path, "dev-1")
+    live_part = store.append(_envelope(1))
+
+    recovered = recover_orphaned_segments(tmp_path, "dev-1")
+    assert recovered == [], "live recorder's active segment must not be finalized"
+    assert live_part.exists(), "live .part must still be on disk, waiting for rotation"
+    # The store keeps serving the same active segment.
+    assert store.append(_envelope(2)) == live_part
+    assert [json.loads(line)["seq"] for line in live_part.read_text().splitlines()] == [1, 2]
+
+
+def test_recover_finalizes_after_recorder_stops(tmp_path: Path):
+    store = SegmentStore(tmp_path, "dev-1")
+    part_path = store.append(_envelope(1))
+    store.close()  # clean stop: pidfile removed -> recovery may sweep
+    assert not (tmp_path / "dev-1" / ".active").exists()
+
+    recovered = recover_orphaned_segments(tmp_path, "dev-1")
+    assert len(recovered) == 1
+    assert not part_path.exists()
+    zst_path = part_path.with_name(part_path.name[: -len(".jsonl.part")] + ".jsonl.zst")
+    assert zst_path.exists()

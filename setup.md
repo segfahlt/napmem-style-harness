@@ -1,0 +1,221 @@
+# setup.md
+
+How to stand up napmem from scratch on a machine, and how to keep the two napmem
+machines (the Linux box and the laptop) in a workable state. The short version:
+**the repo travels; the runtime state does not.**
+
+## Mental model: what travels vs. what stays local
+
+Everything napmem writes while running is *machine-local by design* and must
+**never** be committed to the repo or blindly bulk-copied between machines.
+The repo carries only code and docs.
+
+**Portable (in git):**
+- the repository itself (`git@github.com:segfahlt/napmem-style-harness`)
+
+**Machine-local (never in git, created per-machine on first run):**
+- `~/.napmem/` (napmem runtime root, `NAPMEM_HOME`) — `device.json`,
+  `events/`, `artifacts/`, `derived/`, `seq/`, `profiles.json`, `sessions.json`,
+  `openhands_state/`
+- `~/.openhands/profiles/<name>.json` — the **model profiles, including API
+  keys** (`0600`-permissioned plaintext)
+- `~/.openhands/mcp.json` — registered MCP servers
+
+You generally do **not** copy `~/.napmem` between machines; that's that
+machine's own capture + resume history. The two things you might want to share
+are **which model profile(s) to use** and **which MCP servers** — and since the
+profiles hold secrets, those copy steps are opt-in and done deliberately (below),
+never via the repo.
+
+---
+
+## Prerequisites
+
+- **Python >= 3.12**
+- **[uv](https://docs.astral.sh/uv/)** (project manager; `uv sync` builds the env)
+- Git + the ability to reach the GitHub repo (SSH key, or `gh auth`)
+
+Install uv on Linux / WSL:
+
+```bash
+curl -LsSf https://astral.sh/uv/install.sh | sh
+```
+
+On macOS (Homebrew):
+
+```bash
+brew install uv
+```
+
+On Windows, install uv per
+https://docs.astral.sh/uv/getting-started/installation/ (we generally run the
+Linux box and any laptop that can run the OpenHands harness; a browser/OneDrive
+style device is not a target).
+
+---
+
+## 1. Clone and install
+
+```bash
+git clone git@github.com:segfahlt/napmem-style-harness.git
+cd napmem-style-harness
+
+uv sync --extra openhands   # core + the OpenHands harness extra
+```
+
+`uv sync --extra openhands` installs the `napmem` console script into
+`.venv/bin/napmem`. Everything below uses `uv run napmem ...` (or activate the
+env once: `source .venv/bin/activate` and drop the `uv run` prefix).
+
+> On the Linux box this already lives at `~/development/napmem-style-harness`;
+> there is no need to re-create it there.
+
+---
+
+## 2. First-run sanity check
+
+napmem creates its runtime root on demand and tolerates a missing profile, but
+the fastest smoke test is the health check:
+
+```bash
+uv run napmem doctor
+```
+
+This recovers any segments left by an unclean shutdown and confirms the device
+identity was written. You should see a new `~/.napmem/` on a fresh machine
+(e.g. `~/.napmem/device.json`).
+
+---
+
+## 3. Model profile + API key
+
+napmem reuses OpenHands' own profile store for the model config and API key and
+adds a tiny napmem sidecar (`~/.napmem/profiles.json`) for the `provider` label
+and which profile is the default.
+
+**Option A — configure from scratch (per machine):**
+
+```bash
+# model string is litellm-style "<provider>/<model>"; the API key is typically
+# taken from ${PROVIDER}_API_KEY in the environment if you don't pass --api-key.
+uv run napmem profile save mine --model deepseek/deepseek-chat
+uv run napmem profile use mine
+```
+
+If your provider reads its key from an env var (the default fallback), set it
+before chatting, e.g.:
+
+```bash
+# bash
+export DEEPSEEK_API_KEY="..."
+# fish
+set -gx DEEPSEEK_API_KEY "..."
+```
+
+**Option B — copy an existing profile from the box that already has it.** This
+is the fast path for the second machine, but it copies a *secret*, so it is a
+deliberate, manual step (never via git):
+
+```bash
+# on the machine that already has the profile:
+scp ~/.openhands/profiles/mine.json  user@newhost:.openhands/profiles/mine.json
+scp ~/.napmem/profiles.json          user@newhost:.napmem/profiles.json   # non-secret metadata (default/provider labels)
+```
+
+Then on the new host, make the copied profile the default:
+
+```bash
+uv run napmem profile list
+uv run napmem profile use mine
+```
+
+> `~/.openhands/profiles/<name>.json` holds your API key in plaintext at
+> `0600`. It is the only secret in the whole setup; treat every copy of it as
+> a key copy.
+
+To confirm resolution works end to end without spending any credits, resolve
+and print what a chat would use:
+
+```bash
+uv run napmem profile list    # shows models + providers + which is default
+```
+
+---
+
+## 4. (Optional) MCP servers
+
+If you use MCP servers, register them per machine (config, including any
+`--env`/`--header` credentials, lives in `~/.openhands/mcp.json`):
+
+```bash
+uv run napmem mcp add time --command npx --arg @modelcontextprotocol/server-time
+uv run napmem mcp list
+```
+
+MCP config is machine-local for the same reason as profiles. If you want the
+same servers on both machines, either re-run the `mcp add` lines or copy
+`~/.openhands/mcp.json` explicitly (it may hold credentials).
+
+---
+
+## 5. Chat
+
+```bash
+uv run napmem chat
+```
+
+Session/workflow details (auto-resume, `/archive`, `!` host commands,
+`--incognito`) are in `README.md`. Two machine-agnostic reminders:
+
+- The default workspace is `~/napmem`; pass `--workspace <dir>` to place a
+  session's working files somewhere else. The workspace is the *agent's*
+  sandbox — it is not the runtime root and doesn't need to be on the same disk
+  as `~/.napmem`.
+- `napmem chat` auto-assembles an **episode** and runs model-based extraction on
+  exit (unless `--no-extract`); both are local to that machine's `~/.napmem`.
+
+---
+
+## 6. Syncing config changes back (don't commit runtime state)
+
+When you improve the code or docs on one machine, commit and push from there;
+pull on the other:
+
+```bash
+git add -A
+git commit -m "describe the change"
+git push origin           # branch here is `trunk`
+# on the other machine:
+git pull origin trunk
+uv sync --extra openhands # re-sync if dependencies changed
+```
+
+The repo's `.gitignore` already excludes the runtime roots (`~/.napmem`, the
+`.venv`, etc.), so a plain `git add -A` will not pull runtime data into the
+repo as long as you run it from inside the clone and haven't pointed
+`NAPMEM_HOME` into the tree.
+
+---
+
+## 7. Tearing down / resetting a machine's local state (not the repo)
+
+To wipe a machine's runtime history but keep the code:
+
+```bash
+rm -rf ~/.napmem          # remove capture + sessions + profiles metadata
+rm -rf ~/.openhands       # remove profiles (API keys!) + MCP config
+```
+
+Do this only if you truly want to start that machine over; you'll redo
+steps 3 (profile) before you can chat again. It never touches the repo.
+
+---
+
+## Verification checklist (both machines)
+
+1. `uv sync --extra openhands` completes.
+2. `uv run napmem doctor` prints clean output under a `~/.napmem`.
+3. `uv run napmem profile list` shows your default profile + provider.
+4. `uv run napmem chat` reaches the `workspace=...  model=...` line and the
+   `> ` prompt (a quick exchange then `exit` confirms capture → episode →
+   extraction all fire on exit).

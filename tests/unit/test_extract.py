@@ -160,11 +160,12 @@ def test_write_extraction_resolves_local_ids_and_event_refs(napmem_home: Path):
         }
     )
     stub = _stub_llm(response)
-    proposal, written = run_extraction(napmem_home, episode.derived_id, llm_complete=stub, model="fake-model")
+    _, result = run_extraction(napmem_home, episode.derived_id, llm_complete=stub, model="fake-model")
 
-    assert len(written) == 4  # 2 nodes + 2 relationships
-    nodes = [r for r in written if r.derived_type == DerivedKind.NODE]
-    rels = [r for r in written if r.derived_type == DerivedKind.RELATIONSHIP]
+    assert len(result.written) == 4  # 2 nodes + 2 relationships
+    assert result.skipped_relationships == []
+    nodes = [r for r in result.written if r.derived_type == DerivedKind.NODE]
+    rels = [r for r in result.written if r.derived_type == DerivedKind.RELATIONSHIP]
     assert len(nodes) == 2 and len(rels) == 2
 
     node_ids = {n.content["node_type"]: n.derived_id for n in nodes}
@@ -178,7 +179,7 @@ def test_write_extraction_resolves_local_ids_and_event_refs(napmem_home: Path):
     assert verified_rel.content["to_id"] == source_event
     assert verified_rel.content["to_kind"] == "event"
 
-    for rec in written:
+    for rec in result.written:
         assert rec.derivation_method == "model"
         assert rec.derivation_tool == "fake-model"
         assert rec.episode_id == episode.derived_id
@@ -188,7 +189,9 @@ def test_write_extraction_resolves_local_ids_and_event_refs(napmem_home: Path):
     assert len(members) == 4
 
 
-def test_write_extraction_unresolvable_ref_raises_loudly(napmem_home: Path):
+def test_write_extraction_skips_unresolvable_relationship_not_fatal(napmem_home: Path):
+    """A dangling relationship endpoint is a bad proposal: it is skipped and
+    reported, never allowed to abort the write of the valid nodes/edges."""
     episode = _seed_episode(napmem_home)
     response = json.dumps(
         {
@@ -199,29 +202,48 @@ def test_write_extraction_unresolvable_ref_raises_loudly(napmem_home: Path):
         }
     )
     stub = _stub_llm(response)
-    with pytest.raises(ExtractionParseError):
-        run_extraction(napmem_home, episode.derived_id, llm_complete=stub, model="fake-model")
+    _, result = run_extraction(napmem_home, episode.derived_id, llm_complete=stub, model="fake-model")
+
+    assert len(result.written) == 1  # the node survives
+    assert result.written[0].derived_type == DerivedKind.NODE
+    assert len(result.skipped_relationships) == 1
+    assert result.skipped_relationships[0].to_ref == "totally-unknown-id"
+
+    members = members_of_episode(napmem_home, episode.derived_id)
+    assert len(members) == 1
 
 
-def test_write_extraction_partial_failure_does_not_corrupt_already_written_nodes(napmem_home: Path):
-    """The node written before the bad relationship stays on disk (fail-loud,
-    not transactional -- consistent with the rest of the derived layer)."""
+def test_write_extraction_keeps_resolvable_edges_next_to_skipped(napmem_home: Path):
+    """A relationship whose one endpoint resolves and the other doesn't is
+    dropped on its own, while a fully-resolvable edge lands -- extraction no
+    longer throws the whole run away over a single bad edge."""
     episode = _seed_episode(napmem_home)
+    source_event = episode.source_event_ids[0]
     response = json.dumps(
         {
-            "nodes": [{"local_id": "n0", "node_type": "constraint", "text": "x", "source_event_ids": []}],
+            "nodes": [
+                {"local_id": "n0", "node_type": "constraint", "text": "no marker files",
+                 "source_event_ids": [source_event]},
+                {"local_id": "n1", "node_type": "decision", "text": "inspect output instead",
+                 "source_event_ids": []},
+            ],
             "relationships": [
-                {"relationship_type": "supports", "from_ref": "n0", "to_ref": "bogus", "reason": None}
+                {"relationship_type": "satisfies", "from_ref": "n1", "to_ref": "n0", "reason": None},
+                {"relationship_type": "supports", "from_ref": "n0", "to_ref": "phantasm-id", "reason": None},
             ],
         }
     )
     stub = _stub_llm(response)
-    with pytest.raises(ExtractionParseError):
-        run_extraction(napmem_home, episode.derived_id, llm_complete=stub, model="fake-model")
+    _, result = run_extraction(napmem_home, episode.derived_id, llm_complete=stub, model="fake-model")
 
-    members = members_of_episode(napmem_home, episode.derived_id)
-    assert len(members) == 1
-    assert members[0].derived_type == DerivedKind.NODE
+    assert len(result.written) == 3  # 2 nodes + 1 resolvable relationship
+    rels = [r for r in result.written if r.derived_type == DerivedKind.RELATIONSHIP]
+    assert len(rels) == 1
+    assert rels[0].content["relationship_type"] == "satisfies"
+    assert rels[0].content["to_kind"] == "derived"
+
+    assert len(result.skipped_relationships) == 1
+    assert result.skipped_relationships[0].relationship_type == "supports"
 
 
 # ---------------------------------------------------------------------------
@@ -236,12 +258,13 @@ def test_dry_run_parses_but_writes_nothing(napmem_home: Path):
          "relationships": []}
     )
     stub = _stub_llm(response)
-    proposal, written = run_extraction(
+    proposal, result = run_extraction(
         napmem_home, episode.derived_id, llm_complete=stub, model="fake-model", dry_run=True
     )
 
     assert len(proposal.nodes) == 1
-    assert written == []
+    assert result.written == []
+    assert result.skipped_relationships == []
     assert members_of_episode(napmem_home, episode.derived_id) == []
 
 
@@ -252,11 +275,12 @@ def test_non_dry_run_writes_records(napmem_home: Path):
          "relationships": []}
     )
     stub = _stub_llm(response)
-    proposal, written = run_extraction(
+    _, result = run_extraction(
         napmem_home, episode.derived_id, llm_complete=stub, model="fake-model", dry_run=False
     )
 
-    assert len(written) == 1
+    assert len(result.written) == 1
+    assert result.skipped_relationships == []
     assert len(members_of_episode(napmem_home, episode.derived_id)) == 1
 
 

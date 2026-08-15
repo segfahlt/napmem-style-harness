@@ -95,7 +95,12 @@ Two napmem-side storefronts extend that driver:
   workspace). `napmem chat --resume <session_id>` reopens that conversation
   in place -- OpenHands reloads its persisted event tree and the same working
   directory, while capture keeps appending to the *same* napmem session, so
-  final assembly is one episode across both runs.
+  final assembly is one episode across both runs. Each entry also carries an
+  `archived` bit; `napmem chat` (no `--resume`/`--new`) offers to continue the
+  most recent non-archived session for the workspace (`latest_active_session`),
+  giving "walk back in and keep going" without a manual id lookup, and
+  `/archive` / `napmem sessions archive <id>` parks a thread so that heuristic
+  skips it -- pure metadata, reversible via `--unarchive`.
 
 ## Data flow: a captured OpenHands session
 

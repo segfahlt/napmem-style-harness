@@ -65,10 +65,10 @@ uv run napmem chat
 ```
 
 ```
-workspace=/tmp/napmem-chat-xxxx  model=deepseek/deepseek-chat  (type 'exit'/Ctrl-D to end, '/help' for in-session commands)
+workspace=/home/you/napmem  model=deepseek/deepseek-chat  (type 'exit'/Ctrl-D to end, '/help' for in-session commands)
 > ...have your conversation...
 > exit
-done. workspace=/tmp/napmem-chat-xxxx
+done. workspace=/home/you/napmem
 assembled episode 01H... from 8 event(s)
 extracted 3 node(s), 2 relationship(s)
 ```
@@ -79,9 +79,11 @@ In-session commands let you inspect things without leaving the session:
 - `/mcp` -- list registered MCP servers without leaving chat
 - `!<command>` -- run a shell command in the session's workspace on the host
   (e.g. `!ls`, `!git status`, `!grep ...`); handy for peeking at the same
-  files the agent sees. Output goes straight to your terminal and is *not*
+  files the agent sees. Output streams straight to your terminal and is *not*
   captured as napmem events (it's you inspecting your own machine, not an
   agent action).
+- `/archive` -- park this session so auto-resume stops offering it (undo:
+  `napmem sessions archive <id> --unarchive`)
 - `/help` -- full list
 
 ```bash
@@ -92,23 +94,45 @@ Pass `--no-extract` to still auto-assemble but skip the extraction step
 (no API call spent); `--incognito` skips both entirely (nothing was
 captured to act on).
 
-### Resuming a dropped session
+### Resuming (or parking) a session
 
 Every `chat` session records its OpenHands conversation identity (OpenHands
 persists its own event tree under `NAPMEM_HOME/openhands_state`, separately
-from napmem's raw capture). That means if you get dropped mid-session, you
-can pick the thread right back up -- same working directory, same file
-state, same conversation history for the model -- and capture keeps
-appending to the *same* napmem session, so final assembly is one episode:
+from napmem's raw capture). That means a dropped mid-session thread can be
+picked right back up -- same working directory, same file state, same
+conversation history for the model -- and capture keeps appending to the
+*same* napmem session, so final assembly is one episode.
+
+**Auto-resume.** Running `napmem chat` (no `--resume`) in a workspace that
+already has a most-recent, non-archived session *offers* to continue it:
+
+```
+workspace=/home/you/napmem ...
+Resume session 01H... (workspace '/home/you/napmem', last 2025-...)? [Y/n]
+```
+
+Press Enter to continue the last thread, or answer `n` (or pass `--new`) to
+start a fresh session instead. Resume is never silent -- you always see the
+prompt -- and workspace is only a *hint* for which thread to offer, never the
+session's identity.
+
+**Explicit resume** (any archived or older thread by id):
 
 ```bash
-uv run napmem sessions list                      # find the [resume] session_id
+uv run napmem sessions list                      # find the session_id
 uv run napmem chat --resume <session_id>
 ```
 
 Model/provider on the resume line can differ from the original run (only
 the tool set must match OpenHands' persisted tree); omit them to continue
 with whatever the original profile resolved to.
+
+**Parking a thread.** `/archive` inside a `chat` marks the current session so
+auto-resume stops offering it (next `napmem chat` in that workspace starts
+fresh), and `uv run napmem sessions archive <session_id>` does the same from
+outside. It's a pure, reversible metadata bit -- the raw events, OpenHands
+persistence, and any episode all stay on disk:
+`uv run napmem sessions archive <session_id> --unarchive` restores it.
 
 ### Attaching MCP servers
 
@@ -189,6 +213,9 @@ uv run napmem doctor
 
 ## Documentation
 
+- `setup.md` -- standing napmem up on a machine (Linux box or laptop): clone,
+  install, model profile + API key, MCP, and what travels via git vs. what stays
+  machine-local.
 - `docs/architecture.md` -- system boundaries and data flow.
 - `docs/event-schema.md` -- event types, fields, versioning, and the
   integrity-hash recipe.

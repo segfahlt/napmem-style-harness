@@ -13,7 +13,12 @@ Split into two steps on purpose:
 - :func:`propose_extraction` -- privacy gate, transcript building, the LLM
   call, and strict parsing. Never touches disk.
 - :func:`write_extraction` -- turns an already-parsed :class:`ExtractionResult`
-  into real ``DerivedRecord``s via ``napmem.derived.recorder``.
+  into real ``DerivedRecord``s via ``napmem.derived.recorder``. Relationship
+  endpoints must resolve to a proposed node or the episode's raw events; a
+  relationship whose endpoints don't resolve is a bad *proposal*, so it is
+  skipped (reported in :attr:`ExtractionWriteResult.skipped_relationships`)
+  rather than allowed to abort the whole write and throw away the valid nodes
+  and edges -- this layer only proposes, never claims certainty.
 
 :func:`run_extraction` combines both, with the write step skipped when
 ``dry_run=True``. The LLM call itself is a pluggable ``llm_complete``
@@ -108,6 +113,22 @@ class ExtractionResult(BaseModel):
 
     nodes: list[ProposedNode] = Field(default_factory=list)
     relationships: list[ProposedRelationship] = Field(default_factory=list)
+
+
+class ExtractionWriteResult(BaseModel):
+    """What :func:`write_extraction` persisted from a proposal.
+
+    ``written`` holds every node and resolvable relationship that was actually
+    recorded. ``skipped_relationships`` holds the proposals that had to be
+    dropped because an endpoint referenced neither a proposed node's
+    ``local_id`` nor one of the episode's raw ``source_event_ids`` -- kept
+    visible so the caller can report them, never silently lost.
+    """
+
+    model_config = ConfigDict(extra="ignore")
+
+    written: list[DerivedRecord] = Field(default_factory=list)
+    skipped_relationships: list[ProposedRelationship] = Field(default_factory=list)
 
 
 def build_transcript(home: Path, episode: DerivedRecord) -> str:
@@ -218,17 +239,23 @@ def write_extraction(
     episode: DerivedRecord,
     proposal: ExtractionResult,
     derivation_tool: str,
-) -> list[DerivedRecord]:
+) -> ExtractionWriteResult:
     """Write a parsed proposal as real ``node``/``relationship`` records.
 
     Relationship endpoints are resolved against the just-written nodes'
-    ``local_id``s first, then against the episode's raw ``source_event_ids``
-    -- an endpoint matching neither raises loudly rather than being
-    silently dropped.
+    ``local_id``s first, then against the episode's raw ``source_event_ids``.
+    An endpoint matching neither means that relationship was a bad *proposal*,
+    so it is skipped (reported in the returned
+    :attr:`ExtractionWriteResult.skipped_relationships`) rather than allowed to
+    abort the write of everything else -- every node and every resolvable edge
+    still lands, because dropping a dangling edge beats losing the whole
+    extraction. Nothing here silently disappears: the skipped proposals are
+    returned to the caller to surface as a notice.
     """
     home = home or napmem_home()
     local_to_derived: dict[str, str] = {}
     written: list[DerivedRecord] = []
+    skipped: list[ProposedRelationship] = []
 
     for node in proposal.nodes:
         record = record_node(
@@ -246,19 +273,21 @@ def write_extraction(
 
     valid_event_ids = set(episode.source_event_ids)
 
-    def _resolve(ref: str) -> tuple[str, EndpointKind]:
+    def _resolve(ref: str) -> Optional[tuple[str, EndpointKind]]:
         if ref in local_to_derived:
             return local_to_derived[ref], "derived"
         if ref in valid_event_ids:
             return ref, "event"
-        raise ExtractionParseError(
-            f"relationship references {ref!r}, which is neither a proposed node's "
-            "local_id nor one of the episode's source event ids"
-        )
+        return None
 
     for rel in proposal.relationships:
-        from_id, from_kind = _resolve(rel.from_ref)
-        to_id, to_kind = _resolve(rel.to_ref)
+        from_resolved = _resolve(rel.from_ref)
+        to_resolved = _resolve(rel.to_ref)
+        if from_resolved is None or to_resolved is None:
+            skipped.append(rel)
+            continue
+        from_id, from_kind = from_resolved
+        to_id, to_kind = to_resolved
         record = record_relationship(
             home,
             from_id=from_id,
@@ -274,7 +303,7 @@ def write_extraction(
         )
         written.append(record)
 
-    return written
+    return ExtractionWriteResult(written=written, skipped_relationships=skipped)
 
 
 def run_extraction(
@@ -287,8 +316,13 @@ def run_extraction(
     ollama_base_url: Optional[str] = None,
     allow_sensitive: bool = False,
     dry_run: bool = False,
-) -> tuple[ExtractionResult, list[DerivedRecord]]:
-    """Propose, then (unless ``dry_run``) write. ``written`` is empty on a dry run."""
+) -> tuple[ExtractionResult, ExtractionWriteResult]:
+    """Propose, then (unless ``dry_run``) write.
+
+    On a dry run the write result has empty ``written`` and no skips -- the
+    caller prints the full proposal directly for a human to review, so there is
+    nothing to skip report on.
+    """
     home = home or napmem_home()
     episode, proposal = propose_extraction(
         home,
@@ -301,6 +335,6 @@ def run_extraction(
         allow_sensitive=allow_sensitive,
     )
     if dry_run:
-        return proposal, []
-    written = write_extraction(home, episode, proposal, derivation_tool=model or "unknown")
-    return proposal, written
+        return proposal, ExtractionWriteResult(written=[], skipped_relationships=[])
+    result = write_extraction(home, episode, proposal, derivation_tool=model or "unknown")
+    return proposal, result

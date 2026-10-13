@@ -40,7 +40,7 @@ from napmem.store.segment_store import SegmentStore
 
 SOURCE_HARNESS = "napmem-cli"
 
-AnnotationKind = Literal["accept", "reject", "edit", "correct", "rate"]
+AnnotationKind = Literal["accept", "reject", "edit", "correct", "rate", "label"]
 
 _KIND_TO_EVENT_TYPE: dict[AnnotationKind, EventType] = {
     "accept": EventType.PATCH_ACCEPTED,
@@ -48,6 +48,10 @@ _KIND_TO_EVENT_TYPE: dict[AnnotationKind, EventType] = {
     "edit": EventType.PATCH_EDITED,
     "correct": EventType.USER_CORRECTION,
     "rate": EventType.USER_RATING,
+    # Ground-truth label on a ``decision.made`` event: what the human says the
+    # decision *should* have been. This is the evaluation signal, so it gets
+    # its own event type rather than overloading ``user.correction``.
+    "label": EventType.DECISION_LABELED,
 }
 
 
@@ -58,11 +62,14 @@ def annotate(
     note: Optional[str] = None,
     rating: Optional[int] = None,
     edited_content: Optional[str] = None,
+    expected_decision: Optional[dict] = None,
 ) -> EventEnvelope:
     if kind not in _KIND_TO_EVENT_TYPE:
         raise ValueError(f"unknown annotation kind: {kind!r}")
     if kind == "rate" and rating is None:
         raise ValueError("kind='rate' requires a rating")
+    if kind == "label" and expected_decision is None:
+        raise ValueError("kind='label' requires expected_decision")
 
     home = home or napmem_home()
     identity = get_or_create_device_identity(home)
@@ -75,6 +82,9 @@ def annotate(
         payload["note"] = note
     if rating is not None:
         payload["score"] = rating
+    if expected_decision is not None:
+        payload["expected_decision"] = expected_decision
+        payload["label_source"] = "cli"
 
     payload = scrub_payload(payload, event_id, home=home)
 

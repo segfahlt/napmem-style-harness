@@ -130,6 +130,46 @@ def _finalize_segment(part_path: Path) -> Path:
     return zst_path
 
 
+def write_finalized_segment(
+    events_root: Path, device_id: str, lines: list[bytes], when: datetime
+) -> Path:
+    """Write already-serialized event lines straight to an immutable ``.zst``.
+
+    Used by :mod:`napmem.imports` for events captured on *another* device.
+    The segment is never a ``.part``: nothing is ever appended to it, no
+    ``.active`` marker is involved, and :func:`recover_orphaned_segments`
+    has nothing to sweep -- so importing can never race a live recorder.
+
+    ``when`` picks the ``{yyyy}/{mm}/{dd}`` bucket. Write is tmp-then-rename
+    with fsync, so a reader never sees a partial segment; the segment id is a
+    fresh ULID, so two imports never overwrite each other.
+
+    ``lines`` are the exact bytes (without trailing newline) to store, one
+    event per entry.
+    """
+    if not lines:
+        raise ValueError("refusing to write an empty segment")
+    day_dir = _day_dir(events_root, device_id, when)
+    day_dir.mkdir(parents=True, exist_ok=True)
+    zst_path = day_dir / f"{ULID()}{_ZST_SUFFIX}"
+    tmp_path = zst_path.with_name(zst_path.name + ".tmp")
+
+    payload = b"".join(line + b"\n" for line in lines)
+    compressed = zstandard.ZstdCompressor(level=10).compress(payload)
+
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(compressed)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, zst_path)
+    except BaseException:
+        Path(tmp_path).unlink(missing_ok=True)
+        raise
+    return zst_path
+
+
 def _live_active_segment(device_dir: Path) -> Path | None:
     """Return the ``.part`` a currently-running recorder owns, if any.
 

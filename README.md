@@ -188,6 +188,29 @@ Export a session as a portable, self-contained JSONL bundle:
 uv run napmem export <session_id> --out session.jsonl --include-artifacts
 ```
 
+Record the ground-truth label for a captured `decision.made` event (what you
+would have decided -- the evaluation signal for a decision model):
+
+```bash
+uv run napmem label <decision_event_id> --expected '{"needs_memory": false, "scope": "none"}' --note "trivial rename"
+```
+
+Evaluate recorded decisions against your labels (accuracy, false-negative rate -- the costly
+"forgot to consult memory" error -- latency, calibration, and a promotion verdict against the
+always-recall baseline). Read-only:
+
+```bash
+uv run napmem eval decisions [--min-labeled 50] [--max-p95-ms 1000] [--json]
+```
+
+Import events captured by another runtime (for example CFPairAgent's Worker),
+in the same JSONL shape `export` writes. The whole bundle is verified first;
+any problem rejects it and nothing is written. Re-importing is a no-op:
+
+```bash
+uv run napmem import bundle.jsonl
+```
+
 Run a private session with **zero durable capture** (device identity is
 still written -- see `docs/privacy.md` for why -- but nothing under
 `events/` or `artifacts/` is touched):

@@ -54,7 +54,10 @@ src/napmem/
   artifacts/store.py  content-addressed artifact store (sha256-sharded)
   store/segment_store.py  append-only JSONL segments: rotation, crash recovery
   recorder.py           EventRecorder -- the single fail-open write path
-  annotations.py        accept/reject/edit/correct/rate -- new events, never mutation
+  annotations.py        accept/reject/edit/correct/rate/label -- new events, never mutation
+  imports.py            verify + store events captured by another runtime (all-or-nothing)
+  contract_vectors.py   generates the cross-language hash/scrubber fixtures
+  evaluation.py         scores decision.made against decision.labeled (read-only)
   adapters/
     base.py              shared, harness-agnostic adapter helpers
     openhands.py          the only OpenHands-specific file

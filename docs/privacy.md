@@ -53,6 +53,25 @@ through unscrubbed** -- scanning arbitrary binary for text patterns risks
 corrupting it, so Phase 1 only covers the common text case (patches,
 command output, prompts, logs), not a general binary redactor.
 
+### Known over-redaction: 40-character runs
+
+The `aws_secret_access_key` pattern matches *any* standalone 40-character run
+of `[A-Za-z0-9/+=]`. That includes 40-hex **git commit SHAs**, so
+`commit 0123456789abcdef0123456789abcdef01234567` is captured as
+`commit [REDACTED:aws_secret_access_key]`. This is the current, tested
+behaviour (it is pinned in `tests/fixtures/contract/scrubber_vectors.json` as
+`KNOWN-OVER-REDACTION-git-sha` so ports reproduce it exactly). The cost is
+lost commit references in captured tool output; tightening the pattern is a
+deliberate contract change (regenerate the fixtures, update every emitter).
+
+### Imports are not re-scrubbed
+
+`napmem import` stores events exactly as verified -- scrubbing on the way in
+would change the content and so the hash. Redaction is the *emitter's*
+responsibility and must happen before hashing (scrubber vectors define the
+expected behaviour). An imported event is therefore only as clean as its
+source made it.
+
 ### Redaction is itself audited
 
 Every redaction appends a line to `capture.errors.log`:

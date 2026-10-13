@@ -79,6 +79,19 @@ own `EventLog` uses (confirmed in the PoC this plan is based on).
   previous day) and finalizes them; this runs automatically at
   `EventRecorder` startup and explicitly via `napmem doctor`.
 
+### Imported segments
+
+`napmem import` (see `docs/event-schema.md`, "Importing events from another
+runtime") writes events captured on *another* device or runtime straight to
+finalized `.jsonl.zst` segments under that source's own `device_id`
+directory, bucketed by the UTC date of the batch's first event. There is no
+`.part`, no `.active` marker and no sequence involvement: imported events
+keep their original `(device_id, seq)`, and the local sequence counter is
+untouched. Because a foreign device directory only ever contains finalized
+segments, `recover_orphaned_segments` has nothing to sweep and an import can
+never race a live recorder. This is the same layout Phase 2 sync will use for
+segments pulled from object storage.
+
 ## Artifact store (`artifacts/v1/{sha256[:2]}/{sha256}`)
 
 Content-addressed, sha256-sharded (2-char prefix directory, matching

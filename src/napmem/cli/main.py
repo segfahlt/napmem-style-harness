@@ -75,12 +75,14 @@ episodes_app = typer.Typer(add_completion=False, no_args_is_help=True)
 nodes_app = typer.Typer(add_completion=False, no_args_is_help=True)
 profile_app = typer.Typer(add_completion=False, no_args_is_help=True)
 mcp_app = typer.Typer(add_completion=False, no_args_is_help=True)
+eval_app = typer.Typer(add_completion=False, no_args_is_help=True)
 app.add_typer(sessions_app, name="sessions")
 app.add_typer(workspaces_app, name="workspaces")
 app.add_typer(episodes_app, name="episodes")
 app.add_typer(nodes_app, name="nodes")
 app.add_typer(profile_app, name="profile")
 app.add_typer(mcp_app, name="mcp")
+app.add_typer(eval_app, name="eval")
 
 
 # --------------------------------------------------------------------------
@@ -550,6 +552,86 @@ app.command("reject")(_make_annotate_command("reject"))
 app.command("edit")(_make_annotate_command("edit"))
 app.command("correct")(_make_annotate_command("correct"))
 app.command("rate")(_make_annotate_command("rate"))
+
+
+@app.command("label")
+def label(
+    event_id: str,
+    expected: str = typer.Option(
+        ...,
+        "--expected",
+        help="JSON object: the decision you would have made, e.g. "
+        "'{\"needs_memory\": true, \"scope\": \"repository\"}'",
+    ),
+    note: Optional[str] = typer.Option(None, "--note"),
+) -> None:
+    """Record the ground-truth label for a decision.made event (evaluation signal)."""
+    try:
+        parsed = json.loads(expected)
+    except json.JSONDecodeError as exc:
+        typer.echo(f"--expected is not valid JSON: {exc.msg}", err=True)
+        raise typer.Exit(code=2)
+    if not isinstance(parsed, dict):
+        typer.echo("--expected must be a JSON object", err=True)
+        raise typer.Exit(code=2)
+    env = annotate(napmem_home(), event_id, "label", note=note, expected_decision=parsed)
+    typer.echo(f"recorded {env.event_type.value} (event_id={env.event_id}) referencing {event_id}")
+
+
+# --------------------------------------------------------------------------
+# eval: score recorded decisions against human labels
+# --------------------------------------------------------------------------
+
+
+@eval_app.command("decisions")
+def eval_decisions(
+    as_json: bool = typer.Option(False, "--json", help="Machine-readable output"),
+    min_labeled: int = typer.Option(50, "--min-labeled", help="Labelled turns required before a verdict"),
+    max_p95_ms: int = typer.Option(1000, "--max-p95-ms", help="p95 latency budget for promotion"),
+) -> None:
+    """Per-provider accuracy, false-negative rate, latency and a promotion verdict."""
+    from napmem.evaluation import dump_json, evaluate_home, render_text
+
+    report = evaluate_home(napmem_home(), min_labeled=min_labeled, max_p95_ms=max_p95_ms)
+    if report.decision_turns == 0:
+        typer.echo("no decision.made events found (import a capture bundle first)", err=True)
+        raise typer.Exit(code=1)
+    typer.echo(dump_json(report) if as_json else render_text(report))
+
+
+# --------------------------------------------------------------------------
+# import: events captured by another runtime (e.g. a Cloudflare Worker)
+# --------------------------------------------------------------------------
+
+
+@app.command("import")
+def import_cmd(
+    bundle: Path = typer.Argument(
+        ..., exists=True, dir_okay=False, readable=True, help="JSONL bundle (same shape as `napmem export`)"
+    ),
+    allow_own_device: bool = typer.Option(
+        False,
+        "--allow-own-device",
+        help="Accept events carrying THIS installation's device_id that are missing locally "
+        "(e.g. restoring from a backup). Refused by default.",
+    ),
+) -> None:
+    """Verify and import events captured elsewhere. All-or-nothing; idempotent."""
+    from napmem.imports import ImportRejected, import_file
+
+    try:
+        result = import_file(napmem_home(), bundle, allow_own_device=allow_own_device)
+    except ImportRejected as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=1)
+    typer.echo(
+        f"imported {result.events_imported} event(s) "
+        f"({result.events_duplicate} already present), "
+        f"{result.artifacts_written} artifact(s) written, "
+        f"{len(result.segments)} segment(s), devices: {', '.join(result.devices) or '-'}"
+    )
+    for warning in result.warnings:
+        typer.echo(f"warning: {warning}", err=True)
 
 
 # --------------------------------------------------------------------------

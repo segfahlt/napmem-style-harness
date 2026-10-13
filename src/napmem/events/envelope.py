@@ -26,6 +26,13 @@ class EventType(str, Enum):
 
     Dataset-inclusion/memory-record event types belong to later phases and
     are intentionally not present here.
+
+    The ``decision.*`` and ``memory.*`` types were added for the
+    memory -> decision -> action -> outcome -> evidence loop (a runtime asks
+    a decision model what to do, optionally recalls long-term memory, and
+    records both). They are *additive*: ``schema_version`` stays 1 because no
+    existing event changes meaning. Payload shapes are specified in
+    ``docs/event-schema.md``.
     """
 
     SESSION_STARTED = "session.started"
@@ -47,6 +54,10 @@ class EventType(str, Enum):
     COMMAND_OUTCOME = "command.outcome"
     USER_CORRECTION = "user.correction"
     USER_RATING = "user.rating"
+    DECISION_MADE = "decision.made"
+    DECISION_LABELED = "decision.labeled"
+    MEMORY_RECALLED = "memory.recalled"
+    MEMORY_RETAINED = "memory.retained"
 
 
 class DataClassification(str, Enum):

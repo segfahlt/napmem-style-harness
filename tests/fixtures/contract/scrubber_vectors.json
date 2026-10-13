@@ -1,0 +1,107 @@
+{
+  "contract_version": 1,
+  "vectors": [
+    {
+      "expected": "key [REDACTED:aws_access_key_id] end",
+      "input": "key AKIAABCDEFGHIJKLMNOP end",
+      "name": "aws-access-key-id",
+      "note": null
+    },
+    {
+      "expected": "[REDACTED:aws_access_key_id]",
+      "input": "ASIAABCDEFGHIJKLMNOP",
+      "name": "aws-sts-key-id",
+      "note": null
+    },
+    {
+      "expected": "use [REDACTED:openai_style_secret_key] now",
+      "input": "use sk-abcdefghijklmnop1234 now",
+      "name": "openai-style-key",
+      "note": null
+    },
+    {
+      "expected": "token [REDACTED:github_token]",
+      "input": "token ghp_abcdefghijklmnopqrstuvwx",
+      "name": "github-token-ghp",
+      "note": null
+    },
+    {
+      "expected": "[REDACTED:github_token]",
+      "input": "gho_abcdefghijklmnopqrstuvwxyz0123",
+      "name": "github-token-gho",
+      "note": null
+    },
+    {
+      "expected": "Authorization: [REDACTED:bearer_token]",
+      "input": "Authorization: Bearer abcdef0123456789abcdef",
+      "name": "bearer-token",
+      "note": null
+    },
+    {
+      "expected": "authorization: [REDACTED:bearer_token]",
+      "input": "authorization: bearer ABCDEF0123456789abcdef==",
+      "name": "bearer-case-insensitive",
+      "note": null
+    },
+    {
+      "expected": "[REDACTED:pem_private_key_block]",
+      "input": "-----BEGIN RSA PRIVATE KEY-----\nMIIEow\nabc\n-----END RSA PRIVATE KEY-----",
+      "name": "pem-private-key",
+      "note": null
+    },
+    {
+      "expected": "secret [REDACTED:aws_secret_access_key] end",
+      "input": "secret wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY end",
+      "name": "aws-secret-40-char-run",
+      "note": null
+    },
+    {
+      "expected": "commit [REDACTED:aws_secret_access_key] fixes it",
+      "input": "commit 0123456789abcdef0123456789abcdef01234567 fixes it",
+      "name": "KNOWN-OVER-REDACTION-git-sha",
+      "note": "A 40-hex git commit SHA matches the aws_secret_access_key pattern and is redacted. Recorded as-is so ports reproduce current behaviour; see docs/privacy.md."
+    },
+    {
+      "expected": "\u00e9AKIAABCDEFGHIJKLMNOP",
+      "input": "\u00e9AKIAABCDEFGHIJKLMNOP",
+      "name": "unicode-before-key-no-boundary",
+      "note": "Python's \b is Unicode-aware: a letter like U+00E9 is a word character, so there is no boundary and nothing is redacted. JavaScript's \b is ASCII-only and would redact; ports must use Unicode-aware lookarounds."
+    },
+    {
+      "expected": "AKIAABCDEFGHIJKLMNOP\u00e9",
+      "input": "AKIAABCDEFGHIJKLMNOP\u00e9",
+      "name": "unicode-after-key-no-boundary",
+      "note": "Same, trailing side."
+    },
+    {
+      "expected": "nothing secret here, just words and a short sk-abc",
+      "input": "nothing secret here, just words and a short sk-abc",
+      "name": "benign-text",
+      "note": null
+    },
+    {
+      "expected": {
+        "a": [
+          "[REDACTED:github_token]",
+          {
+            "b": "ok"
+          }
+        ],
+        "n": 1,
+        "t": true
+      },
+      "input": {
+        "a": [
+          "ghp_abcdefghijklmnopqrstuvwx",
+          {
+            "b": "ok"
+          }
+        ],
+        "n": 1,
+        "t": true
+      },
+      "name": "nested-structure",
+      "note": null
+    }
+  ]
+}

@@ -108,6 +108,12 @@ def test_event_type_values_cover_phase1_subset():
         "command.outcome",
         "user.correction",
         "user.rating",
+        # Additive types for the memory -> decision -> action -> outcome loop.
+        # schema_version stays 1: no existing event changed meaning.
+        "decision.made",
+        "decision.labeled",
+        "memory.recalled",
+        "memory.retained",
     }
     assert {e.value for e in EventType} == expected
 

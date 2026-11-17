@@ -15,10 +15,10 @@ the turns the deterministic always-recall baseline saw.
 - Metrics: accuracy, false-negative rate (said "no memory needed" when it was --
   the costly error), false-positive rate, scope accuracy, latency p50/p95,
   unavailability, and a confidence-calibration table.
-- Promotion rule: a provider must match the baseline's false-negative rate, stay
-  within the latency bar (`--max-p95-ms`, default 1000), and have enough labelled
-  turns (`--min-labeled`, default 50). Anything else is `NOT_PROMOTABLE` with the
-  reasons listed.
+- Verdicts: `INSUFFICIENT_DATA` until a provider has `--min-labeled` answered
+  labelled turns (default 50); then `PROMOTABLE` only if its false-negative rate
+  is no worse than the baseline's and its p95 latency is within `--max-p95-ms`
+  (default 1000); otherwise `NOT_PROMOTABLE` with the reasons listed.
 
 ## 2. Memory retrieval: `napmem eval memory`
 

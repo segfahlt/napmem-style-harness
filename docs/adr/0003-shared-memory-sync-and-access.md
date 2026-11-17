@@ -19,9 +19,13 @@ memory, whether to use embeddings, and what to do about Hindsight.
    Cloudflare R2, MinIO) using `If-None-Match: *` (documented by AWS as create-only
    and by Cloudflare as atomic with the commit; not yet run against a live bucket). **Derived data is not synced**: each device derives locally
    from the unioned raw evidence, so devices cannot diverge on derivations.
-2. **Provider is not chosen.** The adapter is provider-agnostic, so the choice
-   (R2 vs S3 vs self-hosted) can be made on cost later without code changes.
-   Credentials are never stored by napmem (AWS environment/credential chain).
+2. **Provider: Cloudflare R2** (user decision 2026-11-16: Cloudflare is the
+   preferred provider for everything unless it cannot support a needed feature).
+   R2 pricing per the Cloudflare docs on that date: $0.015 per GB-month Standard
+   storage, no egress fees, and a monthly free allowance of 10 GB-months, 1M Class A
+   and 10M Class B operations. The adapter stays provider-agnostic (any S3-compatible
+   service works by changing the remote config). Credentials are never stored by
+   napmem (AWS environment/credential chain).
 3. **Upload is fail-closed** (`napmem.sync.policy`): nothing may leave until the
    user opts in (`napmem sync policy allow-unclassified`); `sensitive` and
    `excluded` can never be allowed; every payload and locally stored artifact is
@@ -51,7 +55,7 @@ memory, whether to use embeddings, and what to do about Hindsight.
   (a segment a live recorder owns is left alone).
 - No manifests yet; discovery is by listing. `pull` scans local events once per
   new segment.
-- Open: live-bucket verification of the S3 adapter; whether opencode keeps its
+- Open: live-R2 verification of the S3 adapter; whether opencode keeps its
   Phase 2 "second vehicle" role from ADR 0001 (not reaffirmed -- OpenHands,
   OpenClaw and DSH are the harnesses currently in view); what to do with
   CFPairAgent's own Hindsight-backed memory.

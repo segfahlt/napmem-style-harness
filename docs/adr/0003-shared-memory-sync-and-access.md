@@ -1,6 +1,6 @@
 # ADR 0003: Shared memory -- sync, upload policy, and the read-only access layer
 
-- Status: **Accepted** (implemented; S3 adapter tested against moto only)
+- Status: **Accepted** (implemented; S3 adapter verified against moto and, on 2026-11-17, a live Cloudflare R2 bucket)
 - Date: 2026-11-16
 
 ## Context
@@ -17,7 +17,7 @@ memory, whether to use embeddings, and what to do about Hindsight.
    segments and artifacts, behind a narrow `ObjectStore` interface with
    create-only `put`. Backends: local directory and S3-compatible (AWS S3,
    Cloudflare R2, MinIO) using `If-None-Match: *` (documented by AWS as create-only
-   and by Cloudflare as atomic with the commit; not yet run against a live bucket). **Derived data is not synced**: each device derives locally
+   and by Cloudflare as atomic with the commit; confirmed against live R2 on 2026-11-17, not run against AWS S3). **Derived data is not synced**: each device derives locally
    from the unioned raw evidence, so devices cannot diverge on derivations.
 2. **Provider: Cloudflare R2** (user decision 2026-11-16: Cloudflare is the
    preferred provider for everything unless it cannot support a needed feature).
@@ -55,7 +55,8 @@ memory, whether to use embeddings, and what to do about Hindsight.
   (a segment a live recorder owns is left alone).
 - No manifests yet; discovery is by listing. `pull` scans local events once per
   new segment.
-- Open: live-R2 verification of the S3 adapter; whether opencode keeps its
+- Verified live (2026-11-17, throwaway R2 bucket, since deleted): the 19-test contract suite, an 8-way create-only race, a two-device round trip, and the CLI push path.
+- Open: whether opencode keeps its
   Phase 2 "second vehicle" role from ADR 0001 (not reaffirmed -- OpenHands,
   OpenClaw and DSH are the harnesses currently in view); what to do with
   CFPairAgent's own Hindsight-backed memory.

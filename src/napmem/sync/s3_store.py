@@ -8,7 +8,9 @@ PreconditionFailed`` otherwise); Cloudflare R2 additionally documents the check
 as atomic with the commit, so of several racing writers to an absent key at most
 one succeeds. S3 may also answer ``409 ConditionalRequestConflict`` for
 conflicting in-flight requests, which is retried. (Checked against the AWS and
-Cloudflare docs on 2026-11-16; not yet exercised against a live bucket.) A 412 is resolved by comparing the existing
+Cloudflare docs on 2026-11-16. Verified against a live Cloudflare R2 bucket on
+2026-11-17: the full contract suite, including 8 concurrent writers racing on one
+key, and a two-device push/pull round trip all passed; not run against AWS S3.) A 412 is resolved by comparing the existing
 object's bytes with ours: identical => ``"exists"``, different =>
 :class:`ObjectConflictError`.
 

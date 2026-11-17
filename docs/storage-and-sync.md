@@ -182,8 +182,8 @@ patterns and event ids, never the matched text.
 
 Known gaps: no manifests (`manifests/capture/v1/...`) yet -- discovery is by
 listing; `pull` scans local events once per new segment (fine at personal
-scale); the S3 adapter is tested against moto, not yet against a live R2/S3
-bucket; artifacts are uploaded in a single PUT (no multipart). The CLI
+scale); the S3 adapter is tested against moto and was verified against live
+Cloudflare R2 on 2026-11-17 (not AWS S3; see "Live R2 tests" below); artifacts are uploaded in a single PUT (no multipart). The CLI
 finalizes a quiet device's stale `.part` before each push (a segment a live
 recorder owns is left alone).
 
@@ -199,3 +199,21 @@ confirmed; deterministic union/dedup by `event_id` and content hash;
 observable sync state/errors; and the ability to rebuild indexes/datasets
 from durable raw objects alone. The pieces above cover all of these except the
 live-bucket verification.
+
+### Live R2 tests (opt-in)
+
+The contract suite and the two-device round trip each have a live variant that is
+skipped unless you point it at a real bucket. Use a throwaway bucket and
+short-lived credentials, and delete both afterwards:
+
+```bash
+export NAPMEM_LIVE_R2_ENDPOINT=https://<account_id>.r2.cloudflarestorage.com
+export NAPMEM_LIVE_R2_BUCKET=<throwaway-bucket>
+export AWS_ACCESS_KEY_ID=... AWS_SECRET_ACCESS_KEY=...   # R2 S3 credentials; env vars win over any ~/.aws profile
+uv run pytest tests/unit/test_object_store.py -k r2-live
+uv run pytest tests/integration/test_sync_two_devices.py::test_two_device_round_trip_over_live_r2
+```
+
+R2 S3 credentials: the access key id is the API token's id and the secret is the
+SHA-256 hex of the token's value. A token scoped with "Workers R2 Storage Bucket
+Item Write" on a single bucket is enough.

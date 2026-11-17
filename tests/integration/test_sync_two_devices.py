@@ -372,3 +372,25 @@ def test_two_device_round_trip_over_s3(tmp_path, monkeypatch):
         assert pa.ok and pb.ok, (pa, pb)
         assert a.events() == b.events() and len(a.events()) == 8
         assert pa.artifacts_downloaded == 1 and pb.artifacts_downloaded == 1
+
+
+def test_two_device_round_trip_over_live_r2(tmp_path):
+    """Opt-in: the same scenario against a real R2 bucket (see test_object_store.py)."""
+    import os
+    import uuid
+
+    from napmem.sync.s3_store import S3ObjectStore
+
+    endpoint, bucket = os.environ.get("NAPMEM_LIVE_R2_ENDPOINT"), os.environ.get("NAPMEM_LIVE_R2_BUCKET")
+    if not (endpoint and bucket):
+        pytest.skip("set NAPMEM_LIVE_R2_ENDPOINT and NAPMEM_LIVE_R2_BUCKET to run against real R2")
+    r2 = S3ObjectStore(bucket, prefix=f"roundtrip-{uuid.uuid4().hex}", endpoint_url=endpoint, region_name="auto")
+    a, b = Device(tmp_path, "a"), Device(tmp_path, "b")
+    a.capture("sa", artifact="from a")
+    b.capture("sb", artifact="from b")
+    assert push(a.home, r2, ALLOW).ok and push(b.home, r2, ALLOW).ok
+    assert push(a.home, r2, ALLOW).segments_uploaded == []  # idempotent against the real service
+    pa, pb = pull(a.home, r2), pull(b.home, r2)
+    assert pa.ok and pb.ok, (pa, pb)
+    assert a.events() == b.events() and len(a.events()) == 8
+    assert pa.artifacts_downloaded == 1 and pb.artifacts_downloaded == 1

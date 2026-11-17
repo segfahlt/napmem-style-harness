@@ -7,6 +7,7 @@ the suite below is the definition of "correct".
 from __future__ import annotations
 
 import hashlib
+import os
 import threading
 from pathlib import Path
 
@@ -20,7 +21,7 @@ from napmem.sync.object_store import (
 )
 
 
-@pytest.fixture(params=["local", "s3"])
+@pytest.fixture(params=["local", "s3", "r2-live"])
 def store(request, tmp_path: Path, monkeypatch):
     if request.param == "local":
         yield LocalObjectStore(tmp_path / "remote")
@@ -34,6 +35,18 @@ def store(request, tmp_path: Path, monkeypatch):
         with moto.mock_aws():
             boto3.client("s3", region_name="us-east-1").create_bucket(Bucket="napmem-test")
             yield S3ObjectStore("napmem-test", region_name="us-east-1")
+    elif request.param == "r2-live":
+        # Opt-in: runs against a real R2 bucket only when explicitly configured
+        # (NAPMEM_LIVE_R2_ENDPOINT / NAPMEM_LIVE_R2_BUCKET + AWS_* credentials in the env).
+        import uuid
+
+        from napmem.sync.s3_store import S3ObjectStore
+
+        endpoint = os.environ.get("NAPMEM_LIVE_R2_ENDPOINT")
+        bucket = os.environ.get("NAPMEM_LIVE_R2_BUCKET")
+        if not (endpoint and bucket):
+            pytest.skip("set NAPMEM_LIVE_R2_ENDPOINT and NAPMEM_LIVE_R2_BUCKET to run against real R2")
+        yield S3ObjectStore(bucket, prefix=f"contract-{uuid.uuid4().hex}", endpoint_url=endpoint, region_name="auto")
     else:
         raise AssertionError(request.param)
 

@@ -618,3 +618,22 @@ def test_chat_bang_streams_output_produced_before_exit(napmem_home: Path, monkey
     assert res.exit_code == 0, res.output
     assert "line-A" in res.output
     assert "line-B" in res.output
+
+
+def test_set_model_changes_attribution_of_later_events(napmem_home: Path, recorder: EventRecorder, fixtures_dir: Path):
+    """After a mid-session /profile switch the callback must name the new model."""
+    from napmem.query import iter_all_events
+
+    system_prompt_event = _load_fixture_events(fixtures_dir)[0]
+    callback = OpenHandsCaptureCallback(recorder, model="model-a", provider="prov-a", profile_name="a")
+    callback(system_prompt_event)
+    callback.set_model("model-b", "prov-b", "b")
+    callback(system_prompt_event)
+
+    metas = [
+        e.payload for e in iter_all_events(napmem_home) if e.event_type == EventType.MODEL_REQUEST_METADATA
+    ]
+    assert [(m["model"], m["provider"], m["profile_name"]) for m in metas] == [
+        ("model-a", "prov-a", "a"),
+        ("model-b", "prov-b", "b"),
+    ]

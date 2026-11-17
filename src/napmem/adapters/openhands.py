@@ -133,6 +133,16 @@ class OpenHandsCaptureCallback:
         self.provider = provider
         self.profile_name = profile_name
 
+    def set_model(self, model: str, provider: str, profile_name: Optional[str] = None) -> None:
+        """Re-point attribution after a mid-session model switch (``/profile``).
+
+        Without this, events recorded by this callback afterwards would still
+        name the model the conversation started with.
+        """
+        self.model = model
+        self.provider = provider
+        self.profile_name = profile_name
+
     def __call__(self, event: Any) -> None:
         kind = type(event).__name__
         handler = getattr(self, f"_handle_{kind}", None)
@@ -323,6 +333,7 @@ class CapturedSession:
     conversation: Any
     recorder: EventRecorder
     session_id: str
+    callback: Optional[OpenHandsCaptureCallback] = None
 
 
 @contextmanager
@@ -403,7 +414,7 @@ def captured_conversation(
         openhands_conversation_id=str(conversation.state.id),
     )
     try:
-        yield CapturedSession(conversation=conversation, recorder=recorder, session_id=session_id)
+        yield CapturedSession(conversation=conversation, recorder=recorder, session_id=session_id, callback=callback)
     except Exception as exc:
         capture.session_ended(status=f"error:{type(exc).__name__}", message=str(exc))
         raise

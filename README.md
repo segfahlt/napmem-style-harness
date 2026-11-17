@@ -268,6 +268,7 @@ uv run napmem memory search "idempotent converter"            # raw events
 uv run napmem memory search "marker files" --kind records     # derived records
 uv run napmem memory get <event_or_record_id>
 uv run napmem memory episodes
+uv run napmem eval memory cases.jsonl --k 5     # score search against labelled queries (docs/evaluation.md)
 ```
 
 Let another harness or plugin read it over MCP (stdio; read-only; sensitive data

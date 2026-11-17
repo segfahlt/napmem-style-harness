@@ -621,6 +621,35 @@ def eval_decisions(
 # --------------------------------------------------------------------------
 
 
+@eval_app.command("memory")
+def eval_memory(
+    cases_file: Path = typer.Argument(..., help="JSONL of {query, expected_ids, kind?, note?} (see napmem.memory.eval)"),
+    k: int = typer.Option(5, "--k", help="Rank cutoff"),
+    min_recall: Optional[float] = typer.Option(None, "--min-recall", help="Exit 1 if recall@k is below this (0..1)"),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """Score memory search against labelled queries (hit@k, recall@k, MRR, misses). Read-only."""
+    from napmem.memory.eval import CaseFileError, evaluate_search, lexical_search, load_cases
+
+    home = napmem_home()
+    try:
+        cases = load_cases(cases_file)
+    except (OSError, CaseFileError) as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=1)
+    report = evaluate_search(cases, lexical_search(home), k=k)
+    if as_json:
+        typer.echo(json.dumps(report.to_dict(), indent=2))
+    else:
+        typer.echo(f"{report.total} case(s), k={k}: hit@k {report.hit_rate:.0%}  recall@k {report.recall:.0%}  "
+                   f"MRR {report.mrr:.3f}  p95 {report.p95_ms:.0f}ms")
+        for miss in report.misses:
+            typer.echo(f"  MISS {miss.case.query!r} ({miss.case.kind}) expected {', '.join(miss.case.expected_ids)}")
+    if min_recall is not None and report.recall < min_recall:
+        typer.echo(f"recall@{k} {report.recall:.2f} is below the required {min_recall:.2f}", err=True)
+        raise typer.Exit(code=1)
+
+
 @app.command("import")
 def import_cmd(
     bundle: Path = typer.Argument(
@@ -1326,6 +1355,8 @@ def chat(
                         "reason": "profile_switch",
                     },
                 )
+                if session.callback is not None:
+                    session.callback.set_model(new_resolved.model, new_resolved.provider, new_resolved.profile_name)
                 active = new_resolved
                 prompt_note = "  [custom system prompt]" if new_resolved.system_prompt else ""
                 typer.echo(f"switched to '{name}' ({active.model}){prompt_note}")

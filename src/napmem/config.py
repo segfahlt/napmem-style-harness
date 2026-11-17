@@ -69,6 +69,12 @@ def seq_root(home: Path | None = None) -> Path:
     return (home or napmem_home()) / "seq"
 
 
+def sync_state_file(remote: str, home: Path | None = None) -> Path:
+    """Per-remote sync bookkeeping (what was pushed/pulled). A rebuildable cache,
+    never the source of truth: losing it only costs redundant (idempotent) work."""
+    return (home or napmem_home()) / "sync" / f"{remote}.json"
+
+
 def device_file(home: Path | None = None) -> Path:
     return (home or napmem_home()) / "device.json"
 

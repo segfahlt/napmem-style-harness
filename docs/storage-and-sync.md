@@ -122,7 +122,44 @@ non-fatal capture-subsystem activity:
 Appending to this log itself never raises -- a logging failure must not
 compound a capture failure (`napmem.config.append_capture_log`).
 
-## What Phase 2 adds on top of this (not implemented yet)
+## Phase 2 sync (library only; no CLI yet)
+
+`napmem.sync` moves immutable objects between this home and an object store.
+It is a library for now: **no CLI command wires it up** because the
+classify-before-upload policy (what may leave the machine) is still an open
+decision (`docs/privacy.md`).
+
+- `napmem.sync.object_store.ObjectStore` -- the narrow interface: create-only
+  `put` (identical bytes = no-op, different bytes = `ObjectConflictError`, never
+  an overwrite), `get`, `head` (size + sha256 when known), `list(prefix)`. Keys
+  are validated (`validate_key`) because remote listings are untrusted.
+- `napmem.sync.local_store.LocalObjectStore` -- a directory as the remote
+  (atomic create-only publish via `os.link`). The S3/R2 adapter is next and must
+  pass the same contract suite (`tests/unit/test_object_store.py`).
+- `napmem.sync.engine.push(home, store, gate, remote)` -- uploads this device's
+  closed `.zst` segments and the artifacts they reference (artifacts first). The
+  `gate` argument is required and has no default: a segment is uploaded only if
+  the gate returns `allow`; a gate that raises blocks the segment. A segment
+  counts as pushed only after the remote copy is confirmed (size + sha256).
+  Active `.part` segments are never uploaded.
+- `napmem.sync.engine.pull(home, store, remote)` -- for every other device's
+  segment: key must match the exact layout, every event must belong to the
+  device in the key, then the events go through `napmem.imports.import_lines`
+  (hash/schema/conflict verification, all-or-nothing per segment, dedup by
+  `event_id`). Artifacts are fetched and hash/size-checked; a segment is marked
+  ingested only once its artifacts are resolved (a missing remote artifact is
+  reported as withheld, not an error). A rejected segment is reported and
+  retried on the next pull.
+- State: `~/.napmem/sync/<remote>.json` records what was pushed/pulled. It is a
+  cache; deleting it only causes redundant, idempotent work.
+
+Known gaps: the idle active segment of a quiet device is not shipped until it
+rotates (age 1 h, checked on the next append); no manifests
+(`manifests/capture/v1/...`) yet -- discovery is by listing; the gate sees
+events and artifact references, not artifact bytes; `pull` scans local events
+once per new segment (fine at personal scale).
+
+## Original Phase 2 requirements (AGENTS.md)
 
 Per AGENTS.md's "Immutable synchronization" requirements: each device
 periodically uploads its closed `.zst` segments and referenced artifacts to
@@ -132,5 +169,5 @@ marked durable; safe retry after interruption; no overwrite of an object
 with different bytes; local retention until remote durability is
 confirmed; deterministic union/dedup by `event_id` and content hash;
 observable sync state/errors; and the ability to rebuild indexes/datasets
-from durable raw objects alone. None of that exists in this codebase yet
--- Phase 1 is local-only by design.
+from durable raw objects alone. The pieces above cover all of these except the
+S3 adapter, the gate policy, and a CLI.

@@ -45,7 +45,15 @@ memory, whether to use embeddings, and what to do about Hindsight.
    keyword search missing things that matter; they would be one more rebuildable
    derived index and never part of the storage contract
    (NapMemCaptureRedesign.md).
-7. **Hindsight is dropped** (user decision after operational testing: the hosted
+7. **Harnesses in view** (user, 2026-11-17): OpenHands (Phase 1 daily driver,
+   in-process adapter), OpenClaw (capture channel, ADR 0001 Phase 3), DSH (DeepSeek
+   Harness, plugin based) and CFPairAgent (a Cloudflare Worker; a *producer* of
+   events into napmem through the contract in ADR 0002, verified 2026-11-16).
+   opencode, the Phase 2 vehicle in ADR 0001, is not in this list; whether to keep
+   it as a possible later vehicle is undecided. A Worker cannot reach napmem's
+   local MCP server, so how CFPairAgent *reads* shared memory (it is currently
+   Hindsight-backed) is an open design question tied to the Hindsight removal.
+8. **Hindsight is dropped** (user decision after operational testing: the hosted
    API is too expensive and its models too heavy to run locally). Nothing in napmem
    depended on it.
 

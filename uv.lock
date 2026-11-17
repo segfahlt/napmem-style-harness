@@ -2396,6 +2396,10 @@ dependencies = [
 ]
 
 [package.optional-dependencies]
+mcp = [
+    { name = "mcp", version = "1.29.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.14' or sys_platform != 'win32'" },
+    { name = "mcp", version = "2.0.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.14' and sys_platform == 'win32'" },
+]
 openhands = [
     { name = "openhands-sdk" },
     { name = "openhands-tools" },
@@ -2414,6 +2418,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "boto3", marker = "extra == 's3'", specifier = ">=1.44.4" },
+    { name = "mcp", marker = "extra == 'mcp'", specifier = ">=1.0" },
     { name = "openhands-sdk", marker = "extra == 'openhands'" },
     { name = "openhands-tools", marker = "extra == 'openhands'" },
     { name = "pydantic", specifier = ">=2.7" },
@@ -2421,7 +2426,7 @@ requires-dist = [
     { name = "typer", specifier = ">=0.12" },
     { name = "zstandard", specifier = ">=0.22" },
 ]
-provides-extras = ["openhands", "s3"]
+provides-extras = ["openhands", "s3", "mcp"]
 
 [package.metadata.requires-dev]
 dev = [

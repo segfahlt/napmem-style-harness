@@ -368,3 +368,11 @@ The first useful release does not need to train a model. It must:
 - Demonstrate that no ineligible, excluded, or evaluation data enters the dataset.
 
 Once this foundation is trustworthy, training becomes an incremental capability rather than a gamble with an opaque pile of logs.
+
+## Decisions made since this plan was written
+
+Recorded as ADRs so plan and code agree: `docs/adr/0002-decision-contract.md`
+(decision/memory events and foreign emitters), `docs/adr/0003-shared-memory-sync-and-access.md`
+(object-store sync, the fail-closed upload policy, the read-only access layer, lexical-first
+search, Hindsight dropped), and `docs/memory-model.md` (how the memory model above maps onto
+the implemented episodes/nodes/relationships and what is not built yet).

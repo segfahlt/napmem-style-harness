@@ -20,6 +20,9 @@ openhands = [
 s3 = [
     "boto3>=1.44.4",
 ]
+mcp = [
+    "mcp>=1.0",
+]
 
 [dependency-groups]
 dev = [

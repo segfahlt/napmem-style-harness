@@ -83,6 +83,11 @@ def sync_remotes_file(home: Path | None = None) -> Path:
     return (home or napmem_home()) / "sync_remotes.json"
 
 
+def memory_index_file(home: Path | None = None) -> Path:
+    """The rebuildable SQLite search index over raw events and derived records."""
+    return (home or napmem_home()) / "index" / "v1" / "memory.sqlite"
+
+
 def device_file(home: Path | None = None) -> Path:
     return (home or napmem_home()) / "device.json"
 

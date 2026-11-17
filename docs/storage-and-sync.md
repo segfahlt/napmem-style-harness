@@ -160,8 +160,8 @@ patterns and event ids, never the matched text.
 - `napmem.sync.local_store.LocalObjectStore` -- a directory as the remote
   (atomic create-only publish via `os.link`).
 - `napmem.sync.s3_store.S3ObjectStore` -- AWS S3 / Cloudflare R2 / MinIO via
-  boto3. Create-only `put` uses `If-None-Match: *` (documented atomic on S3 and
-  R2); both backends pass the same contract suite
+  boto3. Create-only `put` uses `If-None-Match: *` (create-only on S3, documented
+  atomic on R2); both backends pass the same contract suite
   (`tests/unit/test_object_store.py`).
 - `napmem.sync.engine.push(home, store, gate, remote)` -- uploads this device's
   closed `.zst` segments and the artifacts they reference (artifacts first). The

@@ -36,6 +36,7 @@ from typing import Callable, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from napmem.artifacts.render import is_textual, normalize_content_type, render_artifact_text
 from napmem.artifacts.store import ArtifactStore
 from napmem.config import artifacts_root, napmem_home
 from napmem.derived.query import derived_by_id
@@ -53,7 +54,6 @@ _MAX_ARTIFACT_CHARS = 4000
 # are replaced by an explicit omission marker rather than silently dropped.
 _MAX_TRANSCRIPT_ARTIFACT_CHARS = 100_000
 
-_JSON_CONTENT_TYPES = {"application/json"}
 
 _BLOCKED_CLASSIFICATIONS = {DataClassification.SENSITIVE, DataClassification.EXCLUDED}
 
@@ -147,23 +147,6 @@ class ExtractionWriteResult(BaseModel):
     invalid_source_event_ids: list[str] = Field(default_factory=list)
 
 
-def _render_artifact_text(content_type: str, data: bytes) -> str:
-    """Text form of an artifact body for the LLM-facing transcript.
-
-    ``application/json`` bodies (OpenHands tool actions/observations) are
-    re-serialized compactly so the model sees commands, exit codes and file
-    edits instead of just sparse metadata; a body that isn't valid JSON is
-    shown as the raw text it is.
-    """
-    text = data.decode("utf-8", errors="replace")
-    if content_type in _JSON_CONTENT_TYPES:
-        try:
-            text = json.dumps(json.loads(text), ensure_ascii=False, separators=(",", ":"))
-        except ValueError:
-            pass
-    return text
-
-
 def build_transcript(home: Path, episode: DerivedRecord) -> str:
     """Render the episode's raw source events as a compact text transcript.
 
@@ -190,11 +173,10 @@ def build_transcript(home: Path, episode: DerivedRecord) -> str:
         ref = e.artifact_ref
         if ref is None:
             continue
-        content_type = (ref.content_type or "").split(";")[0].strip().lower()
-        if not (content_type.startswith("text/") or content_type in _JSON_CONTENT_TYPES):
+        if not is_textual(ref.content_type):
             continue
         try:
-            text = _render_artifact_text(content_type, store.get(ref.sha256))
+            text = render_artifact_text(normalize_content_type(ref.content_type), store.get(ref.sha256))
         except Exception:
             text = ""
         if not text:

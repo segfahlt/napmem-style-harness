@@ -258,3 +258,26 @@ uv run napmem doctor
 uv sync --extra openhands
 uv run pytest
 ```
+
+## Shared memory: search, MCP, and sync
+
+Search captured history (read-only; keyword search over a rebuildable index):
+
+```bash
+uv run napmem memory search "idempotent converter"            # raw events
+uv run napmem memory search "marker files" --kind records     # derived records
+uv run napmem memory get <event_or_record_id>
+uv run napmem memory episodes
+```
+
+Let another harness or plugin read it over MCP (stdio; read-only; sensitive data
+stays hidden). Needs `uv sync --extra mcp`:
+
+```bash
+uv run napmem memory serve
+```
+
+Sync between machines through a folder or an S3/R2 bucket, with a fail-closed
+upload policy (nothing leaves until you opt in): see `docs/storage-and-sync.md`.
+Design decisions: `docs/adr/0003-shared-memory-sync-and-access.md`; how the
+memory model maps onto the code: `docs/memory-model.md`.

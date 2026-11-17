@@ -1,6 +1,6 @@
 # ADR 0001: Fork/extend an existing harness vs. build from scratch
 
-- Status: **Decided**
+- Status: **Decided** (Phase 2 vehicle under review -- see ADR 0003, "Open")
 - Date: 2026-08-07 (decided), drafted 2026-08-07
 
 ## Context

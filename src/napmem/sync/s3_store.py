@@ -2,11 +2,13 @@
 
 Requires the optional extra: ``pip install 'napmem[s3]'`` (boto3).
 
-Create-only ``put`` uses the S3 conditional write ``If-None-Match: *``. Both
-AWS S3 and Cloudflare R2 document it as atomic: of several racing writers to an
-absent key at most one succeeds and the rest get ``412 PreconditionFailed``
-(S3 may also answer ``409 ConditionalRequestConflict`` for conflicting in-flight
-requests, which is retried). A 412 is resolved by comparing the existing
+Create-only ``put`` uses the S3 conditional write ``If-None-Match: *``. AWS S3
+documents it as "write only if no object with this key exists" (``412
+PreconditionFailed`` otherwise); Cloudflare R2 additionally documents the check
+as atomic with the commit, so of several racing writers to an absent key at most
+one succeeds. S3 may also answer ``409 ConditionalRequestConflict`` for
+conflicting in-flight requests, which is retried. (Checked against the AWS and
+Cloudflare docs on 2026-11-16; not yet exercised against a live bucket.) A 412 is resolved by comparing the existing
 object's bytes with ours: identical => ``"exists"``, different =>
 :class:`ObjectConflictError`.
 

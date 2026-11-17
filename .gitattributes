@@ -1,0 +1,6 @@
+# The contract fixtures are the byte-exact cross-language contract: other repos copy
+# them verbatim and tests assert they are LF-only and equal to the generator's output.
+# Never let a Windows checkout (core.autocrlf=true, GitHub's Windows runners default)
+# convert them to CRLF.
+tests/fixtures/contract/*.json text eol=lf
+tests/fixtures/openhands_events/*.json text eol=lf

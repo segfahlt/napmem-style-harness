@@ -1,8 +1,7 @@
 # Runs the full suite on native Linux and native Windows. WSL is the Linux
 # kernel, so the Linux job covers it (see docs/platforms.md).
 #
-# NOTE: written 2026-11-17 and not yet run on GitHub. The suite itself was run
-# locally on WSL (Linux) and native Windows; only this workflow file is untested.
+# First fully green run: 2026-11-17 (Linux and Windows, Python 3.12 and 3.14).
 name: ci
 
 on:

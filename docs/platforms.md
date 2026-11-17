@@ -12,12 +12,14 @@ follow when you use more than one environment on the same machine.
 | WSL2, Python 3.12 (the minimum) | 3.12 | full suite: 470 passed, 20 skipped |
 | WSL2 with the data on a Windows drive (`/mnt/c`, 9p) | 3.14 | locking, hard links, crash recovery and two-device sync suites pass |
 | **Native Windows** (no WSL involved) | 3.14.7 | full suite with the OpenHands, MCP and S3 extras: 468 passed, 22 skipped (the 20 live-R2 tests + 2 POSIX-permission tests); 8 consecutive runs, 0 failures |
+| **GitHub Actions**, `windows-latest` (native Windows) | 3.12 and 3.14 | 468 passed, 22 skipped on both; `napmem doctor` reports `locking: ok` and FTS5 available |
+| **GitHub Actions**, `ubuntu-latest` | 3.12 and 3.14 | 470 passed, 20 skipped on both |
 | Native Windows, the installed `napmem.exe` itself | 3.14.7 | `doctor`, `memory search` (text and `--json`), and a full two-home `sync` push/pull under a path with spaces and accents all exit 0 |
 
 "Native Linux" (not under WSL) is the same code path as WSL: both are Linux kernels
 using the POSIX branch. The CI workflow (`.github/workflows/ci.yml`) runs Linux and
-Windows on GitHub; **that workflow has not been run yet**. macOS is not tested; it uses
-the POSIX branch and is expected to work.
+Windows on GitHub for every push (first fully green run: 2026-11-17). macOS is not
+tested; it uses the POSIX branch and is expected to work.
 
 **Not verified:** a live agent session (a real LLM driving OpenHands tools) on Windows.
 The OpenHands SDK installs and imports there, and the capture adapter is covered by the
@@ -100,10 +102,20 @@ the memory search index) is available.
 ## Bugs this work found
 
 Beyond making the code portable, running real processes on Windows found two defects
-that also affected Linux, now fixed and covered by tests:
+that also affected Linux, now fixed and covered by tests (a third, line-ending
+conversion on Windows checkouts, is described below):
 
 - **Split device identity:** several processes starting at once on a fresh home each
   minted their own `device_id` and the last write won, splitting one installation's
   events across devices. First-run identity creation is now create-only.
 - **Unpinned `mcp` extra:** a fresh install pulled `mcp` 2.x, which renamed `FastMCP`,
   breaking `napmem memory serve`. The extra is now `mcp>=1.0,<2`.
+
+## Line endings: the contract fixtures must stay LF
+
+GitHub's Windows runner checks files out with `core.autocrlf=true`, which turned
+`tests/fixtures/contract/*.json` into CRLF and failed the fixture tests (509 CR lines
+in `hash_vectors.json`). Those files are a byte-exact contract that other repos copy
+verbatim, so `.gitattributes` now forces `eol=lf` for them. If you copy them into another
+repository (e.g. CFPairAgent's `contract/`), give that repository the same rule, or a
+Windows checkout there will silently turn them into CRLF too.

@@ -122,20 +122,47 @@ non-fatal capture-subsystem activity:
 Appending to this log itself never raises -- a logging failure must not
 compound a capture failure (`napmem.config.append_capture_log`).
 
-## Phase 2 sync (library only; no CLI yet)
+## Phase 2 sync
 
-`napmem.sync` moves immutable objects between this home and an object store.
-It is a library for now: **no CLI command wires it up** because the
-classify-before-upload policy (what may leave the machine) is still an open
-decision (`docs/privacy.md`).
+`napmem.sync` moves immutable objects between this home and an object store
+(`napmem sync ...`; ADR 0003 records the decisions).
+
+### Quick start
+
+```bash
+# a directory (e.g. a mounted drive) or an S3-compatible bucket; no credentials are stored
+napmem sync remote add home --local-path /mnt/nas/napmem
+napmem sync remote add r2 --bucket my-napmem --endpoint-url https://<account>.r2.cloudflarestorage.com --region auto
+# nothing may leave the machine until you opt in (sensitive/excluded can never be allowed)
+napmem sync policy allow-unclassified
+napmem sync push --dry-run        # runs every check and the policy; uploads nothing
+napmem sync push                  # finalizes quiet segments, then uploads what the policy allows
+napmem sync pull                  # on another machine: verified, deduplicated
+napmem sync status
+```
+
+S3 credentials come from the standard AWS environment/credential chain
+(`AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`); install with `pip install 'napmem[s3]'`.
+
+### Upload policy (`napmem.sync.policy`)
+
+Fails closed: with no `sync_policy.json` nothing is allowed. A segment is
+blocked if any event is not in an allowed classification, if any payload or
+locally stored artifact still matches the *current* secret-scrubber patterns
+(this catches content captured before a pattern existed), or if an artifact is
+binary (cannot be scanned) and binary is not allowed. Block reasons name
+patterns and event ids, never the matched text.
 
 - `napmem.sync.object_store.ObjectStore` -- the narrow interface: create-only
   `put` (identical bytes = no-op, different bytes = `ObjectConflictError`, never
   an overwrite), `get`, `head` (size + sha256 when known), `list(prefix)`. Keys
   are validated (`validate_key`) because remote listings are untrusted.
 - `napmem.sync.local_store.LocalObjectStore` -- a directory as the remote
-  (atomic create-only publish via `os.link`). The S3/R2 adapter is next and must
-  pass the same contract suite (`tests/unit/test_object_store.py`).
+  (atomic create-only publish via `os.link`).
+- `napmem.sync.s3_store.S3ObjectStore` -- AWS S3 / Cloudflare R2 / MinIO via
+  boto3. Create-only `put` uses `If-None-Match: *` (documented atomic on S3 and
+  R2); both backends pass the same contract suite
+  (`tests/unit/test_object_store.py`).
 - `napmem.sync.engine.push(home, store, gate, remote)` -- uploads this device's
   closed `.zst` segments and the artifacts they reference (artifacts first). The
   `gate` argument is required and has no default: a segment is uploaded only if
@@ -153,11 +180,12 @@ decision (`docs/privacy.md`).
 - State: `~/.napmem/sync/<remote>.json` records what was pushed/pulled. It is a
   cache; deleting it only causes redundant, idempotent work.
 
-Known gaps: the idle active segment of a quiet device is not shipped until it
-rotates (age 1 h, checked on the next append); no manifests
-(`manifests/capture/v1/...`) yet -- discovery is by listing; the gate sees
-events and artifact references, not artifact bytes; `pull` scans local events
-once per new segment (fine at personal scale).
+Known gaps: no manifests (`manifests/capture/v1/...`) yet -- discovery is by
+listing; `pull` scans local events once per new segment (fine at personal
+scale); the S3 adapter is tested against moto, not yet against a live R2/S3
+bucket; artifacts are uploaded in a single PUT (no multipart). The CLI
+finalizes a quiet device's stale `.part` before each push (a segment a live
+recorder owns is left alone).
 
 ## Original Phase 2 requirements (AGENTS.md)
 
@@ -170,4 +198,4 @@ with different bytes; local retention until remote durability is
 confirmed; deterministic union/dedup by `event_id` and content hash;
 observable sync state/errors; and the ability to rebuild indexes/datasets
 from durable raw objects alone. The pieces above cover all of these except the
-S3 adapter, the gate policy, and a CLI.
+live-bucket verification.

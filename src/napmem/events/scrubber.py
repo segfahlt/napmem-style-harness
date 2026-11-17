@@ -47,6 +47,32 @@ _PATTERNS: list[tuple[str, re.Pattern[str]]] = [
 ]
 
 
+def find_secret_patterns(value: Any) -> list[str]:
+    """Names of scrubber patterns that still match anywhere inside ``value``.
+
+    Pure detection: no redaction and no audit-log writes. Used by the sync
+    upload gate to re-scan stored content against the *current* pattern set --
+    content captured before a pattern existed, or imported without scrubbing,
+    would otherwise leave the machine unchecked. Recurses into dicts/lists.
+    """
+    found: list[str] = []
+
+    def _walk(v: Any) -> None:
+        if isinstance(v, str):
+            for name, pattern in _PATTERNS:
+                if name not in found and pattern.search(v):
+                    found.append(name)
+        elif isinstance(v, dict):
+            for item in v.values():
+                _walk(item)
+        elif isinstance(v, (list, tuple)):
+            for item in v:
+                _walk(item)
+
+    _walk(value)
+    return found
+
+
 def _redact_string(text: str, event_id: str, home: Path | None) -> str:
     for name, pattern in _PATTERNS:
         def _replace(match: re.Match[str], _name: str = name) -> str:

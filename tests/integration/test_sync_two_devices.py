@@ -23,8 +23,8 @@ from napmem.sync.engine import GateDecision, artifact_key, pull, push
 from napmem.sync.local_store import LocalObjectStore
 from napmem.sync.object_store import ObjectInfo, ObjectStoreError
 
-ALLOW = lambda events: GateDecision(True)  # noqa: E731
-DENY = lambda events: GateDecision(False, "policy says no")  # noqa: E731
+ALLOW = lambda events, read: GateDecision(True)  # noqa: E731
+DENY = lambda events, read: GateDecision(False, "policy says no")  # noqa: E731
 
 
 class Device:
@@ -113,7 +113,7 @@ def test_gate_is_fail_closed(dev_a, remote):
     assert denied.segments_blocked and denied.segments_blocked[0][1] == "policy says no"
     assert list(remote.list()) == []  # nothing, including artifacts, left the machine
 
-    def broken_gate(events):
+    def broken_gate(events, read):
         raise RuntimeError("classifier offline")
 
     broken = push(dev_a.home, remote, broken_gate)
@@ -348,3 +348,27 @@ def test_pull_rejects_conflicting_content_for_an_existing_event_id(dev_a, dev_b,
     report = pull(dev_b.home, remote)
     assert any(r[0] == key and "different content" in r[1] for r in report.segments_rejected)
     assert dev_b.events() == before
+
+
+# ── same scenarios over the S3 backend ──────────────────────────────────────
+
+
+def test_two_device_round_trip_over_s3(tmp_path, monkeypatch):
+    boto3 = pytest.importorskip("boto3")
+    moto = pytest.importorskip("moto")
+    from napmem.sync.s3_store import S3ObjectStore
+
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "testing")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "testing")
+    a, b = Device(tmp_path, "a"), Device(tmp_path, "b")
+    a.capture("sa", artifact="from a")
+    b.capture("sb", artifact="from b")
+    with moto.mock_aws():
+        boto3.client("s3", region_name="us-east-1").create_bucket(Bucket="napmem-test")
+        s3 = S3ObjectStore("napmem-test", prefix="napmem", region_name="us-east-1")
+        assert push(a.home, s3, ALLOW).ok and push(b.home, s3, ALLOW).ok
+        assert push(a.home, s3, ALLOW).segments_uploaded == []  # idempotent
+        pa, pb = pull(a.home, s3), pull(b.home, s3)
+        assert pa.ok and pb.ok, (pa, pb)
+        assert a.events() == b.events() and len(a.events()) == 8
+        assert pa.artifacts_downloaded == 1 and pb.artifacts_downloaded == 1

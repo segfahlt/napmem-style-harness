@@ -64,11 +64,16 @@ class GateDecision:
     reason: str = ""
 
 
-UploadGate = Callable[[list[EventEnvelope]], GateDecision]
-"""Decides whether a whole segment (its events) may leave this machine.
+ArtifactReader = Callable[[str], Optional[bytes]]
+"""``sha256 -> bytes`` of a locally stored artifact, or ``None`` if it is not
+stored here (content withheld at the source)."""
 
-Segments are immutable, so the decision is per segment. The gate sees the
-events and their artifact *references*, not artifact bytes."""
+UploadGate = Callable[[list[EventEnvelope], ArtifactReader], GateDecision]
+"""Decides whether a whole segment may leave this machine.
+
+Segments are immutable, so the decision is per segment. The gate gets the
+segment's events and a reader for the artifacts they reference, so it can
+inspect content, not just metadata. Raising counts as "blocked"."""
 
 
 # ── reports ─────────────────────────────────────────────────────────────────
@@ -79,6 +84,7 @@ class PushReport:
     segments_uploaded: list[str] = field(default_factory=list)
     segments_already_remote: list[str] = field(default_factory=list)
     segments_blocked: list[tuple[str, str]] = field(default_factory=list)  # (key, reason)
+    segments_would_upload: list[str] = field(default_factory=list)  # dry run only
     segments_active_skipped: int = 0
     artifacts_uploaded: int = 0
     artifacts_already_remote: int = 0
@@ -167,8 +173,13 @@ def push(
     store: ObjectStore,
     gate: UploadGate,
     remote: str = "default",
+    dry_run: bool = False,
 ) -> PushReport:
-    """Upload this device's closed segments (and their artifacts) that the gate allows."""
+    """Upload this device's closed segments (and their artifacts) that the gate allows.
+
+    ``dry_run`` runs every local check and the gate but never touches the store
+    or the state cache; allowed segments are listed in ``segments_would_upload``.
+    """
     _check_remote_name(remote)
     report = PushReport()
     device_id = _local_device_id(home)
@@ -201,13 +212,19 @@ def push(
                 report.errors.append(f"{key}: failed local verification, not uploaded (e.g. {bad[0]})")
                 continue
 
+            def read_artifact(sha: str) -> Optional[bytes]:
+                return artifacts.get(sha) if artifacts.exists(sha) else None
+
             try:
-                decision = gate(events)
+                decision = gate(events, read_artifact)
             except Exception as exc:  # a broken gate must never mean "allow"
                 report.segments_blocked.append((key, f"upload gate raised {type(exc).__name__}: {exc}"))
                 continue
             if not decision.allow:
                 report.segments_blocked.append((key, decision.reason or "blocked by upload gate"))
+                continue
+            if dry_run:
+                report.segments_would_upload.append(key)
                 continue
 
             for event in events:

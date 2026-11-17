@@ -75,6 +75,14 @@ def sync_state_file(remote: str, home: Path | None = None) -> Path:
     return (home or napmem_home()) / "sync" / f"{remote}.json"
 
 
+def sync_policy_file(home: Path | None = None) -> Path:
+    return (home or napmem_home()) / "sync_policy.json"
+
+
+def sync_remotes_file(home: Path | None = None) -> Path:
+    return (home or napmem_home()) / "sync_remotes.json"
+
+
 def device_file(home: Path | None = None) -> Path:
     return (home or napmem_home()) / "device.json"
 

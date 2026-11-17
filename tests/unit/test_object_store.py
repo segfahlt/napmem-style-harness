@@ -20,11 +20,22 @@ from napmem.sync.object_store import (
 )
 
 
-@pytest.fixture(params=["local"])
-def store(request, tmp_path: Path):
+@pytest.fixture(params=["local", "s3"])
+def store(request, tmp_path: Path, monkeypatch):
     if request.param == "local":
-        return LocalObjectStore(tmp_path / "remote")
-    raise AssertionError(request.param)
+        yield LocalObjectStore(tmp_path / "remote")
+    elif request.param == "s3":
+        boto3 = pytest.importorskip("boto3")
+        moto = pytest.importorskip("moto")
+        from napmem.sync.s3_store import S3ObjectStore
+
+        monkeypatch.setenv("AWS_ACCESS_KEY_ID", "testing")
+        monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "testing")
+        with moto.mock_aws():
+            boto3.client("s3", region_name="us-east-1").create_bucket(Bucket="napmem-test")
+            yield S3ObjectStore("napmem-test", region_name="us-east-1")
+    else:
+        raise AssertionError(request.param)
 
 
 def test_put_get_head_round_trip(store):

@@ -11,7 +11,7 @@ def _log_entries(home: Path) -> list[dict]:
     path = capture_errors_log(home)
     if not path.exists():
         return []
-    return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
 
 
 def test_aws_access_key_redacted(napmem_home: Path):

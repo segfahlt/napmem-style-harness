@@ -33,6 +33,7 @@ from pathlib import Path
 from typing import Optional
 
 from napmem.config import atomic_write_json, napmem_home
+from napmem.osutil import read_text_shared
 
 _FILE_MODE = 0o600
 
@@ -50,7 +51,7 @@ def _read_sidecar(home: Optional[Path]) -> dict:
     if not path.exists():
         return _default_sidecar()
     try:
-        data = json.loads(path.read_text())
+        data = json.loads(read_text_shared(path))
     except (OSError, json.JSONDecodeError):
         return _default_sidecar()
     data.setdefault("sessions", {})

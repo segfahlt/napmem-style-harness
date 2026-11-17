@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import json
 from datetime import datetime, timezone
 from pathlib import Path
@@ -22,7 +23,8 @@ def test_writes_immutable_zst_in_day_bucket(tmp_path: Path):
     assert path.name.endswith(".jsonl.zst")
     assert path.parent == tmp_path / "dev-x" / "2026" / "10" / "12"
     assert _read(path) == [{"a": 1}, {"a": 2}]
-    assert oct(path.stat().st_mode & 0o777) == "0o600"
+    if os.name != "nt":  # POSIX mode bits; Windows uses ACLs
+        assert oct(path.stat().st_mode & 0o777) == "0o600"
     assert not list(path.parent.glob("*.tmp"))
 
 

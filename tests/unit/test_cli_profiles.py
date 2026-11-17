@@ -4,6 +4,7 @@ LLMProfileStore(base_dir=...), never the real ~/.openhands/profiles.
 
 from __future__ import annotations
 
+import os
 import stat
 from pathlib import Path
 
@@ -30,7 +31,8 @@ def test_save_creates_locked_down_profile_file(napmem_home: Path, store_dir: Pat
 
     profile_path = store_dir / "mine.json"
     assert profile_path.exists()
-    assert stat.S_IMODE(profile_path.stat().st_mode) == 0o600
+    if os.name != "nt":  # POSIX mode bits; Windows uses ACLs
+        assert stat.S_IMODE(profile_path.stat().st_mode) == 0o600
 
 
 def test_save_derives_provider_when_not_given(napmem_home: Path, store_dir: Path):
@@ -135,7 +137,7 @@ def test_build_llm_falls_back_to_provider_env_var(monkeypatch):
 
 def test_resolve_system_prompt_text_mutual_exclusivity(tmp_path: Path):
     f = tmp_path / "p.txt"
-    f.write_text("from file")
+    f.write_text("from file", encoding="utf-8")
     with pytest.raises(ValueError, match="mutually exclusive"):
         p.resolve_system_prompt_text("inline text", f)
 
@@ -146,7 +148,7 @@ def test_resolve_system_prompt_text_none_when_neither_given():
 
 def test_resolve_system_prompt_text_reads_file(tmp_path: Path):
     f = tmp_path / "p.txt"
-    f.write_text("prompt from file")
+    f.write_text("prompt from file", encoding="utf-8")
     assert p.resolve_system_prompt_text(None, f) == "prompt from file"
 
 
@@ -164,7 +166,7 @@ def test_save_with_inline_system_prompt_round_trips(napmem_home: Path, store_dir
 
 def test_save_with_system_prompt_file_is_reread_live(napmem_home: Path, store_dir: Path, tmp_path: Path):
     prompt_file = tmp_path / "prompt.txt"
-    prompt_file.write_text("version 1")
+    prompt_file.write_text("version 1", encoding="utf-8")
     p.save_profile(
         "mine", model="deepseek/deepseek-chat", system_prompt_file=prompt_file,
         home=napmem_home, profile_store_dir=store_dir,
@@ -175,7 +177,7 @@ def test_save_with_system_prompt_file_is_reread_live(napmem_home: Path, store_di
 
     # Editing the file after save must be picked up on the next resolve --
     # the sidecar stores a path reference, not a frozen copy of the text.
-    prompt_file.write_text("version 2")
+    prompt_file.write_text("version 2", encoding="utf-8")
     resolved_again = p.resolve_llm(home=napmem_home, profile_name="mine", profile_store_dir=store_dir)
     assert resolved_again.system_prompt == "version 2"
 
@@ -185,7 +187,7 @@ def test_save_with_system_prompt_file_is_reread_live(napmem_home: Path, store_di
 
 def test_save_rejects_both_system_prompt_and_file(napmem_home: Path, store_dir: Path, tmp_path: Path):
     f = tmp_path / "p.txt"
-    f.write_text("x")
+    f.write_text("x", encoding="utf-8")
     with pytest.raises(ValueError, match="mutually exclusive"):
         p.save_profile(
             "mine", model="deepseek/deepseek-chat", system_prompt="inline", system_prompt_file=f,

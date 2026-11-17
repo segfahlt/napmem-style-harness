@@ -25,7 +25,7 @@ def test_append_writes_valid_jsonl(tmp_path: Path):
     store = SegmentStore(tmp_path, "dev-1")
     path = store.append(_envelope(1))
     assert path.name.endswith(".jsonl.part")
-    lines = path.read_text().splitlines()
+    lines = path.read_text(encoding="utf-8").splitlines()
     assert len(lines) == 1
     parsed = json.loads(lines[0])
     assert parsed["seq"] == 1
@@ -36,7 +36,7 @@ def test_multiple_appends_same_segment(tmp_path: Path):
     p1 = store.append(_envelope(1))
     p2 = store.append(_envelope(2))
     assert p1 == p2
-    lines = p1.read_text().splitlines()
+    lines = p1.read_text(encoding="utf-8").splitlines()
     assert len(lines) == 2
     assert [json.loads(line)["seq"] for line in lines] == [1, 2]
 
@@ -120,13 +120,13 @@ def test_crash_recovery_truncates_partial_trailing_line(tmp_path: Path):
     # A fresh SegmentStore instance over the same device dir must resume
     # the existing .part, fixing the truncated tail before continuing.
     store2 = SegmentStore(tmp_path, "dev-1")
-    lines = good_path.read_text().splitlines()
+    lines = good_path.read_text(encoding="utf-8").splitlines()
     assert len(lines) == 2
     assert [json.loads(line)["seq"] for line in lines] == [1, 2]
 
     # And it must remain appendable afterward.
     store2.append(_envelope(4))
-    lines = good_path.read_text().splitlines()
+    lines = good_path.read_text(encoding="utf-8").splitlines()
     assert [json.loads(line)["seq"] for line in lines] == [1, 2, 4]
 
 
@@ -164,7 +164,7 @@ def test_recover_does_not_finalize_segment_of_live_recorder(tmp_path: Path):
     assert live_part.exists(), "live .part must still be on disk, waiting for rotation"
     # The store keeps serving the same active segment.
     assert store.append(_envelope(2)) == live_part
-    assert [json.loads(line)["seq"] for line in live_part.read_text().splitlines()] == [1, 2]
+    assert [json.loads(line)["seq"] for line in live_part.read_text(encoding="utf-8").splitlines()] == [1, 2]
 
 
 def test_recover_finalizes_after_recorder_stops(tmp_path: Path):

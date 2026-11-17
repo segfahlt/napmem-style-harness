@@ -13,6 +13,8 @@ import json
 import os
 from pathlib import Path
 
+from napmem.osutil import O_BINARY, chmod_private, publish_create_only, replace_atomic, unlink_quiet
+
 NAPMEM_HOME_ENV_VAR = "NAPMEM_HOME"
 _DEFAULT_HOME = "~/.napmem"
 _DIR_MODE = 0o700
@@ -109,20 +111,49 @@ def atomic_write_json(path: Path, data: dict, mode: int) -> None:
     locked to ``0700`` along the way.
     """
     path.parent.mkdir(parents=True, exist_ok=True)
-    os.chmod(path.parent, _DIR_MODE)
+    chmod_private(path.parent, _DIR_MODE)
     tmp_path = path.with_name(f".{path.name}.tmp-{os.getpid()}")
-    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | O_BINARY, mode)
     try:
-        with os.fdopen(fd, "w") as f:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
             json.dump(data, f, indent=2, sort_keys=True)
             f.write("\n")
             f.flush()
             os.fsync(f.fileno())
-        os.chmod(tmp_path, mode)
-        os.replace(tmp_path, path)
+        chmod_private(tmp_path, mode)
+        replace_atomic(tmp_path, path)
     except BaseException:
         tmp_path.unlink(missing_ok=True)
         raise
+
+
+def atomic_create_json(path: Path, data: dict, mode: int) -> bool:
+    """Create ``path`` with ``data`` only if it does not exist yet; never overwrite.
+
+    Returns True if this call created it, False if it already existed (another
+    process won the race). The content is fully written and fsync'd to a private
+    temp file first and then published atomically, so a concurrent reader can
+    never see a partial file -- whoever loses the race can safely read the
+    winner's file back.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    chmod_private(path.parent, _DIR_MODE)
+    tmp_path = path.with_name(f".{path.name}.new-{os.getpid()}-{os.urandom(4).hex()}")
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_BINARY, mode)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+            json.dump(data, f, indent=2, sort_keys=True)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        chmod_private(tmp_path, mode)
+        try:
+            publish_create_only(tmp_path, path)
+        except FileExistsError:
+            return False
+        return True
+    finally:
+        unlink_quiet(tmp_path)
 
 
 def append_capture_log(record: dict, home: Path | None = None) -> None:

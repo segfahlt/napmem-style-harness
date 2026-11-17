@@ -27,8 +27,7 @@ def capture_quiet_device(home: Path, text="hello", classification=None, artifact
     rec.record(EventType.MESSAGE_USER, payload={"text": text}, **kwargs)
     if artifact:
         rec.record(EventType.TOOL_COMPLETED, payload={"tool_name": "t"}, large_payload=artifact, **kwargs)
-    for marker in (events_root(home) / device_id).glob(".active*"):
-        marker.unlink()
+    rec.close()  # the recorder "process" ended: releases its liveness lock and marker
     return device_id
 
 

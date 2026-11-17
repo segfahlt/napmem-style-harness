@@ -49,10 +49,10 @@ def test_k_is_a_hard_cutoff():
 )
 def test_bad_case_files_are_rejected(tmp_path: Path, line, msg):
     f = tmp_path / "c.jsonl"
-    f.write_text(line + "\n")
+    f.write_text(line + "\n", encoding="utf-8")
     with pytest.raises(CaseFileError, match=msg):
         load_cases(f)
-    f.write_text("\n")
+    f.write_text("\n", encoding="utf-8")
     with pytest.raises(CaseFileError, match="no cases"):
         load_cases(f)
 

@@ -21,7 +21,8 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
-from napmem.config import atomic_write_json, device_file, napmem_home
+from napmem.config import atomic_create_json, device_file, napmem_home
+from napmem.osutil import chmod_private, read_text_shared
 
 _DIR_MODE = 0o700
 _FILE_MODE = 0o600
@@ -37,29 +38,34 @@ def get_or_create_device_identity(home: Path | None = None) -> DeviceIdentity:
     """Return this installation's persistent device identity.
 
     Creates ``~/.napmem`` (0700) and ``device.json`` (0600) on first run,
-    using an atomic tmp-then-rename write so a crash mid-write can never
-    leave a corrupt/partial ``device.json`` behind. Idempotent: subsequent
-    calls just read the existing file back.
+    using an atomic create-only publish so a crash mid-write can never leave a
+    corrupt/partial ``device.json`` behind, and so several processes starting at
+    once on a fresh home agree on ONE identity (the loser of the race reads the
+    winner's file back instead of keeping its own random id). Idempotent:
+    subsequent calls just read the existing file back.
     """
     home = home or napmem_home()
     path = device_file(home)
 
     if path.exists():
-        raw = json.loads(path.read_text())
+        raw = json.loads(read_text_shared(path))
         return DeviceIdentity(device_id=raw["device_id"], created_at=raw["created_at"])
 
     home.mkdir(parents=True, exist_ok=True)
-    os.chmod(home, _DIR_MODE)
+    chmod_private(home, _DIR_MODE)
 
     identity = DeviceIdentity(
         device_id=str(uuid.uuid4()),
         created_at=datetime.now(timezone.utc).isoformat(),
     )
-    atomic_write_json(
+    created = atomic_create_json(
         path,
         {"device_id": identity.device_id, "created_at": identity.created_at},
         _FILE_MODE,
     )
+    if not created:  # another process published first: adopt its identity
+        raw = json.loads(read_text_shared(path))
+        return DeviceIdentity(device_id=raw["device_id"], created_at=raw["created_at"])
     return identity
 
 

@@ -14,6 +14,7 @@ from napmem.store.segment_store import recover_orphaned_segments
 from napmem.sync import engine
 from napmem.sync.policy import PolicyError, PolicyGate, SyncPolicy, load_policy, save_policy
 from napmem.sync.remotes import RemoteConfigError, load_remotes, open_store, save_remotes, validate_remote
+from napmem.osutil import read_text_shared
 
 sync_app = typer.Typer(add_completion=False, no_args_is_help=True, help="Sync captured memory through an object store.")
 remote_app = typer.Typer(add_completion=False, no_args_is_help=True, help="Configure named remotes (no credentials are stored).")
@@ -221,7 +222,7 @@ def status_cmd(remote: Optional[str] = typer.Option(None, "--remote")) -> None:
     closed = sorted(device_dir.glob("*/*/*/*.jsonl.zst")) if device_dir.is_dir() else []
     active = list(device_dir.glob("*/*/*/*.jsonl.part")) if device_dir.is_dir() else []
     try:
-        state = json.loads(sync_state_file(name, home).read_text(encoding="utf-8"))
+        state = json.loads(read_text_shared(sync_state_file(name, home)))
     except (OSError, ValueError):
         state = {}
     pushed = state.get("pushed", {})

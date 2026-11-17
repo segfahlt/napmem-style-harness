@@ -90,6 +90,16 @@ class EventRecorder:
                 self._events_root, self.device_id, exclude=self._segment_store.active_path
             )
 
+    def close(self) -> None:
+        """Release this recorder's claim on the active segment.
+
+        Drops the liveness lock and marker so other processes (``napmem sync
+        push``, orphan recovery) can tell this capture has ended and finalize its
+        segment. Safe to call more than once; recording afterwards is not supported.
+        """
+        if self._segment_store is not None:
+            self._segment_store.close()
+
     def record(
         self,
         event_type: EventType,

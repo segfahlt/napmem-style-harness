@@ -48,9 +48,11 @@ brew install uv
 ```
 
 On Windows, install uv per
-https://docs.astral.sh/uv/getting-started/installation/ (we generally run the
-Linux box and any laptop that can run the OpenHands harness; a browser/OneDrive
-style device is not a target).
+https://docs.astral.sh/uv/getting-started/installation/, or skip uv and use the
+plain `py -m venv` + `pip install -e ".[openhands,mcp,s3]"` route that was
+verified on native Windows. napmem runs on native Windows, native Linux and WSL:
+see **`docs/platforms.md`** (what was verified, how the OS differences are
+handled, and the one rule: use a separate `NAPMEM_HOME` in each environment).
 
 ---
 

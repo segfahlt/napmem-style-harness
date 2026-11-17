@@ -28,6 +28,7 @@ from napmem.config import atomic_write_json, sync_policy_file
 from napmem.events.envelope import DataClassification, EventEnvelope
 from napmem.events.scrubber import find_secret_patterns
 from napmem.sync.engine import ArtifactReader, GateDecision
+from napmem.osutil import read_text_shared
 
 _NEVER_ALLOWED = {DataClassification.SENSITIVE, DataClassification.EXCLUDED}
 
@@ -74,7 +75,7 @@ def load_policy(home: Optional[Path] = None) -> SyncPolicy:
     """Missing file => the empty (block-everything) policy. A broken file raises."""
     path = sync_policy_file(home)
     try:
-        text = path.read_text(encoding="utf-8")
+        text = read_text_shared(path)
     except FileNotFoundError:
         return SyncPolicy()
     try:

@@ -21,7 +21,7 @@ s3 = [
     "boto3>=1.44.4",
 ]
 mcp = [
-    "mcp>=1.0",
+    "mcp>=1.0,<2",
 ]
 
 [dependency-groups]

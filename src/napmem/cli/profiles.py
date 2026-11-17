@@ -42,6 +42,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from napmem.config import atomic_write_json, napmem_home, profiles_file
+from napmem.osutil import chmod_private, read_text_shared
 
 
 class ProfileResolutionError(RuntimeError):
@@ -79,7 +80,7 @@ def _read_sidecar(home: Optional[Path]) -> dict:
     path = profiles_file(home)
     if not path.exists():
         return {"default": None, "providers": {}, "system_prompts": {}, "system_prompt_files": {}}
-    data = json.loads(path.read_text())
+    data = json.loads(read_text_shared(path))
     data.setdefault("default", None)
     data.setdefault("providers", {})
     data.setdefault("system_prompts", {})
@@ -247,7 +248,7 @@ def save_profile(
 
     store = _profile_store(profile_store_dir)
     store.save(name, llm, include_secrets=True)
-    os.chmod(store.base_dir / f"{name}.json", 0o600)  # defense in depth -- see module docstring
+    chmod_private(store.base_dir / f"{name}.json", 0o600)  # defense in depth -- see module docstring
 
     home = home or napmem_home()
     sidecar = _read_sidecar(home)

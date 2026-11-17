@@ -44,6 +44,7 @@ from napmem.config import artifacts_root, atomic_write_json, events_root, sync_s
 from napmem.events.envelope import EventEnvelope
 from napmem.imports import ImportRejected, _local_device_id, import_lines
 from napmem.sync.object_store import ObjectNotFoundError, ObjectStore, ObjectStoreError
+from napmem.osutil import read_text_shared
 
 EVENTS_PREFIX = "events/v1/"
 MAX_SEGMENT_BYTES = 256 * 1024 * 1024  # decompressed ceiling; guards against zstd bombs
@@ -130,7 +131,7 @@ def _check_remote_name(remote: str) -> str:
 def _load_state(home: Path, remote: str) -> dict:
     path = sync_state_file(remote, home)
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        raw = json.loads(read_text_shared(path))
         if isinstance(raw, dict):
             return {"pushed": dict(raw.get("pushed", {})), "pulled": dict(raw.get("pulled", {}))}
     except (OSError, ValueError):

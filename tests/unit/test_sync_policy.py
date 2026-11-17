@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import json
 from pathlib import Path
 
@@ -101,12 +102,13 @@ def test_withheld_artifact_does_not_block():
 def test_save_and_load_round_trip(napmem_home: Path):
     save_policy(UNCLASS, napmem_home)
     assert load_policy(napmem_home) == UNCLASS
-    assert oct(sync_policy_file(napmem_home).stat().st_mode & 0o777) == "0o600"
+    if os.name != "nt":  # POSIX mode bits; Windows uses ACLs
+        assert oct(sync_policy_file(napmem_home).stat().st_mode & 0o777) == "0o600"
 
 
 def test_corrupt_policy_file_raises_not_allows(napmem_home: Path):
     path = sync_policy_file(napmem_home)
     path.parent.mkdir(parents=True)
-    path.write_text("{not json")
+    path.write_text("{not json", encoding="utf-8")
     with pytest.raises(PolicyError):
         load_policy(napmem_home)

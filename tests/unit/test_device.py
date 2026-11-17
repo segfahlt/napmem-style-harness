@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import os
+
+import pytest
 import stat
 from pathlib import Path
 
@@ -16,6 +19,7 @@ def test_creates_home_and_device_json(napmem_home: Path):
     assert identity.created_at
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX mode bits; Windows access is governed by ACLs")
 def test_permissions_are_restrictive(napmem_home: Path):
     get_or_create_device_identity(napmem_home)
     home_mode = stat.S_IMODE(napmem_home.stat().st_mode)

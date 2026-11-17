@@ -14,6 +14,7 @@ extra isn't installed.
 
 from __future__ import annotations
 
+import sys
 import uuid
 from pathlib import Path
 
@@ -47,7 +48,7 @@ def _load_fixture_events(fixtures_dir: Path) -> list:
     fixture_dir = fixtures_dir / "openhands_events"
     files = sorted(fixture_dir.glob("event-*.json"))
     assert len(files) == 4, f"expected 4 fixture events, found {len(files)}"
-    return [Event.model_validate_json(f.read_text()) for f in files]
+    return [Event.model_validate_json(f.read_text(encoding="utf-8")) for f in files]
 
 
 @pytest.fixture
@@ -613,7 +614,9 @@ def test_chat_bang_streams_output_produced_before_exit(napmem_home: Path, monkey
     # delivered, not dropped when the process later exits (the buffered
     # capture path delivered it, but only *after* exit -- invisible vs. a
     # session that never returns). All three lines must be present.
-    cmd = "printf 'line-A\\n'; sleep 1; echo line-B"
+    # A Python one-liner instead of `printf; sleep; echo`: identical meaning under
+    # /bin/sh and cmd.exe, so this test runs on Windows, Linux and WSL.
+    cmd = f"\"{sys.executable}\" -c \"import time;print('line-A',flush=True);time.sleep(1);print('line-B')\""
     res = _drive_chat_loop(napmem_home, monkeypatch, [f"!{cmd}", "exit"])
     assert res.exit_code == 0, res.output
     assert "line-A" in res.output

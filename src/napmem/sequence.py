@@ -29,6 +29,8 @@ import os
 import threading
 from pathlib import Path
 
+from napmem.osutil import O_BINARY
+
 _WIDTH = 20
 
 
@@ -76,7 +78,7 @@ class DeviceSequence:
         """
         with self._lock:
             self._path.parent.mkdir(parents=True, exist_ok=True)
-            fd = os.open(self._path, os.O_RDWR | os.O_CREAT, 0o600)
+            fd = os.open(self._path, os.O_RDWR | os.O_CREAT | O_BINARY, 0o600)
             try:
                 current = self._read_current(fd)
                 new_value = current + 1
@@ -94,7 +96,7 @@ class DeviceSequence:
         with self._lock:
             if not self._path.exists():
                 return 0
-            fd = os.open(self._path, os.O_RDONLY)
+            fd = os.open(self._path, os.O_RDONLY | O_BINARY)
             try:
                 return self._read_current(fd)
             finally:

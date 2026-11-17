@@ -12,7 +12,9 @@ plug into the same recorder/store/CLI without rewriting it.
 
 ## Install
 
-Requires Python >= 3.12 and [uv](https://docs.astral.sh/uv/).
+Requires Python >= 3.12. Runs on **native Windows, native Linux and WSL** (see
+`docs/platforms.md` for what was verified and for Windows install commands). With
+[uv](https://docs.astral.sh/uv/):
 
 ```bash
 uv sync

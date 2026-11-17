@@ -46,6 +46,7 @@ from napmem.events.envelope import SCHEMA_VERSION, EventEnvelope
 from napmem.events.hashing import compute_integrity_hash
 from napmem.query import iter_all_events
 from napmem.store.segment_store import write_finalized_segment
+from napmem.osutil import read_text_shared
 
 _ARTIFACT_TEXT_KEY = "artifact_content"
 _ARTIFACT_B64_KEY = "artifact_content_base64"
@@ -91,7 +92,7 @@ class _Parsed:
 def _local_device_id(home: Path) -> str | None:
     """This installation's device_id, read-only (never creates ``device.json``)."""
     try:
-        raw = json.loads(device_file(home).read_text())
+        raw = json.loads(read_text_shared(device_file(home)))
         value = raw.get("device_id")
         return value if isinstance(value, str) else None
     except (OSError, ValueError):

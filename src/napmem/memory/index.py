@@ -30,6 +30,7 @@ from typing import Any, Iterable, Iterator, Optional
 from napmem.artifacts.render import is_textual, normalize_content_type, render_artifact_text
 from napmem.artifacts.store import ArtifactStore
 from napmem.config import artifacts_root, memory_index_file
+from napmem.osutil import chmod_private
 from napmem.derived.query import iter_all_derived
 from napmem.derived.record import DerivedKind, DerivedRecord
 from napmem.events.envelope import DataClassification, EventEnvelope
@@ -179,12 +180,12 @@ class MemoryIndex:
         self.home = home
         self.path = memory_index_file(home)
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        os.chmod(self.path.parent, 0o700)
+        chmod_private(self.path.parent, 0o700)
         fresh = not self.path.exists()
         self.db = sqlite3.connect(self.path, timeout=30)
         self.db.row_factory = sqlite3.Row
         if fresh:
-            os.chmod(self.path, 0o600)
+            chmod_private(self.path, 0o600)
         self.db.execute("PRAGMA journal_mode=WAL")
         self._ensure_schema()
 

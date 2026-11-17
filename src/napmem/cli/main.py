@@ -72,6 +72,15 @@ from napmem.cli.memory import memory_app  # noqa: E402
 from napmem.cli.sync import sync_app  # noqa: E402
 
 app = typer.Typer(add_completion=False, no_args_is_help=True)
+
+
+@app.callback()
+def _startup() -> None:
+    """napmem: local-first capture and shared memory for coding agents."""
+    from napmem.osutil import configure_stdio
+
+    configure_stdio()
+
 sessions_app = typer.Typer(add_completion=False, no_args_is_help=True)
 workspaces_app = typer.Typer(add_completion=False, no_args_is_help=True)
 episodes_app = typer.Typer(add_completion=False, no_args_is_help=True)
@@ -520,7 +529,7 @@ def export(
 
     store = ArtifactStore(artifacts_root(home))
     out.parent.mkdir(parents=True, exist_ok=True)
-    with open(out, "w", encoding="utf-8") as f:
+    with open(out, "w", encoding="utf-8", newline="\n") as f:
         for e in events:
             record = e.model_dump(mode="json")
             if include_artifacts and e.artifact_ref is not None:
@@ -1036,12 +1045,18 @@ def _run_host_command(command: str, cwd: Path) -> None:
     if not command.strip():
         print("(empty command)")
         return
+    # POSIX: the user's $SHELL (or /bin/sh). Windows has neither -- with shell=True
+    # and no executable, subprocess uses %COMSPEC% (cmd.exe), so `!dir`, `!type`,
+    # `!git status` work; POSIX-isms like `!ls | grep x` are the user's to adapt.
+    shell_kwargs = {} if os.name == "nt" else {"executable": os.environ.get("SHELL") or "/bin/sh"}
     proc = subprocess.Popen(
         command,
         shell=True,
         cwd=cwd,
-        executable=os.environ.get("SHELL") or "/bin/sh",
+        **shell_kwargs,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
     )
@@ -1412,9 +1427,19 @@ def chat(
 
 @app.command()
 def doctor() -> None:
+    from napmem import osutil
+
     home = napmem_home()
     identity = get_or_create_device_identity(home)
+    typer.echo(f"platform: {osutil.describe_platform()}")
     typer.echo(f"napmem_home: {home}")
+    boundary = osutil.home_boundary_warning(home)
+    if boundary:
+        typer.echo(f"WARNING: {boundary}", err=True)
+    lock_ok, lock_msg = osutil.check_locking(home)
+    typer.echo(f"locking: {lock_msg}")
+    fts_ok, fts_msg = osutil.check_fts5()
+    typer.echo(f"search index (SQLite FTS5): {fts_msg}")
     typer.echo(f"device_id: {identity.device_id} (created_at={identity.created_at})")
 
     seq = sequence_for_device(seq_root(home), identity.device_id)

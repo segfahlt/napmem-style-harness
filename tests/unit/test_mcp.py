@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import stat
 from pathlib import Path
 
@@ -41,7 +42,8 @@ def test_add_stdio_server_roundtrip(napmem_home: Path) -> None:
 
     # The file is sealed against casual reads (credentials may live here).
     mode = stat.S_IMODE(mcp_mod.mcp_config_file(napmem_home).stat().st_mode)
-    assert mode == 0o600
+    if os.name != "nt":  # POSIX mode bits; Windows uses ACLs
+        assert mode == 0o600
 
 
 def test_add_remote_server_roundtrip(napmem_home: Path) -> None:

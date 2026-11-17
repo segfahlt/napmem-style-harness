@@ -29,7 +29,7 @@ def test_broken_segment_store_is_swallowed(napmem_home: Path):
 
     log_path = capture_errors_log(napmem_home)
     assert log_path.exists()
-    entries = [json.loads(line) for line in log_path.read_text().splitlines() if line.strip()]
+    entries = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
     failures = [e for e in entries if e.get("type") == "capture_failure"]
     assert len(failures) == 1
     entry = failures[0]
@@ -61,7 +61,7 @@ def test_multiple_failures_all_swallowed_and_logged(napmem_home: Path):
         assert recorder.record(EventType.TOOL_INVOKED, payload={}) is None
 
     log_path = capture_errors_log(napmem_home)
-    entries = [json.loads(line) for line in log_path.read_text().splitlines() if line.strip()]
+    entries = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
     assert len([e for e in entries if e.get("type") == "capture_failure"]) == 3
 
 

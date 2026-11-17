@@ -2,8 +2,9 @@
 
 The backend used by tests and by a "folder as remote" setup (e.g. a mounted
 drive). Create-only semantics come from writing to a private temp file and
-publishing it with ``os.link``, which fails atomically if the target exists --
-so two writers racing on one key can never overwrite each other, and a reader
+publishing it with a create-only primitive (``os.link`` on POSIX, ``os.rename`` on
+Windows, where rename refuses to overwrite) that fails atomically if the target
+exists -- so two writers racing on one key can never overwrite each other, and a reader
 never sees a partial object.
 """
 
@@ -14,6 +15,7 @@ import os
 from pathlib import Path
 from typing import Iterator, Optional
 
+from napmem.osutil import O_BINARY, publish_create_only, unlink_quiet
 from napmem.sync.object_store import (
     ObjectConflictError,
     ObjectInfo,
@@ -48,19 +50,19 @@ class LocalObjectStore:
         tmp_dir = self._root / _TMP_DIR
         tmp_dir.mkdir(exist_ok=True)
         tmp = tmp_dir / f"{os.getpid()}-{digest[:16]}-{os.urandom(4).hex()}"
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_BINARY, 0o600)
         try:
             with os.fdopen(fd, "wb") as f:
                 f.write(data)
                 f.flush()
                 os.fsync(f.fileno())
             try:
-                os.link(tmp, target)  # atomic create-only publish
+                publish_create_only(tmp, target)  # atomic, never overwrites
             except FileExistsError:
                 return self._same_or_conflict(key, target, digest)
             return "created"
         finally:
-            tmp.unlink(missing_ok=True)
+            unlink_quiet(tmp)
 
     def _same_or_conflict(self, key: str, target: Path, digest: str) -> PutResult:
         if hashlib.sha256(target.read_bytes()).hexdigest() == digest:

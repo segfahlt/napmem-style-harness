@@ -75,7 +75,7 @@ def test_export_produces_valid_standalone_jsonl(napmem_home: Path, tmp_path: Pat
     assert result.exit_code == 0, result.output
     assert out_file.exists()
 
-    lines = out_file.read_text().splitlines()
+    lines = out_file.read_text(encoding="utf-8").splitlines()
     assert len(lines) == 5
     for line in lines:
         record = json.loads(line)  # must parse as standalone plain JSON

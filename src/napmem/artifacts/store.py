@@ -24,6 +24,7 @@ import os
 from pathlib import Path
 
 from napmem.events.envelope import ArtifactRef
+from napmem.osutil import O_BINARY, replace_atomic
 
 
 class ArtifactCorruptionError(RuntimeError):
@@ -48,13 +49,13 @@ class ArtifactStore:
             target.parent.mkdir(parents=True, exist_ok=True)
             tmp = target.with_name(f".{target.name}.tmp-{os.getpid()}")
             try:
-                fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_BINARY, 0o600)
                 try:
                     with os.fdopen(fd, "wb") as f:
                         f.write(data)
                         f.flush()
                         os.fsync(f.fileno())
-                    os.replace(tmp, target)
+                    replace_atomic(tmp, target)
                 except BaseException:
                     tmp.unlink(missing_ok=True)
                     raise
@@ -63,12 +64,12 @@ class ArtifactStore:
                 # e.g. duplicate pid across containers); retry with a
                 # random-ish extra suffix to avoid a live race.
                 tmp = target.with_name(f".{target.name}.tmp-{os.getpid()}-{id(data)}")
-                fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_BINARY, 0o600)
                 with os.fdopen(fd, "wb") as f:
                     f.write(data)
                     f.flush()
                     os.fsync(f.fileno())
-                os.replace(tmp, target)
+                replace_atomic(tmp, target)
         return ArtifactRef(sha256=digest, size=len(data), content_type=content_type)
 
     def get(self, sha256: str, verify: bool = True) -> bytes:

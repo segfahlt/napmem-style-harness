@@ -30,7 +30,7 @@ def _load_fixture_events(fixtures_dir: Path) -> list:
 
     fixture_dir = fixtures_dir / "openhands_events"
     files = sorted(fixture_dir.glob("event-*.json"))
-    return [Event.model_validate_json(f.read_text()) for f in files]
+    return [Event.model_validate_json(f.read_text(encoding="utf-8")) for f in files]
 
 
 def test_full_session_bracket_and_gapless_seq(napmem_home: Path, fixtures_dir: Path):
@@ -60,7 +60,7 @@ def test_full_session_bracket_and_gapless_seq(napmem_home: Path, fixtures_dir: P
     assert len(parts[3]) == 2 and parts[3].isdigit()  # dd
 
     # -- every line parses as a valid EventEnvelope with a verifiable hash --
-    lines = segment_path.read_text().splitlines()
+    lines = segment_path.read_text(encoding="utf-8").splitlines()
     envelopes = [EventEnvelope.model_validate_json(line) for line in lines]
     assert len(envelopes) >= 7  # started + 5 mapped fixture events + ended
     for env in envelopes:
@@ -92,7 +92,7 @@ def test_exception_inside_session_still_records_session_ended_with_error_status(
 
     device_dir = next((napmem_home / "events" / "v1").iterdir())
     segment_path = next(device_dir.glob("*/*/*/*.jsonl.part"))
-    lines = [json.loads(line) for line in segment_path.read_text().splitlines()]
+    lines = [json.loads(line) for line in segment_path.read_text(encoding="utf-8").splitlines()]
     assert lines[0]["event_type"] == "session.started"
     assert lines[-1]["event_type"] == "session.ended"
     assert lines[-1]["payload"]["status"] == "error:RuntimeError"

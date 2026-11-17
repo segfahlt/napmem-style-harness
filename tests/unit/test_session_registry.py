@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import stat
 from pathlib import Path
 
@@ -31,7 +32,8 @@ def test_record_and_get_roundtrip(napmem_home: Path) -> None:
     assert entry.updated_at
 
     mode = stat.S_IMODE(sr.sessions_file(napmem_home).stat().st_mode)
-    assert mode == 0o600
+    if os.name != "nt":  # POSIX mode bits; Windows uses ACLs
+        assert mode == 0o600
 
 
 def test_record_overwrites(napmem_home: Path) -> None:

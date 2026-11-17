@@ -1,0 +1,38 @@
+# Runs the full suite on native Linux and native Windows. WSL is the Linux
+# kernel, so the Linux job covers it (see docs/platforms.md).
+#
+# NOTE: written 2026-11-17 and not yet run on GitHub. The suite itself was run
+# locally on WSL (Linux) and native Windows; only this workflow file is untested.
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    name: ${{ matrix.os }} / py${{ matrix.python }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python: ["3.12", "3.14"]
+    env:
+      OPENHANDS_SUPPRESS_BANNER: "1"
+      PYTHONUTF8: "0"   # do NOT mask Windows' real default encoding; napmem must work without it
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[openhands,mcp,s3]" pytest moto
+      - name: Tests
+        run: python -m pytest -q -rs
+      - name: napmem doctor (platform self-checks)
+        run: python -m napmem.cli.main doctor
+        env:
+          NAPMEM_HOME: ${{ runner.temp }}/napmem-doctor

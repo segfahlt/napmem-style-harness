@@ -49,6 +49,8 @@ The system will initially run on at least two machines:
 - Main development workstation with an NVIDIA RTX 4070 and 12 GB VRAM. This is the preferred machine for local adapter training and heavier evaluation.
 - Smaller Linux development machine with an 8 GB GPU. This machine must fully support capture, memory, synchronization, and normal agentic programming. Training capability is optional.
 
+Every machine must run natively on **Windows, Linux, or WSL** (see `docs/platforms.md`), each with its own napmem home and device identity; data moves between them through object-storage sync.
+
 Both machines must work offline temporarily. Each must spool data locally and synchronize it later without data loss, duplicate training examples, or file conflicts.
 
 Do not assume that either machine is permanently available or authoritative. Object storage is the durable exchange layer; immutable dataset manifests determine what was included in a training run.

@@ -14,6 +14,7 @@ from urllib.parse import urlparse
 
 from napmem.config import atomic_write_json, sync_remotes_file
 from napmem.sync.object_store import ObjectStore
+from napmem.osutil import read_text_shared
 
 _NAME_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_\-]*$")
 _LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
@@ -56,7 +57,7 @@ def validate_remote(name: str, cfg: dict[str, Any]) -> dict[str, Any]:
 def load_remotes(home: Optional[Path] = None) -> dict[str, dict[str, Any]]:
     path = sync_remotes_file(home)
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        raw = json.loads(read_text_shared(path))
     except FileNotFoundError:
         return {}
     except json.JSONDecodeError as exc:

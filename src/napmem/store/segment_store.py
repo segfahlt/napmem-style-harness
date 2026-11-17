@@ -42,12 +42,16 @@ from typing import Protocol
 import zstandard
 from ulid import ULID
 
+from napmem.locking import HeldLock, hold_exclusive, is_held_elsewhere
+from napmem.osutil import O_BINARY, read_text_shared, replace_atomic
+
 DEFAULT_MAX_BYTES = 16 * 1024 * 1024
 DEFAULT_MAX_AGE = timedelta(hours=1)
 
 _PART_SUFFIX = ".jsonl.part"
 _ZST_SUFFIX = ".jsonl.zst"
 _ACTIVE_MARKER_NAME = ".active"
+_ACTIVE_LOCK_NAME = ".active.lock"
 
 
 class AppendableRecord(Protocol):
@@ -96,13 +100,13 @@ def _fix_truncated_tail(part_path: Path) -> bool:
         return False
 
     tmp = part_path.with_name(f".{part_path.name}.fix-{os.getpid()}")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | O_BINARY, 0o600)
     try:
         os.write(fd, fixed)
         os.fsync(fd)
     finally:
         os.close(fd)
-    os.replace(tmp, part_path)
+    replace_atomic(tmp, part_path)
     return True
 
 
@@ -115,13 +119,13 @@ def _finalize_segment(part_path: Path) -> Path:
     compressor = zstandard.ZstdCompressor(level=10)
     compressed = compressor.compress(data)
 
-    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | O_BINARY, 0o600)
     try:
         with os.fdopen(fd, "wb") as f:
             f.write(compressed)
             f.flush()
             os.fsync(f.fileno())
-        os.replace(tmp_path, zst_path)
+        replace_atomic(tmp_path, zst_path)
     except BaseException:
         Path(tmp_path).unlink(missing_ok=True)
         raise
@@ -157,13 +161,13 @@ def write_finalized_segment(
     payload = b"".join(line + b"\n" for line in lines)
     compressed = zstandard.ZstdCompressor(level=10).compress(payload)
 
-    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | O_BINARY, 0o600)
     try:
         with os.fdopen(fd, "wb") as f:
             f.write(compressed)
             f.flush()
             os.fsync(f.fileno())
-        os.replace(tmp_path, zst_path)
+        replace_atomic(tmp_path, zst_path)
     except BaseException:
         Path(tmp_path).unlink(missing_ok=True)
         raise
@@ -173,26 +177,21 @@ def write_finalized_segment(
 def _live_active_segment(device_dir: Path) -> Path | None:
     """Return the ``.part`` a currently-running recorder owns, if any.
 
-    Reads the ``.active`` pidfile the live :class:`SegmentStore` keeps. If
-    the recorded pid is still alive we treat that segment as owned by a live
-    capture (finalizing it would race the concurrent writer and drop events);
-    a stale pidfile -- dead process, whether clean exit or crash, since flock
-    died with it -- names nothing live and is ignored.
+    A live :class:`SegmentStore` holds an exclusive OS lock on ``.active.lock``
+    for as long as it lives; the OS drops it if the process dies, however it
+    dies. So "is a recorder alive?" is "is that lock held by someone else?" --
+    portable (Linux/macOS/WSL/Windows), immune to PID reuse, and it never signals
+    a process (``os.kill(pid, 0)`` would *terminate* the process on Windows).
+    The ``.active`` marker only says *which* segment the live owner has open.
+    (A recorder from before this lock existed holds none and is treated as not
+    live; upgrade with no capture running.)
     """
+    if not is_held_elsewhere(device_dir / _ACTIVE_LOCK_NAME):
+        return None
     marker = device_dir / _ACTIVE_MARKER_NAME
-    if not marker.exists():
-        return None
     try:
-        pid_s, seg_name = marker.read_text(encoding="utf-8").strip().split()
+        _pid_s, seg_name = read_text_shared(marker).strip().split()
     except (OSError, ValueError):
-        return None
-    try:
-        os.kill(int(pid_s), 0)
-    except ProcessLookupError:
-        return None  # pid not alive -> not a live owner
-    except PermissionError:
-        pass  # exists but not ours; treat as live
-    except (ValueError, OSError):
         return None
     # Locate the owned segment under its actual day directory.
     matches = list(device_dir.glob(f"*/*/*/{seg_name}"))
@@ -250,6 +249,7 @@ class SegmentStore:
         self._max_bytes = max_bytes
         self._max_age = max_age
         self._active_path: Path | None = None
+        self._liveness: HeldLock | None = None
         self._open_or_resume_active(datetime.now())
 
     @property
@@ -262,8 +262,14 @@ class SegmentStore:
     def _write_active_marker(self) -> None:
         """Record which ``.part`` this store owns, so orphan-recovery won't touch it."""
         assert self._active_path is not None
+        if self._liveness is None:
+            # Held for this store's whole life so other processes can tell a live
+            # recorder from a dead one's leftovers. If another handle already
+            # holds it (a second store in the same process) we simply don't own
+            # it: that other holder is the live one.
+            self._liveness = hold_exclusive(self._marker_path().with_name(_ACTIVE_LOCK_NAME))
         self._marker_path().write_text(
-            f"{os.getpid()} {self._active_path.name}\n", encoding="utf-8"
+            f"{os.getpid()} {self._active_path.name}\n", encoding="utf-8", newline="\n"
         )
 
     def _drop_active_marker(self) -> None:
@@ -271,17 +277,20 @@ class SegmentStore:
         marker = self._marker_path()
         try:
             if marker.exists() and self._active_path is not None:
-                if marker.read_text(encoding="utf-8").strip().endswith(self._active_path.name):
+                if read_text_shared(marker).strip().endswith(self._active_path.name):
                     marker.unlink(missing_ok=True)
         except OSError:
             pass
 
     def close(self) -> None:
         self._drop_active_marker()
+        if self._liveness is not None:
+            self._liveness.release()
+            self._liveness = None
 
     def __del__(self) -> None:  # noqa: D105 - best-effort pidfile hygiene
         try:
-            self._drop_active_marker()
+            self.close()
         except Exception:
             pass
 
@@ -345,7 +354,7 @@ class SegmentStore:
 
         assert self._active_path is not None
         line = envelope.model_dump_json().encode("utf-8") + b"\n"
-        fd = os.open(self._active_path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        fd = os.open(self._active_path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | O_BINARY, 0o600)
         try:
             os.write(fd, line)
             os.fsync(fd)

@@ -1,0 +1,109 @@
+# Platforms: Windows, Linux and WSL
+
+napmem runs on **native Windows**, **native Linux** and **WSL**. This page says what
+was actually verified, how the OS differences are handled, and the one rule you must
+follow when you use more than one environment on the same machine.
+
+## What was verified (2026-11-17)
+
+| Environment | Python | Result |
+|---|---|---|
+| WSL2 (Ubuntu, Linux kernel) | 3.14 | full suite: 470 passed, 20 skipped (the opt-in live-R2 tests) |
+| WSL2, Python 3.12 (the minimum) | 3.12 | full suite: 470 passed, 20 skipped |
+| WSL2 with the data on a Windows drive (`/mnt/c`, 9p) | 3.14 | locking, hard links, crash recovery and two-device sync suites pass |
+| **Native Windows** (no WSL involved) | 3.14.7 | full suite with the OpenHands, MCP and S3 extras: 468 passed, 22 skipped (the 20 live-R2 tests + 2 POSIX-permission tests); 8 consecutive runs, 0 failures |
+| Native Windows, the installed `napmem.exe` itself | 3.14.7 | `doctor`, `memory search` (text and `--json`), and a full two-home `sync` push/pull under a path with spaces and accents all exit 0 |
+
+"Native Linux" (not under WSL) is the same code path as WSL: both are Linux kernels
+using the POSIX branch. The CI workflow (`.github/workflows/ci.yml`) runs Linux and
+Windows on GitHub; **that workflow has not been run yet**. macOS is not tested; it uses
+the POSIX branch and is expected to work.
+
+**Not verified:** a live agent session (a real LLM driving OpenHands tools) on Windows.
+The OpenHands SDK installs and imports there, and the capture adapter is covered by the
+tests, but I did not drive a full model-backed session on native Windows.
+
+## How the OS differences are handled
+
+All of it lives in `napmem/osutil.py` and `napmem/locking.py`; the rest of the code is
+platform-neutral.
+
+| Difference | Handling |
+|---|---|
+| File locking (`fcntl.flock` does not exist on Windows) | `fcntl.flock` on POSIX, `msvcrt.locking` on Windows, behind one API. Released by the OS if the holder dies. |
+| "Is another capture process alive?" | A live recorder holds a lock on `.active.lock`; liveness is "can't take that lock". The old PID probe `os.kill(pid, 0)` **terminates the process on Windows**, so it is gone (and a test forbids it). |
+| Binary files | `os.open` on Windows defaults to text mode and would rewrite `\n` as `\r\n`, changing stored bytes. Every open passes `O_BINARY`. |
+| Create-only publish (never overwrite) | `os.link` on POSIX; `os.rename` on Windows, which refuses to overwrite there. Transient `PermissionError` from virus scanners is retried. |
+| Atomic replace | `os.replace` with a short retry on Windows. |
+| Reading files other processes rewrite | On Windows, opening a file at the instant another process renames it into place (or a scanner holds it) raises a transient `PermissionError`; state-file reads retry briefly (`read_text_shared`). Seen once in repeated multi-process runs, mechanism confirmed from the traceback. |
+| Text encoding | All JSON/text I/O is explicit UTF-8 with `\n` newlines (Windows' default is cp1252). |
+| Console output | Redirected Windows output is switched to UTF-8 and every stream uses `errors="replace"`, so printing can never crash a command. |
+| File permissions (`0600`/`0700`) | Mode bits do nothing on Windows; access is governed by the ACLs of your user profile, where `~/.napmem` lives. `napmem` never relies on the mode for correctness. **Secrets such as model-profile API keys are plain text files protected only by that ACL on Windows.** |
+| `!command` inside `napmem chat` | Uses `$SHELL` or `/bin/sh` on POSIX and `cmd.exe` on Windows. |
+
+## The one rule: one `NAPMEM_HOME` per environment
+
+A lock held by a native-Windows process is **invisible** to a WSL process (and the other
+way round), even on the same file. Measured on 2026-11-17: a Windows process held a
+lock on a file under `C:\`; a WSL process saw it as free and could take it too. So if a
+Windows `napmem` and a WSL `napmem` shared one home, they would not exclude each other
+and could interleave writes.
+
+- Use a separate home in each environment. In WSL keep the default `~/.napmem` on the
+  Linux filesystem; on Windows the default is under `C:\Users\<you>\.napmem`.
+- Do **not** point WSL's `NAPMEM_HOME` at `/mnt/c/...`, and do not point Windows at
+  `\\wsl$\...`. `napmem doctor` warns when it sees either.
+- Each environment is its own device (its own `device_id`). Move data between them with
+  `napmem sync` through the object store, which is what it is for. Never copy the live
+  directory.
+
+## Install
+
+**Linux / WSL** (see `setup.md` for uv):
+
+```bash
+uv sync --extra openhands --extra mcp --extra s3
+uv run napmem doctor
+```
+
+**Windows (PowerShell)**, as verified here with the standard library's venv and pip:
+
+```powershell
+py -3.12 -m venv .venv          # any Python >= 3.12; use py -3.14 etc. as you prefer
+.venv\Scripts\python -m pip install -e ".[openhands,mcp,s3]"
+.venv\Scripts\napmem doctor
+```
+
+`uv` also supports Windows (see its installation docs); I verified the pip route above,
+not uv on Windows. Install the extras together as shown: installing OpenHands and the
+`mcp` extra separately can leave incompatible `fastmcp`/`mcp` versions (the extra pins
+`mcp<2`, because `mcp` 2.x renamed the API the MCP server uses).
+
+## Running the tests on Windows
+
+```powershell
+.venv\Scripts\python -m pip install pytest moto
+.venv\Scripts\python -m pytest -q
+```
+
+Tests that assert POSIX mode bits skip themselves on Windows. The cross-platform
+guarantees (locks surviving a hard-killed process, live-versus-dead recorder detection,
+byte-exact storage, concurrent writers from several processes, non-ASCII paths,
+redirected-output encodings) are in `tests/unit/test_portability.py` and run everywhere.
+
+## `napmem doctor`
+
+Reports the platform, the home location (with the cross-boundary warning above), a
+locking self-test on the filesystem the home is on, and whether SQLite's FTS5 (used by
+the memory search index) is available.
+
+## Bugs this work found
+
+Beyond making the code portable, running real processes on Windows found two defects
+that also affected Linux, now fixed and covered by tests:
+
+- **Split device identity:** several processes starting at once on a fresh home each
+  minted their own `device_id` and the last write won, splitting one installation's
+  events across devices. First-run identity creation is now create-only.
+- **Unpinned `mcp` extra:** a fresh install pulled `mcp` 2.x, which renamed `FastMCP`,
+  breaking `napmem memory serve`. The extra is now `mcp>=1.0,<2`.

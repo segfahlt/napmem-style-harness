@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import json
 import re
 import sqlite3
@@ -275,6 +276,7 @@ def test_data_dictionary_documents_every_table_and_column(napmem_home):
     assert missing == []
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX mode bits; Windows access is governed by ACLs")
 def test_index_file_is_private(napmem_home):
     _seed(napmem_home)
     tools.search_evidence("x", home=napmem_home)

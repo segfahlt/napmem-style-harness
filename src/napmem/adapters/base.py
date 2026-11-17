@@ -3,8 +3,8 @@
 ADR 0001's framing: the harness is a delivery vehicle for the capture
 layer, not the product. Concretely, that means anything not specific to
 one harness's native event types belongs here, not in
-:mod:`napmem.adapters.openhands` -- so that Phase 2's opencode adapter and
-Phase 3's OpenClaw channel can reuse it instead of re-deriving it.
+:mod:`napmem.adapters.openhands` -- so that other harnesses' adapters (e.g.
+OpenClaw in Phase 3) can reuse it instead of re-deriving it.
 """
 
 from __future__ import annotations
@@ -49,7 +49,7 @@ def classify_command_category(command: str) -> str:
 class SessionCapture:
     """Thin convenience wrapper for the session.started/session.ended bookends.
 
-    OpenHands (and, per ADR 0001, opencode later) emits no native
+    OpenHands (and likely other harnesses) emits no native
     session-end signal, so these are driven explicitly by the adapter's
     wrapping context manager rather than by a harness event.
     """

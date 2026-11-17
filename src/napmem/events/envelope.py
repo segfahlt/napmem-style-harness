@@ -2,8 +2,8 @@
 
 Every event napmem ever writes -- regardless of which harness adapter
 produced it -- is one of these. This is the seam ADR 0001 calls out: a thin
-per-harness adapter maps native events onto this one schema, so Phase 2
-(opencode) and Phase 3 (OpenClaw) plug into the same recorder/store/CLI
+per-harness adapter maps native events onto this one schema, so other harnesses (OpenClaw,
+CFPairAgent, DSH, ...) plug into the same recorder/store/CLI
 without rewriting them.
 """
 

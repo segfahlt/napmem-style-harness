@@ -7,7 +7,7 @@ are later phases; see `Agents.md` and `docs/adr/0001-harness-selection.md`).
 
 napmem itself is harness-agnostic: a thin per-harness *adapter* maps native
 events onto one canonical event schema (`docs/event-schema.md`). Phase 1
-ships the OpenHands adapter only; opencode (Phase 2) and OpenClaw (Phase 3)
+ships the OpenHands adapter only; OpenClaw (Phase 3), CFPairAgent and DSH
 plug into the same recorder/store/CLI without rewriting it.
 
 ## Install

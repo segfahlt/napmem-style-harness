@@ -49,8 +49,8 @@ memory, whether to use embeddings, and what to do about Hindsight.
    in-process adapter), OpenClaw (capture channel, ADR 0001 Phase 3), DSH (DeepSeek
    Harness, plugin based) and CFPairAgent (a Cloudflare Worker; a *producer* of
    events into napmem through the contract in ADR 0002, verified 2026-11-16).
-   opencode, the Phase 2 vehicle in ADR 0001, is not in this list; whether to keep
-   it as a possible later vehicle is undecided. A Worker cannot reach napmem's
+   opencode, the Phase 2 vehicle in ADR 0001, was retired from the plan
+   (ADR 0001 amendment, 2026-11-17). A Worker cannot reach napmem's
    local MCP server, so how CFPairAgent *reads* shared memory (it is currently
    Hindsight-backed) is an open design question tied to the Hindsight removal.
 8. **Hindsight is dropped** (user decision after operational testing: the hosted
@@ -64,7 +64,6 @@ memory, whether to use embeddings, and what to do about Hindsight.
 - No manifests yet; discovery is by listing. `pull` scans local events once per
   new segment.
 - Verified live (2026-11-17, throwaway R2 bucket, since deleted): the 19-test contract suite, an 8-way create-only race, a two-device round trip, and the CLI push path.
-- Open: whether opencode keeps its
-  Phase 2 "second vehicle" role from ADR 0001 (not reaffirmed -- OpenHands,
-  OpenClaw and DSH are the harnesses currently in view); what to do with
-  CFPairAgent's own Hindsight-backed memory.
+- Open: what to run on the secondary 8GB-GPU machine (the job ADR 0001 gave
+  opencode that CFPairAgent does not cover); what to do with CFPairAgent's own
+  Hindsight-backed memory; how CFPairAgent reads shared memory.

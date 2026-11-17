@@ -1,6 +1,6 @@
 # ADR 0001: Fork/extend an existing harness vs. build from scratch
 
-- Status: **Decided** (Phase 2 vehicle under review -- see ADR 0003, "Open")
+- Status: **Decided**; the Phase 2 opencode vehicle was **retired 2026-11-17** (see Amendment at the end)
 - Date: 2026-08-07 (decided), drafted 2026-08-07
 
 ## Context
@@ -68,3 +68,27 @@ Multiple delivery vehicles, phased, all feeding the same front-end-agnostic capt
 - **Phase 3 (memory and dataset compiler):** evaluate **OpenClaw** as an additional *capture channel*, not a harness replacement — its multi-channel input surface (messaging, email, calendar) could substantially broaden the "user memory canvas" beyond coding sessions. Deliberately sequenced after Phase 3's privacy/redaction/classification foundations exist, given OpenClaw's much larger attack surface (always-on, messaging-connected, shell/browser/email authority) and the existing body of 2026 academic research on attacking it. Treat as a PoC-gated decision, same as this ADR, not an automatic adoption.
 
 Rationale for OpenHands as the Phase 1 starting point specifically: real Docker-based sandboxing out of the box (highest-priority requirement for a daily-driver harness that executes arbitrary shell/file operations), and a proven, replay-complete EventLog that the capture layer can hook into with minimal risk of silent gaps. The multi-repo upstream (`software-agent-sdk` split across packages) is an accepted maintenance cost.
+
+## Amendment (2026-11-17): opencode retired from the plan
+
+The user decided not to use opencode and removed it from the plan. Reasoning:
+
+- **Job 1 -- prove the capture/sync layer against a second, differently shaped
+  front end -- is covered.** CFPairAgent (TypeScript, a Cloudflare Worker) is a
+  foreign emitter that passes napmem's cross-language contract vectors, and events
+  built with its code import, re-import idempotently, are rejected when tampered
+  with, and flow through `label` and `eval decisions` (ADR 0002). Object-store sync
+  was proven separately with simulated two-device tests and live Cloudflare R2
+  (ADR 0003). What that did *not* test: CFPairAgent's own outbox/export path and a
+  real second machine.
+- **Job 2 -- a harness for the secondary 8GB-GPU machine -- is not covered by
+  CFPairAgent** (it runs in the cloud). It is simply unassigned now: OpenHands is
+  Python and can run on that machine, but the PoC above found a small local model
+  (`llama3.1:8b`) unreliable at tool calls in *both* harnesses, so a local-model
+  harness for that machine is an open question, not a solved one.
+- opencode's own drawbacks stood: no OS-level sandboxing, and its documentation
+  says external-directory reads/edits are allowed without a prompt by default.
+
+Harnesses now in view: OpenHands (Phase 1), OpenClaw (Phase 3 capture channel), DSH
+and CFPairAgent (ADR 0003). The harness-agnostic seam is unchanged: a new harness
+needs only an adapter or an emitter that satisfies the event contract.

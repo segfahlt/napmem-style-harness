@@ -10,8 +10,9 @@ changing anything described below.
 
 ## The one seam that matters: harness-agnostic capture
 
-ADR 0001's framing: the coding-agent harness (OpenHands today; opencode in
-Phase 2; OpenClaw as an additional capture channel in Phase 3) is a
+ADR 0001's framing: the coding-agent harness (OpenHands today; OpenClaw as an additional capture channel in Phase 3;
+CFPairAgent and DSH as further producers -- opencode was retired from the plan,
+see ADR 0001's amendment) is a
 *delivery vehicle* for the capture/memory/dataset system, not the product
 itself. Concretely, that means napmem is built around one seam:
 
@@ -20,8 +21,8 @@ itself. Concretely, that means napmem is built around one seam:
 ┌─────────────────────┐   thin per-  ┌──────────────────────┐
 │ OpenHands: Conversation│  harness   │  EventEnvelope        │
 │  callbacks=[...]      │─ adapter ─▶│  (one canonical schema)│
-│ (Phase 2: opencode's   │            │                        │
-│  event/hook system)    │            └──────────┬─────────────┘
+│ (other harnesses: their │            │                        │
+│  adapter or emitter)    │            └──────────┬─────────────┘
 └─────────────────────┘                          │
                                                    ▼
                                     EventRecorder.record(...)
@@ -37,7 +38,7 @@ itself. Concretely, that means napmem is built around one seam:
 Everything left of the adapter boundary is harness-specific
 (`src/napmem/adapters/openhands.py` is the *only* OpenHands-specific file
 in the codebase). Everything right of it is harness-agnostic and does not
-change when Phase 2 adds opencode.
+change when another harness is added.
 
 ## Module map
 

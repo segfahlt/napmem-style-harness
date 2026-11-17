@@ -420,6 +420,18 @@ def episodes_extract(
         if skipped:
             message += f" (skipped {skipped} relationship(s) with unresolvable endpoints)"
         typer.echo(message)
+        if result.skipped_nodes:
+            typer.echo(
+                f"skipped {len(result.skipped_nodes)} node(s): cited no valid source event "
+                "from this episode, or reused a local_id",
+                err=True,
+            )
+        if result.invalid_source_event_ids:
+            typer.echo(
+                f"dropped {len(result.invalid_source_event_ids)} source event id(s) the model cited "
+                "that are not in this episode",
+                err=True,
+            )
 
 
 # --------------------------------------------------------------------------

@@ -42,11 +42,18 @@ from napmem.derived.query import derived_by_id
 from napmem.derived.record import DerivedKind, DerivedRecord
 from napmem.derived.recorder import EndpointKind, record_node, record_relationship
 from napmem.events.envelope import DataClassification
+from napmem.events.scrubber import scrub_value
 from napmem.query import events_by_id
 
 LLMCompleteFn = Callable[[str, str], str]
 
 _MAX_ARTIFACT_CHARS = 4000
+# Total budget for artifact bodies in one transcript. Event header lines (ids +
+# payload) are always kept; once the budget is spent, further artifact bodies
+# are replaced by an explicit omission marker rather than silently dropped.
+_MAX_TRANSCRIPT_ARTIFACT_CHARS = 100_000
+
+_JSON_CONTENT_TYPES = {"application/json"}
 
 _BLOCKED_CLASSIFICATIONS = {DataClassification.SENSITIVE, DataClassification.EXCLUDED}
 
@@ -123,38 +130,84 @@ class ExtractionWriteResult(BaseModel):
     dropped because an endpoint referenced neither a proposed node's
     ``local_id`` nor one of the episode's raw ``source_event_ids`` -- kept
     visible so the caller can report them, never silently lost.
+
+    A model-proposed ``source_event_ids`` entry is a claim, not verified
+    evidence: only ids that belong to *this episode's* raw events are kept.
+    ``invalid_source_event_ids`` lists every id that was stripped (unknown, or
+    from another episode). ``skipped_nodes`` holds nodes that were dropped
+    entirely: ones that cited sources but none were valid (an ungrounded
+    claim), and ones reusing an already-used ``local_id``.
     """
 
     model_config = ConfigDict(extra="ignore")
 
     written: list[DerivedRecord] = Field(default_factory=list)
     skipped_relationships: list[ProposedRelationship] = Field(default_factory=list)
+    skipped_nodes: list[ProposedNode] = Field(default_factory=list)
+    invalid_source_event_ids: list[str] = Field(default_factory=list)
+
+
+def _render_artifact_text(content_type: str, data: bytes) -> str:
+    """Text form of an artifact body for the LLM-facing transcript.
+
+    ``application/json`` bodies (OpenHands tool actions/observations) are
+    re-serialized compactly so the model sees commands, exit codes and file
+    edits instead of just sparse metadata; a body that isn't valid JSON is
+    shown as the raw text it is.
+    """
+    text = data.decode("utf-8", errors="replace")
+    if content_type in _JSON_CONTENT_TYPES:
+        try:
+            text = json.dumps(json.loads(text), ensure_ascii=False, separators=(",", ":"))
+        except ValueError:
+            pass
+    return text
 
 
 def build_transcript(home: Path, episode: DerivedRecord) -> str:
     """Render the episode's raw source events as a compact text transcript.
 
-    Large artifact content is included when it's ``text/plain``, truncated
-    past ``_MAX_ARTIFACT_CHARS`` with an explicit note -- never silently
-    expanded past the cap.
+    Artifact bodies of ``text/*`` and ``application/json`` types are
+    included, each truncated past ``_MAX_ARTIFACT_CHARS`` with an explicit
+    note, and all together bounded by ``_MAX_TRANSCRIPT_ARTIFACT_CHARS`` --
+    past that, bodies are replaced by an omission marker (event lines and
+    their ids are always kept, so provenance ids stay citable).
+
+    Everything is passed through the secret scrubber before being returned:
+    this text leaves the machine for an LLM provider, and events imported
+    from another runtime were never scrubbed locally (``napmem import``
+    preserves their hashes), so capture-time scrubbing cannot be assumed.
     """
     events = events_by_id(home, set(episode.source_event_ids))
     ordered = sorted(events.values(), key=lambda e: e.seq)
     store = ArtifactStore(artifacts_root(home))
 
     lines: list[str] = []
+    budget = _MAX_TRANSCRIPT_ARTIFACT_CHARS
     for e in ordered:
         payload = json.dumps(e.payload, sort_keys=True, default=str)
-        lines.append(f"[{e.event_id}] {e.event_type.value} {payload}")
-        if e.artifact_ref is not None and e.artifact_ref.content_type == "text/plain":
-            try:
-                text = store.get(e.artifact_ref.sha256).decode("utf-8", errors="replace")
-            except Exception:
-                text = ""
-            if text:
-                if len(text) > _MAX_ARTIFACT_CHARS:
-                    text = text[:_MAX_ARTIFACT_CHARS] + f"\n...[truncated, {len(text)} chars total]"
-                lines.append(text)
+        lines.append(scrub_value(f"[{e.event_id}] {e.event_type.value} {payload}", e.event_id, home))
+        ref = e.artifact_ref
+        if ref is None:
+            continue
+        content_type = (ref.content_type or "").split(";")[0].strip().lower()
+        if not (content_type.startswith("text/") or content_type in _JSON_CONTENT_TYPES):
+            continue
+        try:
+            text = _render_artifact_text(content_type, store.get(ref.sha256))
+        except Exception:
+            text = ""
+        if not text:
+            continue
+        if budget <= 0:
+            lines.append(f"...[artifact omitted: transcript artifact budget of {_MAX_TRANSCRIPT_ARTIFACT_CHARS} chars reached]")
+            continue
+        total = len(text)
+        text = text[: min(_MAX_ARTIFACT_CHARS, budget)]
+        budget -= len(text)
+        if len(text) < total:
+            text += f"\n...[truncated, {total} chars total]"
+        lines.append(scrub_value(text, e.event_id, home))
     return "\n".join(lines)
 
 
@@ -257,21 +310,36 @@ def write_extraction(
     written: list[DerivedRecord] = []
     skipped: list[ProposedRelationship] = []
 
+    valid_event_ids = set(episode.source_event_ids)
+    invalid_ids: list[str] = []
+    skipped_nodes: list[ProposedNode] = []
+
     for node in proposal.nodes:
+        if node.local_id in local_to_derived:
+            # A reused local_id would silently rebind relationships to the wrong node.
+            skipped_nodes.append(node)
+            continue
+        sources = list(dict.fromkeys(node.source_event_ids))  # de-dupe, keep order
+        verified = [sid for sid in sources if sid in valid_event_ids]
+        for sid in sources:
+            if sid not in valid_event_ids and sid not in invalid_ids:
+                invalid_ids.append(sid)
+        if sources and not verified:
+            # It claimed evidence and none of it exists in this episode.
+            skipped_nodes.append(node)
+            continue
         record = record_node(
             home,
             episode_id=episode.derived_id,
             node_type=node.node_type,
             content={"text": node.text},
-            source_event_ids=node.source_event_ids,
+            source_event_ids=verified,
             derivation_method="model",
             derivation_version="v1",
             derivation_tool=derivation_tool,
         )
         local_to_derived[node.local_id] = record.derived_id
         written.append(record)
-
-    valid_event_ids = set(episode.source_event_ids)
 
     def _resolve(ref: str) -> Optional[tuple[str, EndpointKind]]:
         if ref in local_to_derived:
@@ -303,7 +371,12 @@ def write_extraction(
         )
         written.append(record)
 
-    return ExtractionWriteResult(written=written, skipped_relationships=skipped)
+    return ExtractionWriteResult(
+        written=written,
+        skipped_relationships=skipped,
+        skipped_nodes=skipped_nodes,
+        invalid_source_event_ids=invalid_ids,
+    )
 
 
 def run_extraction(

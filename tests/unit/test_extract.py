@@ -301,3 +301,197 @@ def test_ignores_unknown_extra_json_fields(napmem_home: Path):
     stub = _stub_llm(response)
     _, result = propose_extraction(napmem_home, episode.derived_id, llm_complete=stub)
     assert len(result.nodes) == 1
+
+
+# ---------------------------------------------------------------------------
+# JSON tool evidence in the transcript
+# ---------------------------------------------------------------------------
+
+
+def test_build_transcript_renders_json_tool_artifacts(napmem_home: Path):
+    """OpenHands stores tool actions/observations as application/json; the
+    extraction model must see their content, not just sparse metadata."""
+    recorder = EventRecorder(source_harness="openhands", session_id="sess-json", home=napmem_home)
+    action = json.dumps({"command": "pytest -q tests/", "timeout": 30}, indent=2)
+    obs = json.dumps({"command": "pytest -q tests/", "exit_code": 1, "output": "FAILED test_x - AssertionError"})
+    recorder.record(
+        EventType.TOOL_INVOKED,
+        payload={"tool_name": "terminal"},
+        large_payload=action,
+        large_payload_content_type="application/json",
+    )
+    recorder.record(
+        EventType.TOOL_COMPLETED,
+        payload={"tool_name": "terminal"},
+        large_payload=obs,
+        large_payload_content_type="application/json",
+    )
+    episode = assemble_episode_from_session(napmem_home, "sess-json")
+
+    transcript = build_transcript(napmem_home, episode)
+    assert "pytest -q tests/" in transcript
+    assert "FAILED test_x - AssertionError" in transcript
+    assert '"exit_code":1' in transcript  # compact re-serialization
+    for event_id in episode.source_event_ids:
+        assert event_id in transcript
+
+
+def test_build_transcript_tolerates_invalid_json_artifact(napmem_home: Path):
+    recorder = EventRecorder(source_harness="openhands", session_id="sess-badjson", home=napmem_home)
+    recorder.record(
+        EventType.TOOL_COMPLETED,
+        payload={"tool_name": "terminal"},
+        large_payload="not { json at all",
+        large_payload_content_type="application/json",
+    )
+    episode = assemble_episode_from_session(napmem_home, "sess-badjson")
+    assert "not { json at all" in build_transcript(napmem_home, episode)
+
+
+def test_build_transcript_skips_binary_artifact_types(napmem_home: Path):
+    recorder = EventRecorder(source_harness="openhands", session_id="sess-bin", home=napmem_home)
+    recorder.record(
+        EventType.TOOL_COMPLETED,
+        payload={"tool_name": "screenshot"},
+        large_payload=b"\x89PNG\r\n BINARYMARKER",
+        large_payload_content_type="image/png",
+    )
+    episode = assemble_episode_from_session(napmem_home, "sess-bin")
+    assert "BINARYMARKER" not in build_transcript(napmem_home, episode)
+
+
+def test_build_transcript_enforces_total_artifact_budget(napmem_home: Path, monkeypatch):
+    import napmem.derived.extract as extract_mod
+
+    monkeypatch.setattr(extract_mod, "_MAX_TRANSCRIPT_ARTIFACT_CHARS", 5000)
+    recorder = EventRecorder(source_harness="openhands", session_id="sess-budget", home=napmem_home)
+    for i in range(4):
+        recorder.record(
+            EventType.TOOL_COMPLETED,
+            payload={"tool_name": f"t{i}"},
+            large_payload=json.dumps({"output": chr(ord("a") + i) * 3000}),
+            large_payload_content_type="application/json",
+        )
+    episode = assemble_episode_from_session(napmem_home, "sess-budget")
+
+    transcript = build_transcript(napmem_home, episode)
+    assert "artifact omitted" in transcript
+    assert transcript.count("c") + transcript.count("d") < 3000  # later bodies not expanded
+    for event_id in episode.source_event_ids:  # every event id stays citable
+        assert event_id in transcript
+
+
+def test_build_transcript_scrubs_unscrubbed_imported_content(napmem_home: Path):
+    """Imported events keep their hashes, so they may carry secrets; the text
+    sent to an external LLM must be scrubbed regardless."""
+    from napmem.artifacts.store import ArtifactStore
+    from napmem.config import artifacts_root
+
+    recorder = EventRecorder(source_harness="openhands", session_id="sess-leak", home=napmem_home)
+    recorder.record(EventType.TOOL_COMPLETED, payload={"tool_name": "terminal"}, large_payload="ok")
+    episode = assemble_episode_from_session(napmem_home, "sess-leak")
+
+    # Simulate unscrubbed content landing in the artifact store directly.
+    secret = "gh" + "p_" + "abcdefghijklmnopqrstuvwxyz0123"
+    ref = ArtifactStore(artifacts_root(napmem_home)).put(secret.encode(), "text/plain")
+    from napmem.query import events_by_id
+    import napmem.derived.extract as extract_mod
+
+    original = events_by_id(napmem_home, set(episode.source_event_ids))
+    patched = {k: v.model_copy(update={"artifact_ref": ref}) for k, v in original.items()}
+    monkey = pytest.MonkeyPatch()
+    monkey.setattr(extract_mod, "events_by_id", lambda *_a, **_k: patched)
+    try:
+        transcript = build_transcript(napmem_home, episode)
+    finally:
+        monkey.undo()
+    assert secret not in transcript
+    assert "[REDACTED:github_token]" in transcript
+
+
+# ---------------------------------------------------------------------------
+# provenance validation of model-proposed source_event_ids
+# ---------------------------------------------------------------------------
+
+
+def _write(napmem_home: Path, episode, nodes, relationships=()):
+    proposal = ExtractionResult.model_validate({"nodes": nodes, "relationships": list(relationships)})
+    return write_extraction(napmem_home, episode, proposal, derivation_tool="fake-model")
+
+
+def test_write_extraction_strips_fabricated_source_ids_but_keeps_valid_ones(napmem_home: Path):
+    episode = _seed_episode(napmem_home)
+    real = episode.source_event_ids[0]
+    result = _write(
+        napmem_home,
+        episode,
+        [{"local_id": "n0", "node_type": "observation", "text": "x", "source_event_ids": [real, "FABRICATED"]}],
+    )
+    assert len(result.written) == 1
+    assert result.written[0].source_event_ids == [real]
+    assert result.invalid_source_event_ids == ["FABRICATED"]
+    assert result.skipped_nodes == []
+
+
+def test_write_extraction_skips_node_whose_only_sources_are_fabricated(napmem_home: Path):
+    episode = _seed_episode(napmem_home)
+    real = episode.source_event_ids[0]
+    result = _write(
+        napmem_home,
+        episode,
+        [
+            {"local_id": "n0", "node_type": "observation", "text": "ghost", "source_event_ids": ["NOPE"]},
+            {"local_id": "n1", "node_type": "observation", "text": "real", "source_event_ids": [real]},
+        ],
+        [{"relationship_type": "supports", "from_ref": "n1", "to_ref": real, "reason": None}],
+    )
+    assert [n.local_id for n in result.skipped_nodes] == ["n0"]
+    assert result.invalid_source_event_ids == ["NOPE"]
+    # the valid node and its valid edge survive alongside the invalid proposal
+    kinds = sorted(r.derived_type.value for r in result.written)
+    assert kinds == ["node", "relationship"]
+
+
+def test_write_extraction_rejects_cross_episode_source_ids(napmem_home: Path):
+    episode_a = _seed_episode(napmem_home, session_id="sess-a")
+    episode_b = _seed_episode(napmem_home, session_id="sess-b")
+    foreign = episode_b.source_event_ids[0]
+    assert foreign not in episode_a.source_event_ids
+    result = _write(
+        napmem_home,
+        episode_a,
+        [{"local_id": "n0", "node_type": "observation", "text": "x", "source_event_ids": [foreign]}],
+    )
+    assert result.written == []
+    assert result.invalid_source_event_ids == [foreign]
+    assert len(result.skipped_nodes) == 1
+
+
+def test_write_extraction_skips_duplicate_local_id(napmem_home: Path):
+    episode = _seed_episode(napmem_home)
+    real = episode.source_event_ids[0]
+    result = _write(
+        napmem_home,
+        episode,
+        [
+            {"local_id": "n0", "node_type": "objective", "text": "first", "source_event_ids": [real]},
+            {"local_id": "n0", "node_type": "decision", "text": "second", "source_event_ids": [real]},
+        ],
+        [{"relationship_type": "supports", "from_ref": "n0", "to_ref": real, "reason": None}],
+    )
+    assert len(result.skipped_nodes) == 1 and result.skipped_nodes[0].text == "second"
+    nodes = [r for r in result.written if r.derived_type == DerivedKind.NODE]
+    assert len(nodes) == 1 and nodes[0].content["text"] == "first"
+    rels = [r for r in result.written if r.derived_type == DerivedKind.RELATIONSHIP]
+    assert len(rels) == 1  # bound to the first node, not silently rebound
+
+
+def test_write_extraction_keeps_sourceless_node_as_before(napmem_home: Path):
+    """No sources cited is unchanged behaviour (not an invalid claim)."""
+    episode = _seed_episode(napmem_home)
+    result = _write(
+        napmem_home,
+        episode,
+        [{"local_id": "n0", "node_type": "objective", "text": "x", "source_event_ids": []}],
+    )
+    assert len(result.written) == 1 and result.invalid_source_event_ids == []

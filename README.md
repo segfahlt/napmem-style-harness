@@ -50,7 +50,7 @@ export NAPMEM_HOME=$(mktemp -d)
 **One-time setup** happens inside the console: the first time you run `napmem chat`
 with no model configured, it asks which provider you use (providers whose API key is
 already in your environment, e.g. `DEEPSEEK_API_KEY`, are offered first), asks for the key
-if it doesn't have one (input hidden), then **lists the models your key can use** to
+if it doesn't have one (shown as `*` so you can see a paste landed), then **lists the models your key can use** to
 choose from (type a number, a name, or part of a name to narrow a long list). The choice
 is saved as your default profile, so the next start asks nothing. A configured model with
 no key gets the same treatment: it asks for the key and offers to keep it.

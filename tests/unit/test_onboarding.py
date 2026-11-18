@@ -132,7 +132,7 @@ def test_a_key_in_the_environment_is_used_and_models_are_chosen_from_the_list(na
 def test_without_a_key_it_asks_hidden_then_lists(napmem_home: Path, store: Path):
     # provider 2 (openai: deepseek is 1, no keys found so table order), key, model 1
     name, s = run(napmem_home, store, ["2", "sk-typed", "1"], {}, fake_fetch(openai_style("gpt-4o", "gpt-4o-mini")))
-    assert s.secrets_asked == ["OpenAI API key (input hidden): "]
+    assert s.secrets_asked == ["OpenAI API key: "]
     assert P.resolve_llm(napmem_home, profile_store_dir=store).model == "openai/gpt-4o"
     assert "sk-typed" not in s.text                                           # never echoed
 
@@ -274,6 +274,53 @@ def test_repicking_a_saved_model_with_a_newly_typed_key_replaces_the_stored_key(
     s = Script(["new-key", "1"])
     name = O.select_model(napmem_home, s.io(), env={}, fetch=fake_fetch(openai_style("deepseek-chat", "deepseek-flash")),
                           profile_store_dir=store, preselect="deepseek")
-    assert name == "deepseek" and s.secrets_asked == ["DeepSeek API key (input hidden): "]
+    assert name == "deepseek" and s.secrets_asked == ["DeepSeek API key: "]
     assert P.profile_api_key("deepseek", store) == "new-key"
     assert [r["name"] for r in P.list_profiles(napmem_home, store)] == ["deepseek"]
+
+
+# ── masked key entry ────────────────────────────────────────────────────────
+
+
+def test_masked_input_uses_a_masked_prompt_in_a_terminal_and_getpass_otherwise(monkeypatch):
+    import getpass
+
+    import prompt_toolkit
+
+    calls = {}
+    monkeypatch.setattr(prompt_toolkit, "prompt", lambda text, **kw: calls.update(text=text, **kw) or "typed-key")
+    monkeypatch.setattr(getpass, "getpass", lambda prompt="": "hidden-key")
+
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True, raising=False)
+    monkeypatch.setattr("sys.stdout.isatty", lambda: True, raising=False)
+    assert O.masked_input("key: ") == "typed-key" and calls == {"text": "key: ", "is_password": True}
+
+    monkeypatch.setattr("sys.stdin.isatty", lambda: False, raising=False)          # piped: no masking possible
+    assert O.masked_input("key: ") == "hidden-key"
+
+
+def test_masked_input_falls_back_when_the_terminal_cannot_be_driven_and_propagates_ctrl_c(monkeypatch):
+    import getpass
+
+    import prompt_toolkit
+
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True, raising=False)
+    monkeypatch.setattr("sys.stdout.isatty", lambda: True, raising=False)
+    monkeypatch.setattr(getpass, "getpass", lambda prompt="": "fallback")
+
+    def broken(text, **kw):
+        raise RuntimeError("Found a non-Windows-console terminal")
+
+    monkeypatch.setattr(prompt_toolkit, "prompt", broken)
+    assert O.masked_input("k: ") == "fallback"
+
+    def interrupted(text, **kw):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(prompt_toolkit, "prompt", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        O.masked_input("k: ")
+
+
+def test_default_io_reads_secrets_through_masked_input():
+    assert O.default_io().secret is O.masked_input

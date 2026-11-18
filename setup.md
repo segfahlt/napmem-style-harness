@@ -96,7 +96,7 @@ adds a tiny napmem sidecar (`~/.napmem/profiles.json`) for the `provider` label
 and which profile is the default.
 
 **Option A — configure from scratch (per machine).** Easiest: just run
-`napmem chat`. With no model set up it asks for a provider, a key (hidden) and lets you
+`napmem chat`. With no model set up it asks for a provider, a key (shown as `*`) and lets you
 pick from the provider's own model list, then saves it as the default. The commands below
 do the same thing non-interactively:
 

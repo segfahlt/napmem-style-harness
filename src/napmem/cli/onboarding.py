@@ -76,10 +76,29 @@ def interactive() -> bool:
     return bool(sys.stdin.isatty() and sys.stdout.isatty())
 
 
-def default_io() -> IO:
+def masked_input(prompt: str) -> str:
+    """Read a secret, echoing one ``*`` per character (so you can see a paste or keystroke landed).
+
+    Needs a real terminal and prompt_toolkit; otherwise (piped input, a terminal prompt_toolkit cannot
+    drive) it falls back to ``getpass``, which shows nothing at all. Either way the key is never
+    echoed in the clear.
+    """
     import getpass
 
-    return IO(say=print, ask=input, secret=getpass.getpass)
+    if sys.stdin.isatty() and sys.stdout.isatty():
+        try:
+            from prompt_toolkit import prompt as pt_prompt
+
+            return pt_prompt(prompt, is_password=True)
+        except (EOFError, KeyboardInterrupt):
+            raise
+        except Exception:  # noqa: BLE001 - e.g. a console prompt_toolkit cannot drive
+            pass
+    return getpass.getpass(prompt)
+
+
+def default_io() -> IO:
+    return IO(say=print, ask=input, secret=masked_input)
 
 
 def fetch_json(url: str, headers: Mapping[str, str], timeout: float = 15.0) -> Any:
@@ -266,7 +285,7 @@ def select_model(home: Path, io: IO, env: Optional[Mapping[str, str]] = None, fe
         env_var = f"{provider_label.upper()}_API_KEY"
         api_key = env.get(env_var)
         if not api_key:
-            api_key = _secret(io, f"API key for {provider_label} (input hidden; empty to rely on ${env_var}): ") or None
+            api_key = _secret(io, f"API key for {provider_label} (empty to rely on ${env_var}): ") or None
             typed_key = api_key is not None
     else:
         provider = chosen.provider
@@ -277,7 +296,7 @@ def select_model(home: Path, io: IO, env: Optional[Mapping[str, str]] = None, fe
             api_key = chosen.key
             io.say(f"Using the {chosen.note}.")
         else:
-            api_key = _secret(io, f"{provider.label} API key (input hidden): ")
+            api_key = _secret(io, f"{provider.label} API key: ")
             typed_key = True
             if not api_key:
                 raise SetupCancelled
@@ -292,7 +311,7 @@ def select_model(home: Path, io: IO, env: Optional[Mapping[str, str]] = None, fe
                     if provider.name == "ollama":
                         base_url = _ask(io, f"Ollama URL [{OLLAMA_DEFAULT_URL}]: ") or OLLAMA_DEFAULT_URL
                     else:
-                        new_key = _secret(io, f"{provider.label} API key (input hidden): ")
+                        new_key = _secret(io, f"{provider.label} API key: ")
                         if new_key:
                             api_key, typed_key = new_key, True
                 elif choice.startswith("t"):
@@ -347,7 +366,7 @@ def ensure_key(resolved: "profiles_mod.ResolvedModel", home: Path, io: IO, env: 
     if env.get(f"{resolved.provider.upper()}_API_KEY"):
         return resolved
     io.say(f"There is no API key for {resolved.provider} (looked in the profile and ${resolved.provider.upper()}_API_KEY).")
-    key = _secret(io, f"{resolved.provider} API key (input hidden; empty to continue without): ")
+    key = _secret(io, f"{resolved.provider} API key (empty to continue without): ")
     if not key:
         return resolved
     if resolved.profile_name and _ask(io, f"Keep it in profile '{resolved.profile_name}' so you are not asked again? [Y/n] ").lower() in ("", "y", "yes"):

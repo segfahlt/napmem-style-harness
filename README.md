@@ -47,11 +47,18 @@ for isolated tests/demos (only lasts for that one shell session):
 export NAPMEM_HOME=$(mktemp -d)
 ```
 
-**One-time setup** -- save a named model profile so you never have to type
-`--model`/`--provider` again:
+**One-time setup** happens inside the console: the first time you run `napmem chat`
+with no model configured, it asks which provider you use (providers whose API key is
+already in your environment, e.g. `DEEPSEEK_API_KEY`, are offered first), asks for the key
+if it doesn't have one (input hidden), then **lists the models your key can use** to
+choose from (type a number, a name, or part of a name to narrow a long list). The choice
+is saved as your default profile, so the next start asks nothing. A configured model with
+no key gets the same treatment: it asks for the key and offers to keep it.
+Non-interactive runs (scripts, pipes) keep the plain error. Everything it does is also
+available as commands for scripting:
 
 ```bash
-uv run napmem profile save mine --model deepseek/deepseek-chat
+uv run napmem profile save mine --model deepseek/deepseek-flash
 uv run napmem profile use mine
 ```
 

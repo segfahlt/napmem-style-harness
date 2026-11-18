@@ -316,3 +316,18 @@ def delete_profile(name: str, home: Optional[Path] = None, profile_store_dir: Op
     if sidecar.get("default") == name:
         sidecar["default"] = None
     _write_sidecar(home, sidecar)
+
+
+def update_profile_key(name: str, api_key: str, profile_store_dir: Optional[Path] = None) -> None:
+    """Replace only the API key of a saved profile (model, prompts and the default are untouched)."""
+    try:
+        from pydantic import SecretStr
+    except ImportError as exc:  # pragma: no cover
+        raise RuntimeError(f"napmem[openhands] extra is required: {exc}") from exc
+    store = _profile_store(profile_store_dir)
+    try:
+        llm = store.load(name)
+    except FileNotFoundError as exc:
+        raise ProfileNotFoundError(str(exc)) from exc
+    store.save(name, llm.model_copy(update={"api_key": SecretStr(api_key)}), include_secrets=True)
+    chmod_private(store.base_dir / f"{name}.json", 0o600)

@@ -1,0 +1,269 @@
+from __future__ import annotations
+
+import json
+import stat
+import sys
+from pathlib import Path
+
+import pytest
+
+from napmem.cli import onboarding as O
+from napmem.cli import profiles as P
+
+HOME_ENV: dict[str, str] = {}
+
+
+class Script:
+    """Scripted terminal: answers are consumed in order; everything said is kept."""
+
+    def __init__(self, answers: list[str]):
+        self.answers, self.said, self.secrets_asked, self.asked = list(answers), [], [], []
+
+    def io(self) -> O.IO:
+        def ask(prompt: str) -> str:
+            self.asked.append(prompt)
+            if not self.answers:
+                raise EOFError
+            return self.answers.pop(0)
+
+        def secret(prompt: str) -> str:
+            self.secrets_asked.append(prompt)
+            return ask(prompt)
+
+        return O.IO(say=self.said.append, ask=ask, secret=secret)
+
+    @property
+    def text(self) -> str:
+        return "\n".join(self.said)
+
+
+def fake_fetch(models, calls=None):
+    def fetch(url, headers):
+        if calls is not None:
+            calls.append((url, dict(headers)))
+        return models
+
+    return fetch
+
+
+def openai_style(*ids):
+    return {"data": [{"id": i} for i in ids]}
+
+
+@pytest.fixture
+def store(tmp_path: Path) -> Path:
+    return tmp_path / "profiles"
+
+
+def run(home, store, answers, env=None, fetch=None):
+    s = Script(answers)
+    name = O.run(home, s.io(), env=env if env is not None else {}, fetch=fetch, profile_store_dir=store)
+    return name, s
+
+
+# ── list parsing and request shape ─────────────────────────────────────────
+
+
+def test_model_lists_are_parsed_from_every_supported_shape():
+    assert O._ids({"data": [{"id": "b"}, {"id": "a"}, {"id": "a"}]}) == ["a", "b"]           # OpenAI / DeepSeek / Anthropic style
+    assert O._ids({"models": [{"name": "llama3:8b"}, {"name": "qwen"}]}) == ["llama3:8b", "qwen"]  # Ollama
+    assert O._ids({"models": [{"name": "models/gemini-x"}]}) == ["gemini-x"]
+    assert O._ids({"data": "nope"}) == [] and O._ids(None) == [] and O._ids({"data": [{"id": ""}, 3]}) == []
+
+
+def test_requests_use_the_right_url_and_auth_header_without_leaking_the_key_elsewhere():
+    calls: list = []
+    O.list_models(O._BY_NAME["deepseek"], "KEY1", fetch=fake_fetch(openai_style("deepseek-chat"), calls))
+    O.list_models(O._BY_NAME["anthropic"], "KEY2", fetch=fake_fetch(openai_style("claude-x"), calls))
+    O.list_models(O._BY_NAME["ollama"], None, "http://box:11434/", fetch=fake_fetch({"models": [{"name": "m"}]}, calls))
+    assert calls[0] == ("https://api.deepseek.com/models", {"Authorization": "Bearer KEY1"})
+    assert calls[1] == ("https://api.anthropic.com/v1/models", {"x-api-key": "KEY2", "anthropic-version": "2023-06-01"})
+    assert calls[2] == ("http://box:11434/api/tags", {})
+
+
+def test_openai_non_chat_models_are_hidden_and_an_empty_list_is_an_error():
+    ids = O.list_models(O._BY_NAME["openai"], "k", fetch=fake_fetch(openai_style("gpt-4o", "text-embedding-3", "whisper-1", "gpt-4o-mini")))
+    assert ids == ["gpt-4o", "gpt-4o-mini"]
+    with pytest.raises(O.ModelListError):
+        O.list_models(O._BY_NAME["groq"], "k", fetch=fake_fetch({"data": []}))
+
+
+def test_http_errors_become_safe_messages(monkeypatch):
+    import urllib.error
+    import urllib.request
+
+    def boom(code):
+        def _open(req, timeout=0):
+            raise urllib.error.HTTPError(req.full_url, code, "x", {}, None)
+        return _open
+
+    monkeypatch.setattr(urllib.request, "urlopen", boom(401))
+    with pytest.raises(O.ModelListError, match="rejected the API key"):
+        O.fetch_json("https://x", {"Authorization": "Bearer SECRETKEY"})
+    monkeypatch.setattr(urllib.request, "urlopen", boom(500))
+    with pytest.raises(O.ModelListError, match="HTTP 500"):
+        O.fetch_json("https://x", {})
+
+    def offline(req, timeout=0):
+        raise urllib.error.URLError("dns failure")
+
+    monkeypatch.setattr(urllib.request, "urlopen", offline)
+    with pytest.raises(O.ModelListError, match="could not reach") as ei:
+        O.fetch_json("https://x", {"Authorization": "Bearer SECRETKEY"})
+    assert "SECRETKEY" not in str(ei.value)
+
+
+# ── the interactive flow ───────────────────────────────────────────────────
+
+
+def test_a_key_in_the_environment_is_used_and_models_are_chosen_from_the_list(napmem_home: Path, store: Path):
+    calls: list = []
+    env = {"DEEPSEEK_API_KEY": "sk-from-env"}
+    # deepseek is offered first because its key was found -> "1"; then model number 2
+    name, s = run(napmem_home, store, ["1", "2"], env, fake_fetch(openai_style("deepseek-chat", "deepseek-flash"), calls))
+    assert name == "deepseek" and s.secrets_asked == []                      # never asked for a key it already had
+    assert calls == [("https://api.deepseek.com/models", {"Authorization": "Bearer sk-from-env"})]
+    assert "(key found)" in s.text and "Using the key in $DEEPSEEK_API_KEY" in s.text
+    resolved = P.resolve_llm(napmem_home, profile_store_dir=store)           # default profile now resolves: next start is silent
+    assert resolved.model == "deepseek/deepseek-flash" and resolved.provider == "deepseek" and resolved.profile_name == "deepseek"
+    assert resolved.api_key == "sk-from-env"
+
+
+def test_without_a_key_it_asks_hidden_then_lists(napmem_home: Path, store: Path):
+    # provider 2 (openai: deepseek is 1, no keys found so table order), key, model 1
+    name, s = run(napmem_home, store, ["2", "sk-typed", "1"], {}, fake_fetch(openai_style("gpt-4o", "gpt-4o-mini")))
+    assert s.secrets_asked == ["OpenAI API key (input hidden): "]
+    assert P.resolve_llm(napmem_home, profile_store_dir=store).model == "openai/gpt-4o"
+    assert "sk-typed" not in s.text                                           # never echoed
+
+
+def test_a_rejected_key_can_be_retyped(napmem_home: Path, store: Path):
+    attempts = []
+
+    def fetch(url, headers):
+        attempts.append(headers["Authorization"])
+        if headers["Authorization"].endswith("bad"):
+            raise O.ModelListError("the provider rejected the API key")
+        return openai_style("deepseek-chat")
+
+    name, s = run(napmem_home, store, ["1", "bad", "r", "good", "1"], {}, fetch)
+    assert attempts == ["Bearer bad", "Bearer good"] and "rejected the API key" in s.text
+    assert P.resolve_llm(napmem_home, profile_store_dir=store).api_key == "good"
+
+
+def test_when_listing_fails_the_user_can_type_a_model_name(napmem_home: Path, store: Path):
+    def fetch(url, headers):
+        raise O.ModelListError("could not reach the provider (offline)")
+
+    name, s = run(napmem_home, store, ["1", "k", "t", "deepseek-flash"], {}, fetch)
+    assert "Could not list models: could not reach" in s.text
+    assert P.resolve_llm(napmem_home, profile_store_dir=store).model == "deepseek/deepseek-flash"
+
+
+def test_quitting_or_empty_input_saves_nothing(napmem_home: Path, store: Path):
+    def fetch(url, headers):
+        raise O.ModelListError("nope")
+
+    for answers in (["1", "k", "q"], ["1", ""], [], ["9", "1", ""], ["99", "x"]):
+        with pytest.raises((O.SetupCancelled,)):
+            run(napmem_home, store, answers, {}, fetch)
+    assert not store.exists() or list(store.iterdir()) == []
+    assert not (napmem_home / "profiles.json").exists()
+
+
+def test_long_lists_are_paged_and_narrowed_by_typing(napmem_home: Path, store: Path):
+    models = [f"vendor/model-{i:03d}" for i in range(120)] + ["vendor/special-one"]
+    # openrouter (4th in table order): key, then "special" (one match -> confirm), accept
+    name, s = run(napmem_home, store, ["4", "k", "special", "y"], {}, fake_fetch(openai_style(*models)))
+    assert "96 more" in s.text or "more: type part of a name" in s.text
+    assert P.resolve_llm(napmem_home, profile_store_dir=store).model == "openrouter/vendor/special-one"
+
+
+def test_choose_model_by_exact_name_ambiguous_match_and_unlisted_name():
+    models = ["alpha-1", "alpha-2", "beta"]
+    s = Script(["beta"]);                       assert O.choose_model(models, s.io()) == "beta"
+    s = Script(["alpha", "2"]);                 assert O.choose_model(models, s.io()) == "alpha-2"     # narrowed, then number into the narrowed list
+    s = Script(["7", "1"]);                     assert O.choose_model(models, s.io()) == "alpha-1"     # bad number re-asks
+    s = Script(["zzz", "y"]);                   assert O.choose_model(models, s.io()) == "zzz"          # unlisted but confirmed
+    s = Script(["zzz", "n", "3"]);              assert O.choose_model(models, s.io()) == "beta"
+
+
+def test_ollama_needs_no_key_and_uses_the_given_url(napmem_home: Path, store: Path):
+    calls: list = []
+    name, s = run(napmem_home, store, ["7", "http://gpu-box:11434", "1"], {}, fake_fetch({"models": [{"name": "qwen2.5:7b"}]}, calls))
+    assert s.secrets_asked == [] and calls[0][0] == "http://gpu-box:11434/api/tags"
+    r = P.resolve_llm(napmem_home, profile_store_dir=store)
+    assert r.model == "ollama/qwen2.5:7b" and r.ollama_base_url == "http://gpu-box:11434"
+
+
+def test_something_else_accepts_a_litellm_name(napmem_home: Path, store: Path):
+    name, s = run(napmem_home, store, ["8", "togetherai/meta-llama-3", "tk"], {})
+    assert name == "togetherai" and P.resolve_llm(napmem_home, profile_store_dir=store).model == "togetherai/meta-llama-3"
+    with pytest.raises(O.SetupCancelled):
+        run(napmem_home, store, ["8", "no-slash"], {})
+
+
+def test_existing_profiles_are_never_overwritten(napmem_home: Path, store: Path):
+    env = {"DEEPSEEK_API_KEY": "k"}
+    a, _ = run(napmem_home, store, ["1", "1"], env, fake_fetch(openai_style("m1")))
+    b, _ = run(napmem_home, store, ["1", "1"], env, fake_fetch(openai_style("m2")))
+    assert (a, b) == ("deepseek", "deepseek-2")
+    assert {r["name"] for r in P.list_profiles(napmem_home, store)} == {"deepseek", "deepseek-2"}
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX mode bits")
+def test_the_saved_profile_file_is_private(napmem_home: Path, store: Path):
+    run(napmem_home, store, ["1", "1"], {"DEEPSEEK_API_KEY": "k"}, fake_fetch(openai_style("m")))
+    assert stat.S_IMODE((store / "deepseek.json").stat().st_mode) == 0o600
+
+
+# ── a configured model with no key ─────────────────────────────────────────
+
+
+def resolved(model="deepseek/m", key=None, name="p"):
+    return P.ResolvedModel(model=model, provider=P.derive_provider(model), api_key=key, ollama_base_url=None, profile_name=name)
+
+
+def test_missing_key_is_asked_and_can_be_kept_in_the_profile(napmem_home: Path, store: Path):
+    P.save_profile("p", "deepseek/m", api_key="old", home=napmem_home, profile_store_dir=store)
+    P.update_profile_key("p", "", profile_store_dir=store)                    # now a profile with no key
+    P.use_profile("p", home=napmem_home, profile_store_dir=store)
+    r = P.resolve_llm(napmem_home, profile_store_dir=store)
+    assert r.api_key is None
+    s = Script(["new-key", "y"])
+    out = O.ensure_key(r, napmem_home, s.io(), env={}, profile_store_dir=store)
+    assert out.api_key == "new-key" and "new-key" not in s.text
+    assert P.resolve_llm(napmem_home, profile_store_dir=store).api_key == "new-key"
+    rows = P.list_profiles(napmem_home, store)
+    assert rows[0]["model"] == "deepseek/m" and rows[0]["is_default"]         # only the key changed
+
+
+def test_ensure_key_is_silent_when_a_key_exists_or_none_is_needed(napmem_home: Path, store: Path):
+    s = Script([])
+    assert O.ensure_key(resolved(key="k"), napmem_home, s.io(), env={}) .api_key == "k"
+    assert O.ensure_key(resolved(), napmem_home, s.io(), env={"DEEPSEEK_API_KEY": "e"}).api_key is None
+    assert O.ensure_key(resolved("ollama/x"), napmem_home, s.io(), env={}).api_key is None
+    assert O.ensure_key(resolved("nomodelprefix"), napmem_home, s.io(), env={}).api_key is None
+    assert s.asked == [] and s.said == []
+
+
+def test_ensure_key_empty_answer_continues_without_one_and_session_only_when_declined(napmem_home: Path, store: Path):
+    assert O.ensure_key(resolved(), napmem_home, Script([""]).io(), env={}).api_key is None
+    P.save_profile("p", "deepseek/m", api_key="x", home=napmem_home, profile_store_dir=store)
+    out = O.ensure_key(resolved(), napmem_home, Script(["tmp-key", "n"]).io(), env={}, profile_store_dir=store)
+    assert out.api_key == "tmp-key"
+    assert P.resolve_llm(napmem_home, profile_name="p", profile_store_dir=store).api_key == "x"   # not saved
+
+
+def test_update_profile_key_unknown_profile(napmem_home: Path, store: Path):
+    with pytest.raises(P.ProfileNotFoundError):
+        P.update_profile_key("ghost", "k", profile_store_dir=store)
+
+
+def test_providers_with_a_key_in_the_environment_are_listed_first(napmem_home: Path, store: Path):
+    # Only OPENAI_API_KEY is set: OpenAI must be option 1 (not 2 as in the plain table order).
+    name, s = run(napmem_home, store, ["1", "1"], {"OPENAI_API_KEY": "sk-o"}, fake_fetch(openai_style("gpt-4o")))
+    assert name == "openai" and s.secrets_asked == []
+    first = next(line for line in s.said if line.startswith("  1."))
+    assert "OpenAI" in first and "(key found)" in first
+    assert "Found API keys in your environment for: OpenAI" in s.text

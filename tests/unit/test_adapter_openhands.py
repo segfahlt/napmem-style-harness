@@ -752,3 +752,86 @@ def test_chat_help_lists_the_new_commands(napmem_home: Path, monkeypatch) -> Non
     res = _drive_chat_loop(napmem_home, monkeypatch, ["/help", "exit"])
     for cmd in ("/rate", "/good", "/bad", "/correct", "/accept", "/reject", "/edit", "/signals", "/profile", "/archive", "!<command>"):
         assert cmd in res.output
+
+
+# --------------------------------------------------------------------------
+# First-run onboarding inside `napmem chat` (no profile, no flags)
+# --------------------------------------------------------------------------
+
+
+def _onboarding_chat(napmem_home: Path, monkeypatch, tmp_path: Path, *, interactive: bool, answers: list[str], env_key=None):
+    import builtins
+
+    from napmem.cli import onboarding as O
+    from napmem.cli import profiles as P
+    from openhands.sdk.llm import LLMProfileStore
+
+    store_dir = tmp_path / "ohprofiles"
+    monkeypatch.setattr(P, "_profile_store", lambda base_dir=None: LLMProfileStore(base_dir=store_dir))
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+    for var in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "OPENROUTER_API_KEY", "GROQ_API_KEY", "MISTRAL_API_KEY"):
+        monkeypatch.delenv(var, raising=False)
+    if env_key:
+        monkeypatch.setenv("DEEPSEEK_API_KEY", env_key)
+    monkeypatch.setattr(O, "interactive", lambda: interactive)
+    monkeypatch.setattr(O, "fetch_json", lambda url, headers, timeout=15.0: {"data": [{"id": "deepseek-chat"}, {"id": "deepseek-flash"}]})
+    feed = iter(answers)
+
+    def typed(prompt: str = "") -> str:
+        try:
+            return next(feed)
+        except StopIteration:
+            raise EOFError from None          # what Ctrl-D does at a real prompt
+
+    monkeypatch.setattr("getpass.getpass", typed)
+    monkeypatch.setattr(builtins, "input", typed)
+
+    built = {}
+
+    def fake_agent(resolved):
+        built["resolved"] = resolved
+        return object()
+
+    class Ctx:
+        def __init__(self, *a, **k):
+            built["ctx"] = k
+
+        def __enter__(self):
+            class _S:
+                session_id = "s"
+                conversation = _FakeConversation()
+                callback = None
+            return _S()
+
+        def __exit__(self, *exc):
+            return False
+
+    monkeypatch.setattr("napmem.cli.main._build_openhands_agent", fake_agent)
+    monkeypatch.setattr("napmem.adapters.openhands.captured_conversation", Ctx)
+    monkeypatch.setattr("napmem.cli.main.assemble_episode_from_session", lambda *a, **k: (_ for _ in ()).throw(ValueError("boom")))
+    res = runner.invoke(cli_main.app, ["chat", "--incognito", "--no-extract", "--new", "--workspace", str(tmp_path / "ws")])
+    return res, built, P, store_dir
+
+
+def test_chat_with_no_model_walks_through_setup_in_the_console(napmem_home: Path, monkeypatch, tmp_path: Path) -> None:
+    # key found in the env -> provider 1 (deepseek), model 2, then in chat: exit
+    res, built, P, _ = _onboarding_chat(napmem_home, monkeypatch, tmp_path, interactive=True,
+                                        answers=["1", "2", "exit"], env_key="sk-env")
+    assert res.exit_code == 0, res.output
+    assert "No model is set up yet" in res.output and "Saved profile 'deepseek'" in res.output
+    assert built["resolved"].model == "deepseek/deepseek-flash" and built["resolved"].api_key == "sk-env"
+    assert "sk-env" not in res.output
+    # and the NEXT start is silent: the default profile resolves with no questions
+    assert P.resolve_llm(napmem_home).profile_name == "deepseek"
+
+
+def test_chat_with_no_model_and_no_terminal_keeps_the_plain_error(napmem_home: Path, monkeypatch, tmp_path: Path) -> None:
+    res, built, P, _ = _onboarding_chat(napmem_home, monkeypatch, tmp_path, interactive=False, answers=[])
+    assert res.exit_code == 1 and "no default profile is set" in res.output and "in a terminal" in res.output
+    assert "resolved" not in built
+
+
+def test_chat_setup_cancelled_saves_nothing(napmem_home: Path, monkeypatch, tmp_path: Path) -> None:
+    res, built, P, store_dir = _onboarding_chat(napmem_home, monkeypatch, tmp_path, interactive=True, answers=[], env_key="sk")
+    assert res.exit_code == 1 and "setup cancelled" in res.output and "resolved" not in built
+    assert not store_dir.exists() or not list(store_dir.iterdir())

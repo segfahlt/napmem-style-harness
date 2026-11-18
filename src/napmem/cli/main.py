@@ -68,7 +68,7 @@ from napmem.session_registry import (
 )
 from napmem.store.segment_store import recover_orphaned_segments
 
-from napmem.cli import chat_input, chat_signals_cmd  # noqa: E402
+from napmem.cli import chat_input, chat_signals_cmd, onboarding  # noqa: E402
 from napmem.cli.datasets import data_app, datasets_app  # noqa: E402
 from napmem.cli.memory import memory_app  # noqa: E402
 from napmem.cli.models import models_app, train_app  # noqa: E402
@@ -919,6 +919,52 @@ def _resolve_or_exit(
         raise typer.Exit(code=1)
 
 
+def _resolve_for_chat(
+    home: Path,
+    profile_name: Optional[str],
+    model: Optional[str],
+    provider: Optional[str],
+    api_key: Optional[str],
+    ollama_base_url: Optional[str],
+    system_prompt: Optional[str],
+    system_prompt_file: Optional[Path],
+) -> profiles_mod.ResolvedModel:
+    """Resolve the model for ``chat``; in a terminal, ASK for whatever is missing instead of failing.
+
+    No model configured -> first-run setup (pick a provider, key, model from the provider's own list).
+    A configured model without any API key -> ask for the key. Non-interactive runs keep the plain error.
+    """
+    args = (profile_name, model, provider, api_key, ollama_base_url, system_prompt, system_prompt_file)
+    try:
+        resolved = profiles_mod.resolve_llm(
+            home, profile_name=profile_name, model=model, provider=provider, api_key=api_key,
+            ollama_base_url=ollama_base_url, system_prompt=system_prompt, system_prompt_file=system_prompt_file,
+        )
+    except ProfileResolutionError as exc:
+        if not onboarding.interactive():
+            typer.echo(f"{exc} (run `napmem chat` in a terminal to be walked through setup)", err=True)
+            raise typer.Exit(code=1)
+        try:
+            onboarding.run(home, onboarding.default_io())
+        except onboarding.SetupCancelled:
+            typer.echo("\nsetup cancelled; nothing was saved.", err=True)
+            raise typer.Exit(code=1)
+        except (ProfileNotFoundError, ValueError, RuntimeError) as exc2:
+            typer.echo(f"setup failed: {exc2}", err=True)
+            raise typer.Exit(code=1)
+        resolved = _resolve_or_exit(home, *args)
+    except (ProfileNotFoundError, ValueError, RuntimeError) as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=1)
+    if onboarding.interactive():
+        try:
+            resolved = onboarding.ensure_key(resolved, home, onboarding.default_io())
+        except onboarding.SetupCancelled:
+            typer.echo("\ncancelled.", err=True)
+            raise typer.Exit(code=1)
+    return resolved
+
+
 def _build_openhands_agent(resolved: profiles_mod.ResolvedModel) -> Any:
     """Build a real OpenHands ``Agent`` (LLM + terminal/file-editor tools)
     from an already-resolved model/profile. Raises ``typer.Exit`` with a
@@ -1184,7 +1230,7 @@ def chat(
     os.environ.setdefault("LOG_LEVEL", "WARNING")
 
     home = napmem_home()
-    resolved = _resolve_or_exit(
+    resolved = _resolve_for_chat(
         home, profile_name, model, provider, api_key, ollama_base_url, system_prompt, system_prompt_file
     )
     agent = _build_openhands_agent(resolved)

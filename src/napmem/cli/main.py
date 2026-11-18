@@ -68,6 +68,7 @@ from napmem.session_registry import (
 )
 from napmem.store.segment_store import recover_orphaned_segments
 
+from napmem.cli import chat_input, chat_signals_cmd  # noqa: E402
 from napmem.cli.datasets import data_app, datasets_app  # noqa: E402
 from napmem.cli.memory import memory_app  # noqa: E402
 from napmem.cli.models import models_app, train_app  # noqa: E402
@@ -1028,16 +1029,7 @@ def demo_openhands(
 # --------------------------------------------------------------------------
 
 
-_CHAT_HELP_TEXT = """\
-/profile <name>  switch the active model/provider mid-session
-/profiles        list saved profiles
-/mcp             list registered MCP servers (and whether each is enabled)
-/workspaces      list every workspace chat sessions have run in
-/archive         park this session so auto-resume stops offering it (undo: napmem sessions archive <id> --unarchive)
-!<command>       run <command> in the session workspace on the host (e.g. !ls)
-/help            show this text
-exit | quit      end the session (Ctrl-D/Ctrl-C also work)\
-"""
+_CHAT_HELP_TEXT = chat_input.help_text()
 
 
 def _run_host_command(command: str, cwd: Path) -> None:
@@ -1291,9 +1283,10 @@ def chat(
                 home=home,
             )
         conversation = session.conversation
+        read_line = chat_input.make_reader(lambda: [row["name"] for row in profiles_mod.list_profiles(home)])
         while True:
             try:
-                line = input("> ")
+                line = read_line("> ")
             except (EOFError, KeyboardInterrupt):
                 typer.echo("\nending session.")
                 break
@@ -1342,6 +1335,9 @@ def chat(
                     "auto-resume will start fresh here next time "
                     "(undo: `napmem sessions archive <id> --unarchive`)"
                 )
+                continue
+            if stripped.split(" ", 1)[0] in chat_input.SIGNAL_COMMANDS:
+                chat_signals_cmd.handle(stripped, home, session.session_id, incognito, read_line)
                 continue
             if stripped.startswith("!"):
                 _run_host_command(stripped[1:].lstrip(), cwd=workdir)

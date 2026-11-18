@@ -306,6 +306,11 @@ class TerminalEchoCallback:
     def _handle_ActionEvent(self, event: Any) -> None:
         tool_name = getattr(event, "tool_name", None)
         action = _model_dump(getattr(event, "action", None)) or {}
+        # OpenHands delivers the agent's final answer as a `finish` tool call. Show it as the
+        # assistant's reply; printing only "[tool] finish" hid every answer from the terminal.
+        if tool_name == "finish" and isinstance(action.get("message"), str) and action["message"].strip():
+            print(f"\nassistant: {action['message'].strip()}\n")
+            return
         detail = action.get("path") or action.get("command") or ""
         print(f"  [tool] {tool_name} {detail}".rstrip())
 

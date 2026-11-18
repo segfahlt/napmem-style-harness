@@ -216,7 +216,8 @@ def test_terminal_echo_prints_assistant_message_and_skips_user(fixtures_dir: Pat
     message_events = [e for e in events if type(e).__name__ == "MessageEvent"]
     assert len(message_events) == 1
     assert getattr(message_events[0], "source", None) == "user"
-    assert "assistant:" not in out
+    assert "assistant: PONG" in out        # the agent's answer arrives as a `finish` call and must be SHOWN
+    assert "user:" not in out and "ping" not in out.lower().replace("pong", "")
 
 
 class _FakeContent:
@@ -270,8 +271,9 @@ def test_terminal_echo_prints_tool_invocation(fixtures_dir: Path, capsys):
     out = capsys.readouterr().out
     action_events = [e for e in events if type(e).__name__ == "ActionEvent"]
     assert len(action_events) == 1
-    tool_name = getattr(action_events[0], "tool_name", None)
-    assert f"[tool] {tool_name}" in out
+    assert getattr(action_events[0], "tool_name", None) == "finish"
+    # A finish call is shown as the assistant's reply, not as a bare "[tool] finish" line that hides the answer.
+    assert "[tool] finish" not in out and "assistant: PONG" in out
 
 
 class _FakeErrorObservationEventImpl:
@@ -640,3 +642,113 @@ def test_set_model_changes_attribution_of_later_events(napmem_home: Path, record
         ("model-a", "prov-a", "a"),
         ("model-b", "prov-b", "b"),
     ]
+
+
+# --------------------------------------------------------------------------
+# In-chat feedback shortcuts (/good, /rate, /correct, /accept, ...) with REAL capture
+# --------------------------------------------------------------------------
+
+
+def _drive_chat_with_capture(napmem_home: Path, monkeypatch, scripted_inputs: list[str], seed) -> object:
+    """Like _drive_chat_loop but NOT incognito: ``seed(recorder)`` pre-records what the agent 'did'."""
+    import builtins
+
+    fake = iter(scripted_inputs)
+    monkeypatch.setattr(builtins, "input", lambda prompt="": next(fake))
+
+    class FakeSessionContext:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            recorder = EventRecorder(source_harness="openhands", session_id="chat-loop-session", home=napmem_home)
+            seed(recorder)
+            recorder.close()
+
+            class _S:
+                session_id = "chat-loop-session"
+                conversation = _FakeConversation()
+                callback = None
+
+            return _S()
+
+        def __exit__(self, *exc):
+            return False
+
+    monkeypatch.setattr("napmem.cli.main._build_openhands_agent", lambda resolved: object())
+    monkeypatch.setattr("napmem.adapters.openhands.captured_conversation", FakeSessionContext)
+    monkeypatch.setattr("napmem.cli.main.assemble_episode_from_session", lambda *a, **k: (_ for _ in ()).throw(ValueError("boom")))
+    return runner.invoke(cli_main.app, ["chat", "--no-extract", "--model", "deepseek/deepseek-chat"])
+
+
+def _seed_answer_and_patch(rec: EventRecorder) -> None:
+    import json
+
+    rec.record(EventType.MESSAGE_USER, payload={"text": "fix it"})
+    rec.record(EventType.PATCH_PROPOSED, payload={"tool_name": "file_editor", "command": "str_replace", "path": "util.py"},
+               large_payload=json.dumps({"path": "util.py"}), large_payload_content_type="application/json")
+    rec.record(EventType.TOOL_INVOKED, payload={"tool_name": "finish", "tool_call_id": "c1"},
+               large_payload=json.dumps({"message": "done: fixed util.py", "kind": "FinishAction"}), large_payload_content_type="application/json")
+
+
+def _signal_events(home: Path):
+    from napmem.query import iter_all_events
+
+    kinds = {EventType.USER_RATING, EventType.USER_CORRECTION, EventType.PATCH_ACCEPTED, EventType.PATCH_REJECTED, EventType.PATCH_EDITED}
+    return [e for e in iter_all_events(home) if e.event_type in kinds]
+
+
+def test_chat_feedback_shortcuts_record_real_annotations(napmem_home: Path, monkeypatch) -> None:
+    res = _drive_chat_with_capture(
+        napmem_home, monkeypatch,
+        ["/good", "/rate 2 too slow", "/accept", "/reject", "/correct the answer I wanted", "/signals", "exit"],
+        _seed_answer_and_patch,
+    )
+    assert res.exit_code == 0, res.output
+    events = _signal_events(napmem_home)
+    got = sorted(e.event_type.value for e in events)
+    assert got == ["patch.accepted", "patch.rejected", "user.correction", "user.rating", "user.rating"]
+    ratings = sorted(e.payload["score"] for e in events if e.event_type == EventType.USER_RATING)
+    assert ratings == [2, 5]
+    assert "rated the last answer 5/5" in res.output and "conflicting ratings" in res.output
+    assert "accepted the last proposed change to util.py" in res.output
+    assert "rated good 1, bad 1" in res.output and "corrected 1" in res.output
+    assert "/good" not in res.output.replace("/good,", "")          # handled locally, never sent to the agent
+
+
+def test_chat_multiline_correction_and_edit(napmem_home: Path, monkeypatch) -> None:
+    res = _drive_chat_with_capture(
+        napmem_home, monkeypatch,
+        ["/correct", "line one of the fix", "line two", ".", "/edit", "my edited patch", ".", "/edit", ".", "exit"],
+        _seed_answer_and_patch,
+    )
+    assert res.exit_code == 0, res.output
+    from napmem.artifacts.store import ArtifactStore
+    from napmem.config import artifacts_root
+
+    store = ArtifactStore(artifacts_root(napmem_home))
+    by_type = {e.event_type: store.get(e.artifact_ref.sha256).decode() for e in _signal_events(napmem_home)}
+    assert by_type[EventType.USER_CORRECTION] == "line one of the fix\nline two"
+    assert by_type[EventType.PATCH_EDITED] == "my edited patch"
+    assert "cancelled: no text given" in res.output                 # an empty block cancels
+
+
+def test_chat_feedback_edge_cases(napmem_home: Path, monkeypatch) -> None:
+    res = _drive_chat_with_capture(napmem_home, monkeypatch, ["/rate", "/rate banana", "/rate 9", "/good", "/accept", "/signals", "exit"], lambda rec: None)
+    assert res.exit_code == 0, res.output
+    assert "usage: /rate <1-5>" in res.output and "a rating is a whole number 1-5" in res.output
+    assert "reply first" in res.output and "no file change has been proposed" in res.output
+    assert "nothing yet" in res.output and _signal_events(napmem_home) == []
+
+
+def test_chat_feedback_is_refused_in_incognito(napmem_home: Path, monkeypatch) -> None:
+    res = _drive_chat_loop(napmem_home, monkeypatch, ["/good", "/correct", "/signals", "exit"])
+    assert res.exit_code == 0, res.output
+    assert res.output.count("incognito session: nothing is recorded") == 3
+    assert not (napmem_home / "events").exists() or _signal_events(napmem_home) == []
+
+
+def test_chat_help_lists_the_new_commands(napmem_home: Path, monkeypatch) -> None:
+    res = _drive_chat_loop(napmem_home, monkeypatch, ["/help", "exit"])
+    for cmd in ("/rate", "/good", "/bad", "/correct", "/accept", "/reject", "/edit", "/signals", "/profile", "/archive", "!<command>"):
+        assert cmd in res.output

@@ -80,6 +80,13 @@ class Builder:
         et = EventType.MESSAGE_USER if role == "user" else EventType.MESSAGE_ASSISTANT
         return self.ev(et, session, {"text": text}, **kw)
 
+    def finish(self, text: str, session: str = "S1", **kw) -> EventEnvelope:
+        """An OpenHands final answer: a `finish` tool call whose artifact is {"message": ..., "kind": "FinishAction"}."""
+        import json
+
+        art = self.artifact(json.dumps({"message": text, "kind": "FinishAction"}), "application/json")
+        return self.ev(EventType.TOOL_INVOKED, session, {"tool_name": "finish", "tool_call_id": f"call-{self.seq + 1}"}, artifact=art, **kw)
+
     def model(self, provider: str = "deepseek", model: str = "chat", session: str = "S1", **kw) -> EventEnvelope:
         return self.ev(EventType.MODEL_REQUEST_METADATA, session, {"provider": provider, "model": model}, **kw)
 

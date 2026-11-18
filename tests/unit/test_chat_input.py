@@ -1,0 +1,108 @@
+from __future__ import annotations
+
+import pytest
+
+from napmem.cli import chat_input as CI
+
+
+def names(text, profiles=lambda: []):
+    return [c.text for c in CI.completions(text, profiles)]
+
+
+def test_typing_a_slash_lists_every_command_with_descriptions():
+    all_ = CI.completions("/")
+    assert [c.text for c in all_] == [c.name for c in CI.CHAT_COMMANDS]
+    assert all(c.meta and c.start_position == -1 for c in all_)
+    assert any("rate the last answer" in c.meta for c in all_ if c.text == "/rate")
+
+
+def test_prefixes_narrow_the_list_and_plain_text_gets_no_completions():
+    assert names("/pro") == ["/profile", "/profiles"] and names("/r") == ["/rate", "/reject"]
+    assert names("/zzz") == [] and names("hello") == [] and names("") == [] and names("!ls") == []
+    c = CI.completions("/co")[0]
+    assert c.text == "/correct" and c.start_position == -3                       # replaces what was typed
+
+
+def test_arguments_complete_for_profile_and_rate():
+    profiles = lambda: ["fast", "deep", "fallback"]                               # noqa: E731
+    assert names("/profile ", profiles) == ["fast", "deep", "fallback"]
+    assert names("/profile f", profiles) == ["fast", "fallback"] and CI.completions("/profile f", profiles)[0].start_position == -1
+    assert names("/rate ") == ["1", "2", "3", "4", "5"] and names("/rate 4") == ["4"]
+    assert names("/good ") == [] and names("/rate 4 a note ") == []
+
+
+def test_every_command_is_in_the_help_text_and_unique():
+    text = CI.help_text()
+    assert all(c.name in text for c in CI.CHAT_COMMANDS)
+    assert len({c.name for c in CI.CHAT_COMMANDS}) == len(CI.CHAT_COMMANDS)
+    assert "!<command>" in text and "exit | quit" in text
+    assert CI.SIGNAL_COMMANDS <= {c.name for c in CI.CHAT_COMMANDS}
+
+
+def test_reader_is_plain_input_when_not_interactive(monkeypatch):
+    import builtins
+
+    monkeypatch.setattr(builtins, "input", lambda prompt="": f"typed:{prompt}")
+    read = CI.make_reader()                      # pytest's stdin/stdout are not TTYs
+    assert read("> ") == "typed:> " and read("... ", complete=False) == "typed:... "
+
+
+def test_the_prompt_toolkit_completer_wiring(monkeypatch):
+    """With a TTY, the completer yields prompt_toolkit Completions built from the pure function."""
+    pt = pytest.importorskip("prompt_toolkit")
+    from prompt_toolkit.document import Document
+
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True, raising=False)
+    monkeypatch.setattr("sys.stdout.isatty", lambda: True, raising=False)
+    captured = {}
+
+    class FakeSession:
+        def __init__(self, completer=None, complete_while_typing=None, history=None):
+            captured.update(completer=completer, cwt=complete_while_typing, history=history)
+
+        def prompt(self, text):
+            return "from-session"
+
+    monkeypatch.setattr("prompt_toolkit.PromptSession", FakeSession)
+    read = CI.make_reader(lambda: ["alpha"])
+    assert read("> ") == "from-session" and captured["cwt"] is True
+    from prompt_toolkit.history import InMemoryHistory
+
+    assert isinstance(captured["history"], InMemoryHistory)                       # never a file
+    comps = list(captured["completer"].get_completions(Document("/ra"), None))
+    assert [c.text for c in comps] == ["/rate"] and comps[0].start_position == -3
+    assert [c.text for c in captured["completer"].get_completions(Document("/profile a"), None)] == ["alpha"]
+
+
+def test_a_terminal_prompt_toolkit_cannot_drive_degrades_to_plain_input(monkeypatch):
+    pytest.importorskip("prompt_toolkit")
+    import builtins
+
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True, raising=False)
+    monkeypatch.setattr("sys.stdout.isatty", lambda: True, raising=False)
+
+    class Broken:
+        def __init__(self, **kw):
+            raise RuntimeError("Found a non-Windows-console terminal")
+
+    monkeypatch.setattr("prompt_toolkit.PromptSession", Broken)
+    monkeypatch.setattr(builtins, "input", lambda prompt="": "plain")
+    read = CI.make_reader()
+    assert read("> ") == "plain" and read("> ") == "plain"                         # and it stays plain
+
+
+def test_ctrl_d_and_ctrl_c_still_propagate(monkeypatch):
+    pytest.importorskip("prompt_toolkit")
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True, raising=False)
+    monkeypatch.setattr("sys.stdout.isatty", lambda: True, raising=False)
+
+    class Quitting:
+        def __init__(self, **kw):
+            pass
+
+        def prompt(self, text):
+            raise EOFError
+
+    monkeypatch.setattr("prompt_toolkit.PromptSession", Quitting)
+    with pytest.raises(EOFError):
+        CI.make_reader()("> ")

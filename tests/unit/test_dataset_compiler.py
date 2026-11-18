@@ -441,3 +441,46 @@ def test_builders_themselves_never_emit_unlabeled_examples(napmem_home: Path):
     ctx = BuildContext(napmem_home, corpus, build_sessions(corpus), POL)
     for name, builder in BUILDERS.items():
         assert builder(ctx) == [], name
+
+
+# ── OpenHands answers arrive as `finish` tool calls, not message.assistant ──
+
+
+def test_finish_answers_are_the_assistants_responses_for_sft_context_and_preference(napmem_home: Path):
+    """Regression: real OpenHands sessions have no message.assistant for the final answer, so no example was ever
+    built and earlier answers vanished from conversation context."""
+    b = Builder(napmem_home)
+    b.model()
+    b.msg("user", "how do I reverse a list?")
+    first = b.finish("use list.reverse() or reversed()")
+    b.msg("user", "and sort descending?")
+    second = b.finish("sorted(xs, reverse=True)")
+    b.rate(second, 5)
+    b.msg("user", "what about stability?")
+    third = b.finish("sorted() is stable")
+    b.correct(third, "Python's sort is guaranteed stable (see the docs)")
+    b.rate(first, 3)                                    # middling: no example for the first answer
+    b.flush()
+    res = build(napmem_home, products=("sft", "preference"))
+    sft = {e.content["target"]["kind"]: e for e in by_product(res, "sft")}
+    assert set(sft) == {"accepted", "corrected"}
+    accepted = sft["accepted"]
+    assert accepted.content["target"]["content"] == "sorted(xs, reverse=True)"
+    roles = [(m["role"], m["content"]) for m in accepted.content["messages"]]
+    assert roles == [("user", "how do I reverse a list?"), ("assistant", "use list.reverse() or reversed()"), ("user", "and sort descending?")]
+    assert {"event_id": second.event_id, "provider": "deepseek", "model": "chat"} in [dict(m) for m in accepted.model_outputs]
+    pref = by_product(res, "preference")
+    assert len(pref) == 1 and pref[0].content["rejected"] == "sorted() is stable" and pref[0].content["chosen"].startswith("Python's sort")
+
+
+def test_a_finish_without_a_message_is_not_an_answer(napmem_home: Path):
+    b = Builder(napmem_home)
+    b.model()
+    b.msg("user", "q")
+    art = b.artifact('{"kind": "FinishAction"}', "application/json")
+    empty = b.ev(EventType.TOOL_INVOKED, "S1", {"tool_name": "finish"}, artifact=art)
+    other = b.ev(EventType.TOOL_INVOKED, "S1", {"tool_name": "terminal"}, artifact=b.artifact('{"command":"ls"}', "application/json"))
+    b.rate(empty, 5)
+    b.rate(other, 5)
+    b.flush()
+    assert by_product(build(napmem_home, products=("sft",)), "sft") == []

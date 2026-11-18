@@ -31,6 +31,7 @@ from napmem.datasets.loader import Corpus
 from napmem.datasets.policy import DatasetPolicy
 from napmem.datasets.sessions import Session, turns
 from napmem.events.envelope import EventEnvelope, EventType
+from napmem.responses import finish_message, is_assistant_response, is_finish_response
 
 PRODUCTS = ("sft", "preference", "verifiable", "decision", "trajectory")
 _CHECK_CATEGORIES = {"test", "build", "lint"}
@@ -87,6 +88,8 @@ class BuildContext:
             return None  # not stored locally / corrupt: the example simply cannot be built
 
     def message_text(self, event: EventEnvelope) -> Optional[str]:
+        if is_finish_response(event):  # the final answer lives inside the finish action's JSON artifact
+            return finish_message(self.artifact_text(event)) or None
         text = self.artifact_text(event)
         if text is None and isinstance(event.payload.get("text"), str):
             text = event.payload["text"]
@@ -113,7 +116,7 @@ class BuildContext:
         picked: list[tuple[EventEnvelope, str, str]] = []
         used = 0
         for e in reversed(session.events[:upto]):
-            if e.event_type not in (EventType.MESSAGE_USER, EventType.MESSAGE_ASSISTANT):
+            if e.event_type != EventType.MESSAGE_USER and not is_assistant_response(e):
                 continue
             text = self.message_text(e)
             if text is None:
@@ -142,7 +145,7 @@ def build_sft(ctx: BuildContext) -> list[RawExample]:
     pol = ctx.policy
     for session in ctx.sessions.values():
         for i, a in enumerate(session.events):
-            if a.event_type != EventType.MESSAGE_ASSISTANT:
+            if not is_assistant_response(a):
                 continue
             text = ctx.message_text(a)
             if text is None:
@@ -180,7 +183,7 @@ def build_preference(ctx: BuildContext) -> list[RawExample]:
     for session in ctx.sessions.values():
         events = session.events
         for i, e in enumerate(events):
-            if e.event_type == EventType.MESSAGE_ASSISTANT:
+            if is_assistant_response(e):
                 rejected = ctx.message_text(e)
                 msgs, csrc, cout = ctx.context(session, i)
                 for corr in ctx.annotations(e.event_id, EventType.USER_CORRECTION):
@@ -345,7 +348,7 @@ def build_trajectory(ctx: BuildContext) -> list[RawExample]:
                 sources.update(e.event_id for e in checks)
             rated: list[tuple[EventEnvelope, int]] = []
             for e in body:
-                if e.event_type == EventType.MESSAGE_ASSISTANT:
+                if is_assistant_response(e):
                     for r in ctx.annotations(e.event_id, EventType.USER_RATING):
                         if (s := _score(r)) is not None:
                             rated.append((r, s))

@@ -60,7 +60,8 @@ def test_the_prompt_toolkit_completer_wiring(monkeypatch):
         def __init__(self, completer=None, complete_while_typing=None, history=None):
             captured.update(completer=completer, cwt=complete_while_typing, history=history)
 
-        def prompt(self, text):
+        def prompt(self, text, refresh_interval=None):
+            captured["refresh"] = refresh_interval
             return "from-session"
 
     monkeypatch.setattr("prompt_toolkit.PromptSession", FakeSession)
@@ -100,7 +101,7 @@ def test_ctrl_d_and_ctrl_c_still_propagate(monkeypatch):
         def __init__(self, **kw):
             pass
 
-        def prompt(self, text):
+        def prompt(self, text, refresh_interval=None):
             raise EOFError
 
     monkeypatch.setattr("prompt_toolkit.PromptSession", Quitting)
@@ -115,3 +116,53 @@ def test_model_command_completes_provider_names_with_their_status():
     assert [c.text for c in CI.completions("/model o", providers=providers)] == ["openai", "ollama"]
     assert CI.completions("/model o", providers=providers)[0].start_position == -1
     assert "/model" in [c.text for c in CI.completions("/mo")] and CI.completions("/model x y", providers=providers) == []
+
+
+# ── timestamped prompt ──────────────────────────────────────────────────────
+
+
+def test_stamped_prompt_is_local_time_in_the_requested_format():
+    import re
+    from datetime import datetime
+
+    p = CI.stamped_prompt(now=lambda: datetime(2026, 11, 18, 9, 5, 3))
+    assert p() == "2026-11-18 09:05:03 > "                                       # zero padded, date then time
+    assert re.fullmatch(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d > ", CI.stamped_prompt()())
+    ticks = iter([datetime(2026, 1, 2, 3, 4, 5), datetime(2026, 1, 2, 3, 4, 6)])
+    q = CI.stamped_prompt(now=lambda: next(ticks))
+    assert (q(), q()) == ("2026-01-02 03:04:05 > ", "2026-01-02 03:04:06 > ")    # re-evaluated every call, not frozen
+
+
+def test_plain_reader_shows_the_time_the_prompt_appeared(monkeypatch):
+    import builtins
+    from datetime import datetime
+
+    seen = []
+    monkeypatch.setattr(builtins, "input", lambda prompt="": seen.append(prompt) or "x")
+    read = CI.make_reader()
+    read(CI.stamped_prompt(now=lambda: datetime(2026, 11, 18, 14, 52, 3)))
+    read("... ", complete=False)                                                 # plain string prompts still work
+    assert seen == ["2026-11-18 14:52:03 > ", "... "]
+
+
+def test_terminal_reader_redraws_a_callable_prompt_every_second_but_not_a_plain_one(monkeypatch):
+    pytest.importorskip("prompt_toolkit")
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True, raising=False)
+    monkeypatch.setattr("sys.stdout.isatty", lambda: True, raising=False)
+    seen = []
+
+    class FakeSession:
+        def __init__(self, **kw):
+            pass
+
+        def prompt(self, text, refresh_interval=None):
+            seen.append((text, refresh_interval))
+            return "ok"
+
+    monkeypatch.setattr("prompt_toolkit.PromptSession", FakeSession)
+    read = CI.make_reader()
+    stamp = CI.stamped_prompt()
+    read(stamp)
+    read("> ")
+    assert seen[0] == (stamp, 1.0) and callable(seen[0][0])                      # the live clock
+    assert seen[1] == ("> ", None)

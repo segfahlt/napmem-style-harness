@@ -1358,13 +1358,14 @@ def chat(
             prompt_note = "  [custom system prompt]" if new_resolved.system_prompt else ""
             typer.echo(f"switched to '{new_resolved.profile_name}' ({new_resolved.model}){prompt_note}")
 
+        prompt = chat_input.stamped_prompt()
         read_line = chat_input.make_reader(
             lambda: [row["name"] for row in profiles_mod.list_profiles(home)],
             lambda: onboarding.provider_hints(home),
         )
         while True:
             try:
-                line = read_line("> ")
+                line = read_line(prompt)
             except (EOFError, KeyboardInterrupt):
                 typer.echo("\nending session.")
                 break

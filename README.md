@@ -75,12 +75,15 @@ uv run napmem chat
 
 ```
 workspace=/home/you/napmem  model=deepseek/deepseek-chat  (type 'exit'/Ctrl-D to end, '/help' for in-session commands)
-> ...have your conversation...
-> exit
+2026-11-18 14:52:03 > ...have your conversation...
+2026-11-18 14:53:10 > exit
 done. workspace=/home/you/napmem
 assembled episode 01H... from 8 event(s)
 extracted 3 node(s), 2 relationship(s)
 ```
+
+The prompt starts with the local date and time (`yyyy-mm-dd hh:mm:ss`); in a terminal it
+ticks every second, so the line left in your scrollback shows when you pressed Enter.
 
 In-session commands let you inspect things without leaving the session:
 

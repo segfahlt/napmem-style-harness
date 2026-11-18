@@ -76,6 +76,26 @@ def build_server(home: Optional[Path] = None):
         """Walk typed edges (corrects, supersedes, contradicts, ...) from a record or event id. direction: out, in or both."""
         return T.follow_relations(record_id, depth, direction, home=root)
 
+    @server.tool()
+    def list_memory_records(scope: Optional[str] = None, record_type: Optional[str] = None, limit: int = T.DEFAULT_LIMIT) -> dict[str, Any]:
+        """Current atomic memory records (facts, preferences, instructions, constraints, ...). scope: 'user', 'repo:<owner>/<repo>' or 'project:<name>'."""
+        return T.list_memory_records(scope, record_type, limit, home=root)
+
+    @server.tool()
+    def get_profile(scope: str) -> dict[str, Any]:
+        """A scope's compact profile (current facts, preferences, instructions, constraints) with evidence ids and unresolved contradictions."""
+        return T.get_profile(scope, home=root)
+
+    @server.tool()
+    def list_topics() -> dict[str, Any]:
+        """Topics: long-running subjects that span sessions, with how many current records each has."""
+        return T.list_topics(home=root)
+
+    @server.tool()
+    def read_topic(topic: str) -> dict[str, Any]:
+        """A topic's timeline including superseded history, so you can see how the subject changed."""
+        return T.read_topic(topic, home=root)
+
     return server
 
 

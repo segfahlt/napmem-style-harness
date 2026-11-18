@@ -13,6 +13,10 @@ list from AGENTS.md ("small and read-only"):
 ``list_episodes``        recent episodes (the closest thing to a topic track)
 ``read_episode``         an episode with its nodes and relationships
 ``follow_relations``     walk typed edges (corrects, supersedes, ...) from a record
+``list_memory_records``  current atomic memory records (facts, preferences, ...), by scope/type
+``get_profile``          a scope's compact, source-linked profile (computed, nothing written)
+``list_topics``          topics (long-running subjects) with how many current records each has
+``read_topic``           a topic's timeline, history included
 =======================  =====================================================
 
 Safety properties:
@@ -41,6 +45,7 @@ from napmem.artifacts.render import is_textual, normalize_content_type, render_a
 from napmem.artifacts.store import ArtifactStore
 from napmem.config import artifacts_root, napmem_home
 from napmem.events.scrubber import scrub_value
+from napmem.memory import records as mem
 from napmem.memory.index import MemoryIndex, blocked_clause
 
 MAX_LIMIT = 50
@@ -343,7 +348,62 @@ def follow_relations(
     )
 
 
+def list_memory_records(
+    scope: Optional[str] = None,
+    record_type: Optional[str] = None,
+    limit: int = DEFAULT_LIMIT,
+    include_sensitive: bool = False,
+    home: Optional[Path] = None,
+) -> dict[str, Any]:
+    """Current atomic memory records (nothing supersedes them), with provenance and statement kind."""
+    home = home or napmem_home()
+    try:
+        if scope is not None:
+            mem.check_scope(scope)
+        if record_type is not None and record_type not in mem.RECORD_TYPES:
+            return {"error": f"record_type must be one of {', '.join(mem.RECORD_TYPES)}"}
+    except mem.MemoryRecordError as exc:
+        return {"error": str(exc)}
+    recs = [r for r in mem.current_records(home, scope=scope, record_type=record_type)
+            if include_sensitive or r.classification not in ("sensitive", "excluded")]
+    shown = [{"derived_id": r.derived_id, "type": r.record_type, "scope": r.scope, "text": r.text, "statement": r.statement,
+              "key": r.key, "topic": r.topic, "valid_from": r.valid_from, "valid_until": r.valid_until,
+              "evidence": list(r.source_event_ids), "derivation_method": r.derivation_method} for r in recs[: _limit(limit)]]
+    return _safe({"count": len(shown), "total": len(recs), "records": shown}, home)
+
+
+def get_profile(scope: str, include_sensitive: bool = False, home: Optional[Path] = None) -> dict[str, Any]:
+    """A scope's profile: its current facts/preferences/instructions/constraints/goals/decisions with
+    evidence ids, plus any unresolved contradictions. Computed on demand; writes nothing."""
+    home = home or napmem_home()
+    try:
+        content, _ = mem.profile_content(home, scope, include_sensitive=include_sensitive)
+    except mem.MemoryRecordError as exc:
+        return {"error": str(exc)}
+    return _safe({"profile": content}, home)
+
+
+def list_topics(include_sensitive: bool = False, home: Optional[Path] = None) -> dict[str, Any]:
+    """Topics (long-running subjects spanning sessions) with the number of current records in each."""
+    home = home or napmem_home()
+    names = mem.list_topic_names(home, include_sensitive=include_sensitive)
+    return _safe({"count": len(names), "topics": [{"topic": t, "current_records": n} for t, n in names.items()]}, home)
+
+
+def read_topic(topic: str, include_sensitive: bool = False, home: Optional[Path] = None) -> dict[str, Any]:
+    """A topic's timeline, history included (superseded steps are marked ``current: false``)."""
+    home = home or napmem_home()
+    try:
+        content = mem.topic_content(home, topic, include_sensitive=include_sensitive)
+    except mem.MemoryRecordError as exc:
+        return {"error": str(exc)}
+    if content is None:
+        return {"error": f"no records tagged with topic {topic!r}"}
+    return _safe({"track": content}, home)
+
+
 TOOL_FUNCTIONS = {
     f.__name__: f
-    for f in (search_evidence, get_evidence, search_records, get_records, list_episodes, read_episode, follow_relations)
+    for f in (search_evidence, get_evidence, search_records, get_records, list_episodes, read_episode, follow_relations,
+              list_memory_records, get_profile, list_topics, read_topic)
 }

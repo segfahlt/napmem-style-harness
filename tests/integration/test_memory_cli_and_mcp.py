@@ -59,7 +59,11 @@ def test_mcp_server_lists_exactly_the_read_only_tools_without_sensitive_switch(n
     server = build_server(napmem_home)
     tools = asyncio.run(server.list_tools())
     names = {t.name for t in tools}
-    assert names == {"search_evidence", "get_evidence", "search_records", "get_records", "list_episodes", "read_episode", "follow_relations"}
+    assert names == {
+        "search_evidence", "get_evidence", "search_records", "get_records", "list_episodes", "read_episode", "follow_relations",
+        "list_memory_records", "get_profile", "list_topics", "read_topic",
+    }
+    assert "report_memory_problem" not in names and "remember" not in names     # the server never writes
     for t in tools:
         assert "include_sensitive" not in json.dumps(t.inputSchema) and "home" not in t.inputSchema.get("properties", {})
 

@@ -105,25 +105,28 @@ def _write(
 
     with device_lock(device_dir):
         store = SegmentStore(root, device_id)
-        seq = sequence.next()
-        record = DerivedRecord.create(
-            derived_id=derived_id,
-            derived_type=derived_type,
-            device_id=device_id,
-            episode_id=episode_id,
-            seq=seq,
-            source_harness=SOURCE_HARNESS,
-            source_event_ids=source_event_ids,
-            source_derived_ids=source_derived_ids,
-            derivation_method=derivation_method,
-            derivation_version=derivation_version,
-            derivation_tool=derivation_tool,
-            content=scrubbed_content,
-            classification=classification,
-            training_eligible=training_eligible,
-            supersedes=supersedes,
-        )
-        store.append(record)
+        try:
+            seq = sequence.next()
+            record = DerivedRecord.create(
+                derived_id=derived_id,
+                derived_type=derived_type,
+                device_id=device_id,
+                episode_id=episode_id,
+                seq=seq,
+                source_harness=SOURCE_HARNESS,
+                source_event_ids=source_event_ids,
+                source_derived_ids=source_derived_ids,
+                derivation_method=derivation_method,
+                derivation_version=derivation_version,
+                derivation_tool=derivation_tool,
+                content=scrubbed_content,
+                classification=classification,
+                training_eligible=training_eligible,
+                supersedes=supersedes,
+            )
+            store.append(record)
+        finally:
+            store.close()  # release the liveness lock now, not whenever the GC runs
 
     return record
 
@@ -180,6 +183,7 @@ def record_node(
     classification: Optional[DataClassification] = None,
     training_eligible: Optional[TrainingEligibility] = None,
     device_id: Optional[str] = None,
+    supersedes: Optional[str] = None,
 ) -> DerivedRecord:
     """Record one structured element: an objective, constraint, observation,
     alternative, decision, action reference, or outcome (any open-vocabulary
@@ -205,7 +209,7 @@ def record_node(
         content=full_content,
         classification=classification,
         training_eligible=training_eligible,
-        supersedes=None,
+        supersedes=supersedes,
         device_id=device_id,
     )
 

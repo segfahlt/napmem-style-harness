@@ -59,10 +59,12 @@ evaluation data, assigned once and recorded in a hash-chained ledger; evaluation
 examples are written to `eval/` and are excluded from `train/`, including copies of
 their content (`docs/dataset-contract.md`). `napmem datasets audit` proves no overlap.
 This is the data side of the AGENTS.md "permanent and project-specific held-out
-evaluations"; the evaluation *tasks* and a promotion registry are not built.
+evaluations". The promotion registry and gates now exist (`docs/training.md`): they record
+evaluations, refuse contaminated ones, and require beating every baseline plus regression/safety
+checks and shadow runs; the evaluation *tasks* themselves still have to be written against `eval/`.
 
 ## Not built
 
-Held-out task suites, regression/safety/cost suites and a promotion registry for
-trained models (AGENTS.md Phases 4-5) do not exist. The two evals above are the
-only gates; nothing is trained yet, so nothing else needs gating.
+Held-out task suites and regression/safety/cost suites (AGENTS.md Phases 4-5) do not exist as
+runnable evaluations; the promotion registry that would consume their results does (`docs/training.md`).
+The two evals above are the only ones that run today; nothing is trained yet.

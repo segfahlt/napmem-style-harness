@@ -70,6 +70,7 @@ from napmem.store.segment_store import recover_orphaned_segments
 
 from napmem.cli.datasets import data_app, datasets_app  # noqa: E402
 from napmem.cli.memory import memory_app  # noqa: E402
+from napmem.cli.models import models_app, train_app  # noqa: E402
 from napmem.cli.sync import sync_app  # noqa: E402
 
 app = typer.Typer(add_completion=False, no_args_is_help=True)
@@ -100,6 +101,8 @@ app.add_typer(sync_app, name="sync")
 app.add_typer(memory_app, name="memory")
 app.add_typer(data_app, name="data")
 app.add_typer(datasets_app, name="datasets")
+app.add_typer(train_app, name="train")
+app.add_typer(models_app, name="models")
 
 
 # --------------------------------------------------------------------------

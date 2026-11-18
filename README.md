@@ -272,7 +272,8 @@ uv run napmem datasets build --dry-run        # what would be built, and why thi
 uv run napmem datasets audit personal         # independent proof: nothing ineligible/secret/eval in train
 ```
 
-Full contract: `docs/dataset-contract.md`.
+Full contract: `docs/dataset-contract.md`. Training scaffolding (jobs, the model registry, promotion gates;
+**no real trainer yet**) is in `docs/training.md`.
 
 ## Shared memory: search, MCP, and sync
 

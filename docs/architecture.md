@@ -80,6 +80,8 @@ src/napmem/
     products.py              candidate builders (sft, preference, verifiable, decision, trajectory)
     compiler.py              the one central gate; splits.py = permanent hash-chained train/eval ledger
     store.py, audit.py       immutable versioned datasets; verify + independent audit
+  models/                  model registry (hash-chained) + promotion gates (docs/training.md)
+  training/                job spec + preflight, resource guard, resumable runner (no real trainer yet)
   cli/
     profiles.py            named model/provider profiles (LLMProfileStore-backed) -- see docs/episode-architecture.md
     main.py                 `napmem` Typer CLI

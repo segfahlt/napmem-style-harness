@@ -377,4 +377,6 @@ Recorded as ADRs so plan and code agree: `docs/adr/0002-decision-contract.md`
 (decision/memory events and foreign emitters), `docs/adr/0003-shared-memory-sync-and-access.md`
 (object-store sync, the fail-closed upload policy, the read-only access layer, lexical-first
 search, Hindsight dropped), and `docs/memory-model.md` (how the memory model above maps onto
-the implemented episodes/nodes/relationships and what is not built yet).
+the implemented episodes/nodes/relationships and what is not built yet). Phase 3 and the
+training safety scaffolding are in `docs/adr/0004-datasets-memory-records-and-training-scaffolding.md`,
+`docs/dataset-contract.md` and `docs/training.md` (no trainer exists yet).

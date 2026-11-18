@@ -1,0 +1,109 @@
+# Training
+
+> **Status (2026-11-18): the training *pipeline around* a trainer exists; the trainer
+> itself does not.** There is no QLoRA/PEFT code in this repository, nothing has been
+> trained, and nothing here fakes a result. `napmem train run` with the default backend
+> says so and exits. What is built and tested is everything AGENTS.md requires *around*
+> training, so that when a real backend is added, nothing unsafe can happen.
+
+AGENTS.md "Training Strategy": do not train until capture, synchronization, dataset
+validation and a permanent evaluation suite work; start with small specialised models or
+parameter-efficient adapters (memory navigation, context compilation, routing, personal
+evaluation, style); prefer supervised fine-tuning and preference optimisation before RL;
+design first for QLoRA on a 7B-8B open-weight model.
+
+## What exists
+
+| Requirement | Implemented as |
+|---|---|
+| Read only validated, eligible, redacted data | A job names a compiled dataset (`docs/dataset-contract.md`). **Preflight** refuses unless the dataset verifies (hashes intact), is not tainted by a later invalidation, and passes the independent audit; it hands the trainer `train/` files only (an assertion forbids any other path) |
+| Run only when resource thresholds are met | `ResourceGuard.can_start`: free VRAM, current GPU utilisation, whether CPU-only is allowed (via `nvidia-smi`) |
+| Yield or stop when interactive work needs the GPU | `ResourceGuard.should_yield`: a `PAUSE` file (`napmem train pause`) or other processes holding GPU memory. The job checkpoints and stops |
+| Be resumable from checkpoints | `napmem train run SPEC --resume JOB`. Resume refuses a changed configuration and re-runs preflight (a dataset invalidated meanwhile blocks it) |
+| Record code, configuration, base model, dataset manifest, seeds, metrics, hardware | `record.json` per job (code version and git commit, config hash and values, base model, dataset name/version/id/manifest hash, hash of the exact training files, seed, steps, resumes, metrics, hardware, artifact hash), content-hashed |
+| Produce a candidate without replacing the active model | The runner never touches the registry. `napmem train register JOB` creates a **candidate**, which is not active |
+| Never promote because training finished or loss went down | Promotion gates (below) |
+
+### Job spec
+
+```json
+{"name": "nav-v1", "purpose": "memory_navigation", "dataset": "personal",
+ "products": ["trajectory", "sft"], "base_model": "<an open-weight 7B-8B model id>",
+ "method": "qlora", "hyperparams": {"epochs": 2, "lr": 0.0002, "rank": 16},
+ "seed": 1234, "max_steps": 500, "checkpoint_every": 50,
+ "resources": {"min_free_vram_mb": 8000, "max_gpu_util_pct": 30, "yield_if_other_gpu_mb": 1024, "allow_cpu": false}}
+```
+
+`purpose` is one of `memory_navigation`, `context_selection`, `routing`, `evaluator`, `style`.
+
+```bash
+napmem train preflight job.json      # data, hardware and resource checks; starts nothing
+napmem train run job.json            # default backend: honestly says no trainer exists
+napmem train run job.json --backend fake   # pipeline dry run: trains NOTHING (its artifact can never be registered)
+napmem train pause / unpause         # ask jobs to checkpoint and stop / allow them again
+napmem train jobs
+napmem train register <job id>       # completed job -> candidate (never active)
+```
+
+## Promotion (the model registry, `napmem.models`)
+
+An append-only, **hash-chained** ledger (`~/.napmem/models/v1/registry.jsonl`) of candidate
+registrations, evaluations, shadow runs, rejections, promotions and rollbacks. A model becomes
+active for a purpose only through `napmem models promote <id> --confirm`, which **re-checks every
+gate** and then requires a human `--confirm`. There is no automatic promotion path.
+
+| Gate (AGENTS.md "Promotion flow") | Rule |
+|---|---|
+| Held-out evaluation | Required suite kinds (`permanent` always; default also `regression`, `safety`) |
+| No contamination | An evaluation records the example ids it ran on. They must all be in the `eval/` split of the named dataset, and none may be an example the candidate was trained on (in the dataset it was trained on). Contaminated, malformed or tainted-dataset evaluations are **refused at record time** |
+| Beats baselines | On the primary metric, the candidate must beat **every** baseline (the untrained base model, and the active version when one exists) by `min_improvement` (default 0.02). A tie is not a win; lower-is-better metrics are handled |
+| Enough data | At least `min_eval_examples` (default 30) evaluated examples |
+| Regression and safety | Suites with named checks, all passing; a suite with no checks fails |
+| Shadow / canary | At least `min_shadow_sessions` (default 20), at most `max_shadow_problems` (default 0) problems |
+| Cost / latency | Optional `max_latency_p95_ms`, `max_cost_micro_usd` |
+| Manual | `--confirm`; never automatic |
+| Rollback | `napmem models rollback --purpose P --reason ...` restores the previous active version (the registry keeps the stack) |
+
+```bash
+napmem models policy init | show                 # the promotion policy (the permanent suite can never be dropped)
+napmem models eval <id> report.json              # record a held-out evaluation
+napmem models shadow <id> --sessions 30 --problems 0
+napmem models check <id>                         # everything still blocking promotion
+napmem models promote <id> --confirm
+napmem models rollback --purpose memory_navigation --reason "..."
+napmem models list | show <id> | reject <id> --reason ...
+```
+
+Evaluation report (JSON): `suite`, `kind`, `dataset` (`name@version`), `example_ids`, `metrics`,
+`primary_metric`, `higher_is_better`, `baselines` (`{"untrained": {...}, "active": {...}}`), and for
+`regression`/`safety` a list of `checks` (`{"name", "passed"}`); optional `latency_p95_ms`, `cost_micro_usd`.
+
+## What is NOT built (and what it needs)
+
+1. **A trainer backend.** QLoRA/PEFT needs `torch`, `transformers`, `peft`, `trl`, `bitsandbytes`.
+   The slot is `napmem.training.runner.TrainerBackend`; the `qlora` backend deliberately raises. Writing it
+   without a real dataset to run it on would produce code nobody has verified.
+2. **Eligible, labelled data.** Until you mark data eligible, allow a provider, and rate/correct/test
+   enough work, `napmem datasets build` produces nothing to train on.
+3. **Evaluation runners.** The registry *records and gates* evaluations; it does not run a model on held-out
+   tasks. Evaluation suites (memory retrieval, temporal changes, contradictions, injection resistance, ...) are
+   to be written against the `eval/` split and reported in the format above. `napmem eval memory` and
+   `napmem eval decisions` (`docs/evaluation.md`) are the first two.
+4. **Choice of base model**, an open-weight 7B-8B model you are permitted to fine-tune (a license review is yours).
+5. **Phase 5 items**: routing/personal-evaluator models, stronger coding-outcome capture, preference
+   optimisation and narrowly scoped RL. They reuse this same dataset -> job -> candidate -> gates path.
+
+## Hardware note (checked 2026-11-18)
+
+The WSL install this was developed in can see an **NVIDIA RTX 4070** through `nvidia-smi`, with only
+~0.5 GB of VRAM free at the time (something else was using it), so the default 8 GB threshold correctly
+reported "not ready". Check `napmem train preflight` before planning a run; training from WSL2 looks feasible.
+
+## Safety properties (and how they are tested)
+
+`tests/unit/test_models_training.py` (56 tests): every gate in both directions; tamper detection of the registry
+chain; contamination refusal including the realistic case of an identical conversation appearing in a later eval
+split; the trainer only ever receiving `train/` files; pause/resume without repeating steps; resume refusing a
+changed spec or a dataset that has since been invalidated; a forged-but-consistent dataset refused through the audit
+layer; the fake backend's artifact refused by the registry. 22 mutants of the gates, registry and runner were each
+confirmed to fail a test.

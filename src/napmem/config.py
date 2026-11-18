@@ -99,6 +99,16 @@ def datasets_root(home: Path | None = None) -> Path:
     return (home or napmem_home()) / "datasets" / "v1"
 
 
+def models_root(home: Path | None = None) -> Path:
+    """Model registry ledger, promotion policy, and registered candidate metadata."""
+    return (home or napmem_home()) / "models" / "v1"
+
+
+def training_root(home: Path | None = None) -> Path:
+    """Training job directories (spec, state, checkpoints, final record)."""
+    return (home or napmem_home()) / "training" / "v1"
+
+
 def device_file(home: Path | None = None) -> Path:
     return (home or napmem_home()) / "device.json"
 

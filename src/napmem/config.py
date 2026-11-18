@@ -90,6 +90,15 @@ def memory_index_file(home: Path | None = None) -> Path:
     return (home or napmem_home()) / "index" / "v1" / "memory.sqlite"
 
 
+def dataset_policy_file(home: Path | None = None) -> Path:
+    return (home or napmem_home()) / "dataset_policy.json"
+
+
+def datasets_root(home: Path | None = None) -> Path:
+    """Compiled datasets, the permanent split ledger and their audit records."""
+    return (home or napmem_home()) / "datasets" / "v1"
+
+
 def device_file(home: Path | None = None) -> Path:
     return (home or napmem_home()) / "device.json"
 

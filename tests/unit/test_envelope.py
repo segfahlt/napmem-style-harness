@@ -114,6 +114,13 @@ def test_event_type_values_cover_phase1_subset():
         "decision.labeled",
         "memory.recalled",
         "memory.retained",
+        # Additive data-governance annotations (immutable raw events are never
+        # edited, so deleting / invalidating / re-classifying / pinning to the
+        # evaluation set is itself an event). See docs/dataset-contract.md.
+        "data.invalidated",
+        "data.eligibility_set",
+        "data.revoked",
+        "eval.pinned",
     }
     assert {e.value for e in EventType} == expected
 

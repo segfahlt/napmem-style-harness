@@ -68,6 +68,7 @@ from napmem.session_registry import (
 )
 from napmem.store.segment_store import recover_orphaned_segments
 
+from napmem.cli.datasets import data_app, datasets_app  # noqa: E402
 from napmem.cli.memory import memory_app  # noqa: E402
 from napmem.cli.sync import sync_app  # noqa: E402
 
@@ -97,6 +98,8 @@ app.add_typer(mcp_app, name="mcp")
 app.add_typer(eval_app, name="eval")
 app.add_typer(sync_app, name="sync")
 app.add_typer(memory_app, name="memory")
+app.add_typer(data_app, name="data")
+app.add_typer(datasets_app, name="datasets")
 
 
 # --------------------------------------------------------------------------

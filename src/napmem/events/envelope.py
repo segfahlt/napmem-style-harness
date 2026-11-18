@@ -58,6 +58,13 @@ class EventType(str, Enum):
     DECISION_LABELED = "decision.labeled"
     MEMORY_RECALLED = "memory.recalled"
     MEMORY_RETAINED = "memory.retained"
+    # Data-governance annotations (additive; see docs/dataset-contract.md). Raw
+    # events are immutable, so deleting, invalidating, re-classifying or
+    # pinning-to-evaluation something is itself a new event that references it.
+    DATA_INVALIDATED = "data.invalidated"
+    DATA_ELIGIBILITY_SET = "data.eligibility_set"
+    DATA_REVOKED = "data.revoked"
+    EVAL_PINNED = "eval.pinned"
 
 
 class DataClassification(str, Enum):

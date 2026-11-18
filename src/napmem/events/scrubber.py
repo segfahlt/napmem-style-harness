@@ -73,6 +73,33 @@ def find_secret_patterns(value: Any) -> list[str]:
     return found
 
 
+def redact_pure(value: Any) -> tuple[Any, list[str]]:
+    """Redact every pattern match inside ``value``; returns ``(redacted, pattern names)``.
+
+    Unlike :func:`scrub_value` this writes no audit-log entries and touches no
+    files, so batch jobs (the dataset compiler) can call it freely. The markers are
+    the same ``[REDACTED:<pattern>]`` text. Recurses into dicts/lists/tuples.
+    """
+    hits: list[str] = []
+
+    def _walk(v: Any) -> Any:
+        if isinstance(v, str):
+            for name, pattern in _PATTERNS:
+                v, n = pattern.subn(f"[REDACTED:{name}]", v)
+                if n and name not in hits:
+                    hits.append(name)
+            return v
+        if isinstance(v, dict):
+            return {k: _walk(x) for k, x in v.items()}
+        if isinstance(v, list):
+            return [_walk(x) for x in v]
+        if isinstance(v, tuple):
+            return tuple(_walk(x) for x in v)
+        return v
+
+    return _walk(value), hits
+
+
 def _redact_string(text: str, event_id: str, home: Path | None) -> str:
     for name, pattern in _PATTERNS:
         def _replace(match: re.Match[str], _name: str = name) -> str:

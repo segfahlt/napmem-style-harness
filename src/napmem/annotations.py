@@ -71,12 +71,6 @@ def annotate(
     if kind == "label" and expected_decision is None:
         raise ValueError("kind='label' requires expected_decision")
 
-    home = home or napmem_home()
-    identity = get_or_create_device_identity(home)
-    device_id = identity.device_id
-    session_id = str(ULID())
-    event_id = str(ULID())
-
     payload: dict = {"target_event_id": target_event_id}
     if note is not None:
         payload["note"] = note
@@ -85,6 +79,29 @@ def annotate(
     if expected_decision is not None:
         payload["expected_decision"] = expected_decision
         payload["label_source"] = "cli"
+
+    return _append_annotation(
+        home,
+        _KIND_TO_EVENT_TYPE[kind],
+        payload,
+        references=[target_event_id],
+        edited_content=edited_content,
+    )
+
+
+def _append_annotation(
+    home: Optional[Path],
+    event_type: EventType,
+    payload: dict,
+    references: list[str],
+    edited_content: Optional[str] = None,
+) -> EventEnvelope:
+    """Append one annotation event (scrubbed payload, own one-shot session)."""
+    home = home or napmem_home()
+    identity = get_or_create_device_identity(home)
+    device_id = identity.device_id
+    session_id = str(ULID())
+    event_id = str(ULID())
 
     payload = scrub_payload(payload, event_id, home=home)
 
@@ -100,19 +117,108 @@ def annotate(
 
     with device_lock(events_device_dir):
         segment_store = SegmentStore(ev_root, device_id)
-        seq = sequence.next()
-        envelope = EventEnvelope.create(
-            event_id=event_id,
-            event_type=_KIND_TO_EVENT_TYPE[kind],
-            device_id=device_id,
-            session_id=session_id,
-            seq=seq,
-            source_harness=SOURCE_HARNESS,
-            parent_event_id=None,
-            references=[target_event_id],
-            payload=payload,
-            artifact_ref=artifact_ref,
-        )
-        segment_store.append(envelope)
+        try:
+            seq = sequence.next()
+            envelope = EventEnvelope.create(
+                event_id=event_id,
+                event_type=event_type,
+                device_id=device_id,
+                session_id=session_id,
+                seq=seq,
+                source_harness=SOURCE_HARNESS,
+                parent_event_id=None,
+                references=references,
+                payload=payload,
+                artifact_ref=artifact_ref,
+            )
+            segment_store.append(envelope)
+        finally:
+            segment_store.close()
 
     return envelope
+
+
+# ── data-governance annotations (see docs/dataset-contract.md) ────────────────
+
+TargetKind = Literal["event", "session", "artifact"]
+INVALIDATION_REASONS = ("deleted", "secret", "license", "incorrect", "private", "other")
+
+
+def _check_target(kind: str, target_id: str, allowed: tuple[str, ...]) -> None:
+    if kind not in allowed:
+        raise ValueError(f"target kind must be one of {', '.join(allowed)}")
+    if not isinstance(target_id, str) or not target_id.strip():
+        raise ValueError("target id must be a non-empty string")
+
+
+def invalidate(
+    home: Optional[Path],
+    target_kind: str,
+    target_id: str,
+    reason: str = "deleted",
+    note: Optional[str] = None,
+) -> EventEnvelope:
+    """Declare an event, a whole session, or an artifact (by sha256) invalid/deleted.
+
+    Nothing is erased: the raw bytes stay, and every dataset built afterwards (and
+    ``napmem datasets verify`` on those built before) treats the target as gone.
+    """
+    _check_target(target_kind, target_id, ("event", "session", "artifact"))
+    if reason not in INVALIDATION_REASONS:
+        raise ValueError(f"reason must be one of {', '.join(INVALIDATION_REASONS)}")
+    payload: dict = {"target_kind": target_kind, "target_id": target_id, "reason": reason}
+    if note is not None:
+        payload["note"] = note
+    refs = [target_id] if target_kind == "event" else []
+    return _append_annotation(home, EventType.DATA_INVALIDATED, payload, references=refs)
+
+
+def set_eligibility(
+    home: Optional[Path],
+    target_kind: str,
+    target_id: str,
+    training_eligible: Optional[str] = None,
+    classification: Optional[str] = None,
+    note: Optional[str] = None,
+) -> EventEnvelope:
+    """Mark an event or session eligible/ineligible for training and/or classify it.
+
+    Restrictive wins: ``ineligible``, ``sensitive`` and ``excluded`` can only be undone by
+    revoking *this annotation* (:func:`revoke`); ``eligible`` never overrides a restriction.
+    """
+    _check_target(target_kind, target_id, ("event", "session"))
+    if training_eligible not in (None, "eligible", "ineligible"):
+        raise ValueError("training_eligible must be 'eligible' or 'ineligible'")
+    if classification not in (None, "unclassified", "sensitive", "excluded"):
+        raise ValueError("classification must be 'unclassified', 'sensitive' or 'excluded'")
+    if training_eligible is None and classification is None:
+        raise ValueError("give training_eligible and/or classification")
+    payload: dict = {"target_kind": target_kind, "target_id": target_id}
+    if training_eligible is not None:
+        payload["training_eligible"] = training_eligible
+    if classification is not None:
+        payload["classification"] = classification
+    if note is not None:
+        payload["note"] = note
+    refs = [target_id] if target_kind == "event" else []
+    return _append_annotation(home, EventType.DATA_ELIGIBILITY_SET, payload, references=refs)
+
+
+def revoke(home: Optional[Path], annotation_event_ids: list[str], note: Optional[str] = None) -> EventEnvelope:
+    """Cancel earlier governance annotations (by their event ids). Raw events cannot be revoked."""
+    ids = [i for i in annotation_event_ids if isinstance(i, str) and i.strip()]
+    if not ids:
+        raise ValueError("give at least one annotation event id to revoke")
+    payload: dict = {"revokes": ids}
+    if note is not None:
+        payload["note"] = note
+    return _append_annotation(home, EventType.DATA_REVOKED, payload, references=list(ids))
+
+
+def pin_eval(home: Optional[Path], session_id: str, note: Optional[str] = None) -> EventEnvelope:
+    """Reserve a session for the permanent evaluation set (before it is ever trained on)."""
+    _check_target("session", session_id, ("session",))
+    payload: dict = {"target_kind": "session", "target_id": session_id}
+    if note is not None:
+        payload["note"] = note
+    return _append_annotation(home, EventType.EVAL_PINNED, payload, references=[])

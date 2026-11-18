@@ -88,6 +88,36 @@ In-session commands let you inspect things without leaving the session:
   `napmem sessions archive <id> --unarchive`)
 - `/help` -- full list
 
+Typing `/` in an interactive terminal opens a menu of these commands (arguments
+such as profile names complete too). It needs `prompt-toolkit` (installed with the
+`openhands` extra); anywhere it cannot run (piped input, odd terminals) chat falls
+back to a plain prompt. The menu's history is kept in memory only, never on disk.
+
+**Give feedback as you work.** This is the training signal; unrated answers become
+no training data (see "Datasets" below). Each acts on the *last* answer or the
+*last proposed file change* of this session and is recorded as an annotation event:
+
+- `/good` / `/bad` / `/rate <1-5> [note]` -- rate the last answer (4-5 good, 1-2 bad)
+- `/correct [text]` -- supply the right answer (multi-line if no text: end with a line
+  containing only `.`); becomes a supervised example and a preference pair
+- `/accept` / `/reject` / `/edit [text]` -- for the last proposed file change
+- `/signals` -- what you have given so far in this session
+
+Incognito sessions record nothing, so these are refused there. Rating one answer
+twice with different scores is flagged: conflicting ratings keep it out of datasets.
+
+### Are we getting anywhere? `napmem status`
+
+```bash
+uv run napmem status            # or --json
+```
+
+A read-only report: what has been captured, the feedback you have given, what a
+dataset build *would* produce under the current policy (a dry run: nothing is
+written, the split ledger is untouched), progress against the thresholds the rest of
+the system uses, and the concrete next step (opt data in, allow a provider, label
+decisions, ...). Nothing is trained yet; this reports on the data.
+
 ```bash
 uv run napmem episodes show   # defaults to the episode chat just produced
 ```
@@ -249,6 +279,9 @@ uv run napmem doctor
   regenerable out of raw capture.
 - `docs/storage-and-sync.md` -- on-disk object layout, durability,
   recovery.
+- `docs/dataset-contract.md`, `docs/training.md`, `docs/memory-model.md`,
+  `docs/evaluation.md`, `docs/platforms.md` -- datasets, training scaffolding,
+  memory, evaluation, and what was verified on which OS.
 - `docs/privacy.md` -- capture exclusions, redaction, incognito mode, and
   training eligibility.
 - `docs/adr/0001-harness-selection.md` -- why OpenHands, and the phased

@@ -1428,6 +1428,18 @@ def chat(
 
 
 @app.command()
+def status(as_json: bool = typer.Option(False, "--json", help="Machine-readable output")) -> None:
+    """Progress report: what is captured, the feedback you have given, what a dataset build would produce, and the next step."""
+    from napmem import status as status_mod
+
+    report = status_mod.collect(napmem_home())
+    if as_json:
+        typer.echo(json.dumps(report, indent=2, default=str, ensure_ascii=False))
+    else:
+        typer.echo(status_mod.render(report))
+
+
+@app.command()
 def doctor() -> None:
     from napmem import osutil
 

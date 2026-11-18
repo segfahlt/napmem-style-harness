@@ -176,6 +176,20 @@ Session/workflow details (auto-resume, `/archive`, `!` host commands,
 - `napmem chat` auto-assembles an **episode** and runs model-based extraction on
   exit (unless `--no-extract`); both are local to that machine's `~/.napmem`.
 
+### Daily use: work, give feedback, check progress
+
+1. Work in `napmem chat` as you normally would with a coding agent.
+2. After an answer or a proposed file change, react: `/good`, `/bad`, `/correct`,
+   `/accept`, `/reject`, `/edit` (type `/` for the menu). Only explicit reactions
+   become training data; skipping them costs you data, not correctness.
+3. Now and then run `uv run napmem status`. It reports what has been captured and
+   rated, what a dataset build would produce today, and the next step.
+4. Data is **opt-in** for training: `status` tells you when to run
+   `napmem datasets policy init` and which setting to change. Nothing is trained
+   yet; this phase is about accumulating data you can trust.
+
+Each machine has its own `~/.napmem`; run `napmem status` on the machine where you did the work.
+
 ---
 
 ## 6. Syncing config changes back (don't commit runtime state)
@@ -220,4 +234,5 @@ steps 3 (profile) before you can chat again. It never touches the repo.
 3. `uv run napmem profile list` shows your default profile + provider.
 4. `uv run napmem chat` reaches the `workspace=...  model=...` line and the
    `> ` prompt (a quick exchange then `exit` confirms capture → episode →
-   extraction all fire on exit).
+   extraction all fire on exit). Typing `/` shows the command menu; `/good` then
+   `uv run napmem status` shows the rating counted.

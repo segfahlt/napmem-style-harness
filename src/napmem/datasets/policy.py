@@ -55,8 +55,14 @@ class DatasetPolicy:
     # A secret still matching the current scrubber patterns: exclude the example
     # (default, fail closed) or redact it in the dataset copy only.
     on_secret: str = "exclude"
-    # Weakest label strength an example may carry to be built.
-    min_label_strength: str = "explicit"
+    # Weakest label strength an example may carry. "explicit" = a human said so (rating,
+    # correction, edit, accept/reject, label); "verified" = an objective outcome (a test,
+    # build or lint result); "inferred" = anything weaker. Passive signals (no
+    # complaint, the conversation simply continuing) are never turned into labels.
+    min_label_strength: str = "verified"
+    # user.rating scores at or above this are positive, at or below the other negative.
+    positive_rating_min: int = 4
+    negative_rating_max: int = 2
     max_context_chars: int = 24_000
     version: int = POLICY_VERSION
 
@@ -102,6 +108,14 @@ def parse_policy(raw: object) -> DatasetPolicy:
     holdout_bp = raw.get("holdout_bp", default.holdout_bp)
     if not isinstance(holdout_bp, int) or isinstance(holdout_bp, bool) or not 0 <= holdout_bp <= 5000:
         raise PolicyError("holdout_bp must be an integer 0..5000 (basis points of groups held out)")
+    ratings = {}
+    for key in ("positive_rating_min", "negative_rating_max"):
+        v = raw.get(key, getattr(default, key))
+        if not isinstance(v, int) or isinstance(v, bool):
+            raise PolicyError(f"{key} must be an integer")
+        ratings[key] = v
+    if ratings["negative_rating_max"] >= ratings["positive_rating_min"]:
+        raise PolicyError("negative_rating_max must be below positive_rating_min")
     max_ctx = raw.get("max_context_chars", default.max_context_chars)
     if not isinstance(max_ctx, int) or isinstance(max_ctx, bool) or max_ctx < 100:
         raise PolicyError("max_context_chars must be an integer >= 100")
@@ -126,6 +140,8 @@ def parse_policy(raw: object) -> DatasetPolicy:
         holdout_group_by=choice("holdout_group_by", _GROUP_BY),
         on_secret=choice("on_secret", _ON_SECRET),
         min_label_strength=choice("min_label_strength", LABEL_STRENGTHS),
+        positive_rating_min=ratings["positive_rating_min"],
+        negative_rating_max=ratings["negative_rating_max"],
         max_context_chars=max_ctx,
     )
 

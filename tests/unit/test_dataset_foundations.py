@@ -34,7 +34,7 @@ def test_policy_defaults_are_fail_closed():
     p = DatasetPolicy()
     assert p.default_eligibility == "unknown"
     assert p.allowed_providers == () and not p.provider_allowed("deepseek", "m")
-    assert p.on_secret == "exclude" and p.min_label_strength == "explicit"
+    assert p.on_secret == "exclude" and p.min_label_strength == "verified"
     assert not p.allow_unattributed_model_output
 
 
@@ -58,7 +58,7 @@ def test_missing_policy_file_means_restrictive_defaults(napmem_home: Path):
     [
         [], {"nope": 1}, {"default_eligibility": "yes"}, {"holdout_bp": -1}, {"holdout_bp": 9999},
         {"holdout_bp": True}, {"allowed_providers": "deepseek"}, {"exclude_paths": [""]}, {"on_secret": "ignore"},
-        {"min_label_strength": "weak"}, {"max_context_chars": 5}, {"version": 2}, {"allow_unattributed_model_output": "y"},
+        {"min_label_strength": "weak"}, {"max_context_chars": 5}, {"positive_rating_min": 2, "negative_rating_max": 3}, {"version": 2}, {"allow_unattributed_model_output": "y"},
     ],
 )
 def test_malformed_policies_are_rejected(raw):

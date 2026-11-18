@@ -69,6 +69,26 @@ class Builder:
         self.events.append(e)
         return e
 
+    def artifact(self, text: str, content_type: str = "text/plain") -> ArtifactRef:
+        """Store text in the artifact store and return its reference."""
+        from napmem.artifacts.store import ArtifactStore
+        from napmem.config import artifacts_root
+
+        return ArtifactStore(artifacts_root(self.home)).put(text.encode("utf-8"), content_type)
+
+    def msg(self, role: str, text: str, session: str = "S1", **kw) -> EventEnvelope:
+        et = EventType.MESSAGE_USER if role == "user" else EventType.MESSAGE_ASSISTANT
+        return self.ev(et, session, {"text": text}, **kw)
+
+    def model(self, provider: str = "deepseek", model: str = "chat", session: str = "S1", **kw) -> EventEnvelope:
+        return self.ev(EventType.MODEL_REQUEST_METADATA, session, {"provider": provider, "model": model}, **kw)
+
+    def rate(self, target: EventEnvelope, score: int, session: str = "ANN", **kw) -> EventEnvelope:
+        return self.ev(EventType.USER_RATING, session, {"target_event_id": target.event_id, "score": score}, references=(target.event_id,), **kw)
+
+    def correct(self, target: EventEnvelope, text: str, session: str = "ANN", **kw) -> EventEnvelope:
+        return self.ev(EventType.USER_CORRECTION, session, {"target_event_id": target.event_id}, references=(target.event_id,), artifact=self.artifact(text), **kw)
+
     def flush(self) -> None:
         """Write everything built so far as immutable segments (one per device/day)."""
         by_device: dict[str, list[EventEnvelope]] = {}

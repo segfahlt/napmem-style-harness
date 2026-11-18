@@ -52,6 +52,15 @@ Model extraction (`napmem episodes extract`) now rejects fabricated provenance
 extracts*. Until there is, treat `derivation_method="model"` records as proposals
 (the memory tools say so).
 
+## 4. The permanent evaluation split
+
+`napmem datasets` reserves a share of sessions (or repositories) as permanent
+evaluation data, assigned once and recorded in a hash-chained ledger; evaluation
+examples are written to `eval/` and are excluded from `train/`, including copies of
+their content (`docs/dataset-contract.md`). `napmem datasets audit` proves no overlap.
+This is the data side of the AGENTS.md "permanent and project-specific held-out
+evaluations"; the evaluation *tasks* and a promotion registry are not built.
+
 ## Not built
 
 Held-out task suites, regression/safety/cost suites and a promotion registry for

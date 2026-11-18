@@ -69,6 +69,13 @@ Later phases add dataset-inclusion/memory-record concepts, but as of
 `docs/episode-architecture.md` these live in the separate `DerivedRecord`
 schema, not as new `EventType` values here -- raw capture stays untouched.
 
+## Data-governance events
+
+Four additive annotation types (`schema_version` stays 1) change what may be *done* with
+captured data without touching the immutable raw events: `data.invalidated`,
+`data.eligibility_set`, `data.revoked` and `eval.pinned`. Payloads, semantics (restrictive
+wins, opt-in eligibility, revocation by id) and the CLI are in `docs/dataset-contract.md`.
+
 ## Decision and memory events
 
 Four additive event types support the memory -> decision -> action -> outcome ->

@@ -261,6 +261,19 @@ uv sync --extra openhands
 uv run pytest
 ```
 
+## Datasets (training data you can trust)
+
+Raw capture is not training data. `napmem datasets` compiles validated, redacted,
+versioned datasets with a permanent evaluation split, and can prove what is in them:
+
+```bash
+uv run napmem datasets policy init            # restrictive defaults (nothing is eligible, no provider allowed)
+uv run napmem datasets build --dry-run        # what would be built, and why things are excluded
+uv run napmem datasets audit personal         # independent proof: nothing ineligible/secret/eval in train
+```
+
+Full contract: `docs/dataset-contract.md`.
+
 ## Shared memory: search, MCP, and sync
 
 Search captured history (read-only; keyword search over a rebuildable index):

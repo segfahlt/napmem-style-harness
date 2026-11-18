@@ -113,6 +113,13 @@ marked excluded, unknown-license, sensitive, or ineligible" -- note that
 `training_eligible` defaults to `unknown`, and the compiler is required to
 treat `unknown` the same as `excluded`, not as an implicit yes.
 
+**Update:** the dataset compiler now exists (`docs/dataset-contract.md`) and enforces
+this: unknown is excluded, eligibility is opt-in, restrictive signals always win,
+configurable exclusions (paths, file types, repositories, tools, harnesses, sessions) are in
+the dataset policy, model output needs an allowed provider, and deletion/invalidation are
+honoured (`napmem data invalidate`). It is a *second* classification gate, applied again
+before compilation, on top of the upload gate in `docs/storage-and-sync.md`.
+
 ## What Phase 1 does not implement yet
 
 Being explicit about gaps, per AGENTS.md's "Requirements" list under

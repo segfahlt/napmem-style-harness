@@ -47,7 +47,7 @@ src/napmem/
   config.py        napmem_home() resolution (NAPMEM_HOME override), shared paths
   device.py         persistent device_id (plain uuid4, not machine-derived)
   sequence.py       per-device monotonic seq counter (fixed-width, fsync'd)
-  locking.py        flock-based device_lock() critical section
+  locking.py        portable (flock / msvcrt) device_lock() + liveness locks; osutil.py = other OS differences
   events/
     envelope.py      EventEnvelope, EventType, classification/eligibility enums
     hashing.py        the integrity-hash recipe (see docs/event-schema.md)
@@ -71,6 +71,15 @@ src/napmem/
     assembler.py             default one-session-to-one-episode heuristic
     store.py, query.py       storage/read-side helpers, mirroring events/ and query.py
     extract.py               model-based node/relationship proposals -- see docs/episode-architecture.md
+  sync/                    object-store sync (docs/storage-and-sync.md): ObjectStore, local + S3/R2, push/pull, policy gate
+  memory/                  read-only search index, agent tools, MCP server (docs/memory-model.md)
+  datasets/                dataset compiler (docs/dataset-contract.md)
+    policy.py               fail-closed dataset policy (hashed into every manifest)
+    loader.py, sessions.py   validated/deduplicated corpus; sessions rebuilt without trusting timestamps
+    governance.py            order-independent, restrictive-wins eligibility/invalidation resolver
+    products.py              candidate builders (sft, preference, verifiable, decision, trajectory)
+    compiler.py              the one central gate; splits.py = permanent hash-chained train/eval ledger
+    store.py, audit.py       immutable versioned datasets; verify + independent audit
   cli/
     profiles.py            named model/provider profiles (LLMProfileStore-backed) -- see docs/episode-architecture.md
     main.py                 `napmem` Typer CLI

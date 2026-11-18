@@ -331,3 +331,15 @@ def update_profile_key(name: str, api_key: str, profile_store_dir: Optional[Path
         raise ProfileNotFoundError(str(exc)) from exc
     store.save(name, llm.model_copy(update={"api_key": SecretStr(api_key)}), include_secrets=True)
     chmod_private(store.base_dir / f"{name}.json", 0o600)
+
+
+def profile_api_key(name: str, profile_store_dir: Optional[Path] = None) -> Optional[str]:
+    """The API key stored in a saved profile, or None (never raises for a missing/unreadable profile)."""
+    try:
+        llm = _profile_store(profile_store_dir).load(name)
+    except Exception:  # noqa: BLE001
+        return None
+    key = llm.api_key
+    if key is not None and hasattr(key, "get_secret_value"):
+        key = key.get_secret_value()
+    return key or None

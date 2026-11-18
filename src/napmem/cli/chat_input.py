@@ -33,7 +33,8 @@ CHAT_COMMANDS: tuple[ChatCommand, ...] = (
     ChatCommand("/reject", "", "the last proposed file change was wrong"),
     ChatCommand("/edit", "[text]", "you changed the last proposed change to this (multi-line if no text)"),
     ChatCommand("/signals", "", "what feedback you have given in this session so far"),
-    ChatCommand("/profile", "<name>", "switch the active model/provider mid-session"),
+    ChatCommand("/model", "[provider]", "switch provider/model: pick from the provider's own model list"),
+    ChatCommand("/profile", "<name>", "switch to a saved profile mid-session"),
     ChatCommand("/profiles", "", "list saved profiles"),
     ChatCommand("/mcp", "", "list registered MCP servers (and whether each is enabled)"),
     ChatCommand("/workspaces", "", "list every workspace chat sessions have run in"),
@@ -59,7 +60,8 @@ class Completion3:
     start_position: int  # negative: how many typed characters it replaces
 
 
-def completions(text: str, profile_names: Callable[[], list[str]] = lambda: []) -> list[Completion3]:
+def completions(text: str, profile_names: Callable[[], list[str]] = lambda: [],
+                providers: Callable[[], list[tuple[str, str]]] = lambda: []) -> list[Completion3]:
     """Completions for the text before the cursor. Pure (no prompt_toolkit), so it is unit-testable."""
     if not text.startswith("/"):
         return []
@@ -68,6 +70,8 @@ def completions(text: str, profile_names: Callable[[], list[str]] = lambda: []) 
     command, _, rest = text.partition(" ")
     if " " in rest:
         return []
+    if command == "/model":
+        return [Completion3(n, note, -len(rest)) for n, note in providers() if n.startswith(rest)]
     if command == "/profile":
         return [Completion3(n, "saved profile", -len(rest)) for n in profile_names() if n.startswith(rest)]
     if command == "/rate":
@@ -79,7 +83,8 @@ def completions(text: str, profile_names: Callable[[], list[str]] = lambda: []) 
 Reader = Callable[..., str]
 
 
-def make_reader(profile_names: Callable[[], list[str]] = lambda: []) -> Reader:
+def make_reader(profile_names: Callable[[], list[str]] = lambda: [],
+                providers: Callable[[], list[tuple[str, str]]] = lambda: []) -> Reader:
     """Return ``read(prompt, complete=True) -> str`` (raises EOFError / KeyboardInterrupt like ``input``)."""
 
     def plain(prompt: str = "", complete: bool = True) -> str:
@@ -96,7 +101,7 @@ def make_reader(profile_names: Callable[[], list[str]] = lambda: []) -> Reader:
 
     class _SlashCompleter(Completer):
         def get_completions(self, document, complete_event):
-            for c in completions(document.text_before_cursor, profile_names):
+            for c in completions(document.text_before_cursor, profile_names, providers):
                 yield Completion(c.text, start_position=c.start_position, display_meta=c.meta)
 
     state: dict[str, Optional[object]] = {"session": None, "broken": False}

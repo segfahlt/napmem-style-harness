@@ -1329,7 +1329,39 @@ def chat(
                 home=home,
             )
         conversation = session.conversation
-        read_line = chat_input.make_reader(lambda: [row["name"] for row in profiles_mod.list_profiles(home)])
+        def _swap_model(new_resolved: "profiles_mod.ResolvedModel", reason: str) -> None:
+            """Switch the live conversation to another resolved model (shared by /profile and /model).
+
+            Agent is frozen (pydantic), but Conversation.agent is a plain reassignable attribute -- the
+            same swap pattern the SDK's own internal ACP model-switching code uses (see
+            docs/episode-architecture.md for the verified-against-installed-SDK caveat). A switch replaces
+            everything about the model, including system_prompt: a profile with none stored reverts to
+            OpenHands' default rather than keeping the previous one (nothing is merged).
+            """
+            nonlocal active
+            new_llm = profiles_mod.build_llm(new_resolved)
+            conversation.agent = conversation.agent.model_copy(
+                update={"llm": new_llm, "system_prompt": new_resolved.system_prompt}
+            )
+            session.recorder.record(
+                EventType.MODEL_REQUEST_METADATA,
+                payload={
+                    "model": new_resolved.model,
+                    "provider": new_resolved.provider,
+                    "profile_name": new_resolved.profile_name,
+                    "reason": reason,
+                },
+            )
+            if session.callback is not None:
+                session.callback.set_model(new_resolved.model, new_resolved.provider, new_resolved.profile_name)
+            active = new_resolved
+            prompt_note = "  [custom system prompt]" if new_resolved.system_prompt else ""
+            typer.echo(f"switched to '{new_resolved.profile_name}' ({new_resolved.model}){prompt_note}")
+
+        read_line = chat_input.make_reader(
+            lambda: [row["name"] for row in profiles_mod.list_profiles(home)],
+            lambda: onboarding.provider_hints(home),
+        )
         while True:
             try:
                 line = read_line("> ")
@@ -1388,6 +1420,25 @@ def chat(
             if stripped.startswith("!"):
                 _run_host_command(stripped[1:].lstrip(), cwd=workdir)
                 continue
+            if stripped == "/model" or stripped.startswith("/model "):
+                arg = stripped[len("/model"):].strip()
+                io = onboarding.default_io()
+                try:
+                    chosen = onboarding.select_model(home, io, preselect=arg or None, current=active.model,
+                                                     header=onboarding.SWITCH_HEADER)
+                    new_resolved = profiles_mod.resolve_llm(home, profile_name=chosen)
+                    _swap_model(new_resolved, "model_switch")
+                    if not any(r["is_default"] and r["name"] == chosen for r in profiles_mod.list_profiles(home)):
+                        if input("Make it your default for new chats too? [y/N] ").strip().lower() in ("y", "yes"):
+                            profiles_mod.use_profile(chosen, home=home)
+                            typer.echo(f"'{chosen}' is now your default.")
+                except onboarding.SetupCancelled:
+                    typer.echo("cancelled; still using " + active.model)
+                except (EOFError, KeyboardInterrupt):
+                    typer.echo("\ncancelled; still using " + active.model)
+                except (ProfileNotFoundError, ProfileResolutionError, ValueError, RuntimeError) as exc:
+                    typer.echo(f"could not switch: {exc}", err=True)
+                continue
             if stripped.startswith("/profile "):
                 name = stripped[len("/profile ") :].strip()
                 try:
@@ -1395,34 +1446,7 @@ def chat(
                 except (ProfileNotFoundError, ProfileResolutionError) as exc:
                     typer.echo(str(exc), err=True)
                     continue
-                # Agent is frozen (pydantic), but Conversation.agent is a
-                # plain reassignable attribute -- the same swap pattern the
-                # SDK's own internal ACP model-switching code uses (see
-                # docs/episode-architecture.md for the verified-against-
-                # installed-SDK caveat this relies on). Switching profiles
-                # switches everything about it, including system_prompt --
-                # if the new profile has none stored, that means reverting
-                # to OpenHands' own default, not keeping whatever was active
-                # before (consistent with model/provider/api_key, which are
-                # fully replaced too, never merged).
-                new_llm = profiles_mod.build_llm(new_resolved)
-                conversation.agent = conversation.agent.model_copy(
-                    update={"llm": new_llm, "system_prompt": new_resolved.system_prompt}
-                )
-                session.recorder.record(
-                    EventType.MODEL_REQUEST_METADATA,
-                    payload={
-                        "model": new_resolved.model,
-                        "provider": new_resolved.provider,
-                        "profile_name": new_resolved.profile_name,
-                        "reason": "profile_switch",
-                    },
-                )
-                if session.callback is not None:
-                    session.callback.set_model(new_resolved.model, new_resolved.provider, new_resolved.profile_name)
-                active = new_resolved
-                prompt_note = "  [custom system prompt]" if new_resolved.system_prompt else ""
-                typer.echo(f"switched to '{name}' ({active.model}){prompt_note}")
+                _swap_model(new_resolved, "profile_switch")
                 continue
 
             conversation.send_message(line)
@@ -1458,8 +1482,11 @@ def chat(
     except SensitiveEpisodeError as exc:
         typer.echo(f"skipped extraction: {exc}", err=True)
         return
-    except (ExtractionParseError, RuntimeError) as exc:
-        typer.echo(f"extraction failed: {exc}", err=True)
+    except Exception as exc:  # noqa: BLE001 - post-session housekeeping must end in one line, never a traceback
+        # e.g. a provider's authentication/rate-limit/network error (its class is not ours to enumerate).
+        first = (str(exc).strip().splitlines() or [""])[0][:200]
+        typer.echo(f"extraction failed ({type(exc).__name__}: {first}); the session itself is saved. "
+                   f"Retry later with `napmem episodes extract`.", err=True)
         return
     skipped = len(result.skipped_relationships)
     summary = f"extracted {len(proposal.nodes)} node(s), {len(result.written) - len(proposal.nodes)} relationship(s)"

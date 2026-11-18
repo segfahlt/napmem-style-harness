@@ -84,7 +84,14 @@ extracted 3 node(s), 2 relationship(s)
 
 In-session commands let you inspect things without leaving the session:
 
-- `/profile <name>` / `/profiles` -- switch or list model profiles
+- `/model` -- switch provider or model without leaving chat: shows the providers
+  with their status (key found in your environment / saved in a profile / needs a
+  key), asks for a key only if one is missing, and lists the models that key can
+  use. The switch applies to the live conversation (recorded in your captured data)
+  and asks whether to make it your default for new chats. `/model <provider>` (or a
+  unique prefix; typing `/model ` completes provider names) skips the menu.
+  A model you have already saved is reused, not duplicated.
+- `/profile <name>` / `/profiles` -- switch to, or list, saved model profiles
 - `/mcp` -- list registered MCP servers without leaving chat
 - `!<command>` -- run a shell command in the session's workspace on the host
   (e.g. `!ls`, `!git status`, `!grep ...`); handy for peeking at the same

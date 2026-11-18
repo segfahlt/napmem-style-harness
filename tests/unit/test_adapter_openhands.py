@@ -834,4 +834,179 @@ def test_chat_with_no_model_and_no_terminal_keeps_the_plain_error(napmem_home: P
 def test_chat_setup_cancelled_saves_nothing(napmem_home: Path, monkeypatch, tmp_path: Path) -> None:
     res, built, P, store_dir = _onboarding_chat(napmem_home, monkeypatch, tmp_path, interactive=True, answers=[], env_key="sk")
     assert res.exit_code == 1 and "setup cancelled" in res.output and "resolved" not in built
-    assert not store_dir.exists() or not list(store_dir.iterdir())
+    assert not store_dir.exists() or not list(store_dir.glob("*.json"))
+
+
+# --------------------------------------------------------------------------
+# /model and /profile: the LIVE switch (agent swap, capture event, saved profiles)
+# --------------------------------------------------------------------------
+
+
+class _SwitchAgent:
+    """Stands in for the frozen pydantic Agent: model_copy(update=...) returns a changed copy."""
+
+    def __init__(self, llm=None, system_prompt=None):
+        self.llm, self.system_prompt = llm, system_prompt
+
+    def model_copy(self, update):
+        new = _SwitchAgent(self.llm, self.system_prompt)
+        for k, v in update.items():
+            setattr(new, k, v)
+        return new
+
+
+def _switch_chat(napmem_home: Path, monkeypatch, tmp_path: Path, answers: list[str], *, env: dict | None = None,
+                 saved: tuple = (("deepseek", "deepseek/deepseek-chat", "dk"),), models=("gpt-4o", "gpt-4o-mini")):
+    import builtins
+    import types
+
+    from napmem.cli import onboarding as O
+    from napmem.cli import profiles as P
+    from openhands.sdk.llm import LLMProfileStore
+
+    store_dir = tmp_path / "ohprofiles"
+    monkeypatch.setattr(P, "_profile_store", lambda base_dir=None: LLMProfileStore(base_dir=store_dir))
+    for var in ("DEEPSEEK_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "OPENROUTER_API_KEY", "GROQ_API_KEY", "MISTRAL_API_KEY"):
+        monkeypatch.delenv(var, raising=False)
+    for k, v in (env or {}).items():
+        monkeypatch.setenv(k, v)
+    for i, (name, model, key) in enumerate(saved):
+        P.save_profile(name, model, api_key=key, home=napmem_home)
+        if i == 0:
+            P.use_profile(name, home=napmem_home)
+    monkeypatch.setattr(O, "interactive", lambda: True)
+    monkeypatch.setattr(O, "fetch_json", lambda url, headers, timeout=15.0: {"data": [{"id": m} for m in models]})
+    feed = iter(answers)
+
+    def typed(prompt: str = "") -> str:
+        try:
+            return next(feed)
+        except StopIteration:
+            raise EOFError from None
+
+    monkeypatch.setattr("getpass.getpass", typed)
+    monkeypatch.setattr(builtins, "input", typed)
+
+    seen = types.SimpleNamespace(conversation=None, callback_calls=[], first_agent=None)
+
+    def fake_agent(resolved):
+        seen.first_agent = _SwitchAgent(llm=P.build_llm(resolved), system_prompt=resolved.system_prompt)
+        return seen.first_agent
+
+    class Ctx:
+        def __init__(self, *a, **k):
+            pass
+
+        def __enter__(self):
+            conv = _FakeConversation()
+            conv.agent, conv.send_message, conv.run = seen.first_agent, (lambda m: None), (lambda: None)
+            seen.conversation = conv
+            rec = EventRecorder(source_harness="openhands", session_id="switch-session", home=napmem_home)
+            cb = types.SimpleNamespace(set_model=lambda *a: seen.callback_calls.append(a))
+            seen.recorder = rec
+            return types.SimpleNamespace(session_id="switch-session", conversation=conv, recorder=rec, callback=cb)
+
+        def __exit__(self, *exc):
+            seen.recorder.close()
+            return False
+
+    monkeypatch.setattr("napmem.cli.main._build_openhands_agent", fake_agent)
+    monkeypatch.setattr("napmem.adapters.openhands.captured_conversation", Ctx)
+    monkeypatch.setattr("napmem.cli.main.assemble_episode_from_session", lambda *a, **k: (_ for _ in ()).throw(ValueError("boom")))
+    res = runner.invoke(cli_main.app, ["chat", "--no-extract", "--new", "--workspace", str(tmp_path / "ws")])
+    return res, seen, P
+
+
+def _switch_events(home: Path):
+    from napmem.query import iter_all_events
+
+    return [e.payload for e in iter_all_events(home)
+            if e.event_type == EventType.MODEL_REQUEST_METADATA and e.payload.get("reason")]
+
+
+def test_chat_model_command_switches_provider_and_can_become_the_default(napmem_home: Path, monkeypatch, tmp_path: Path) -> None:
+    # menu: deepseek (saved key) = 1, openai (key in env) = 2; pick openai, first model, make default, exit
+    res, seen, P = _switch_chat(napmem_home, monkeypatch, tmp_path, ["/model", "2", "1", "y", "exit"], env={"OPENAI_API_KEY": "sk-o"})
+    assert res.exit_code == 0, res.output
+    assert "key saved in profile 'deepseek'" in res.output and "key found in $OPENAI_API_KEY" in res.output
+    assert "current model: deepseek/deepseek-chat" in res.output
+    assert seen.conversation.agent.llm.model == "openai/gpt-4o"                 # the live conversation really switched
+    assert seen.first_agent.llm.model == "deepseek/deepseek-chat"               # (the frozen original was copied, not mutated)
+    assert seen.callback_calls == [("openai/gpt-4o", "openai", "openai")]
+    assert _switch_events(napmem_home) == [{"model": "openai/gpt-4o", "provider": "openai", "profile_name": "openai", "reason": "model_switch"}]
+    assert "switched to 'openai' (openai/gpt-4o)" in res.output and "'openai' is now your default" in res.output
+    assert P.resolve_llm(napmem_home).profile_name == "openai"
+    assert {r["name"] for r in P.list_profiles(napmem_home)} == {"deepseek", "openai"}
+    assert "sk-o" not in res.output
+
+
+def test_chat_model_with_a_provider_name_skips_the_menu_and_stays_session_only(napmem_home: Path, monkeypatch, tmp_path: Path) -> None:
+    res, seen, P = _switch_chat(napmem_home, monkeypatch, tmp_path, ["/model opena", "2", "n", "exit"], env={"OPENAI_API_KEY": "sk-o"})
+    assert res.exit_code == 0, res.output
+    assert "Switch to which provider?" not in res.output                         # "opena" is a unique prefix of openai
+    assert seen.conversation.agent.llm.model == "openai/gpt-4o-mini"
+    assert P.resolve_llm(napmem_home).profile_name == "deepseek"                 # default unchanged
+
+
+def test_chat_model_unknown_provider_shows_the_full_list_and_cancel_keeps_the_model(napmem_home: Path, monkeypatch, tmp_path: Path) -> None:
+    res, seen, P = _switch_chat(napmem_home, monkeypatch, tmp_path, ["/model zzz", "exit"])           # then input runs out = Ctrl-D at the menu
+    assert res.exit_code == 0, res.output
+    assert "'zzz' is not one provider name here" in res.output and "Switch to which provider?" in res.output
+    assert "cancelled; still using deepseek/deepseek-chat" in res.output
+    assert seen.conversation.agent is seen.first_agent and _switch_events(napmem_home) == []
+    assert [r["name"] for r in P.list_profiles(napmem_home)] == ["deepseek"]
+
+
+def test_chat_model_picking_a_model_that_is_already_saved_reuses_its_profile(napmem_home: Path, monkeypatch, tmp_path: Path) -> None:
+    res, seen, P = _switch_chat(napmem_home, monkeypatch, tmp_path, ["/model deepseek", "1", "exit"], models=("deepseek-chat", "deepseek-flash"))
+    assert res.exit_code == 0, res.output
+    assert "switched to 'deepseek' (deepseek/deepseek-chat)" in res.output
+    assert [r["name"] for r in P.list_profiles(napmem_home)] == ["deepseek"]       # no deepseek-2 clutter
+    assert "Make it your default" not in res.output                               # it already is
+
+
+def test_chat_model_new_model_on_the_same_provider_uses_the_saved_key_silently(napmem_home: Path, monkeypatch, tmp_path: Path) -> None:
+    res, seen, P = _switch_chat(napmem_home, monkeypatch, tmp_path, ["/model deepseek", "2", "n", "exit"], models=("deepseek-chat", "deepseek-flash"))
+    assert res.exit_code == 0, res.output
+    assert seen.conversation.agent.llm.model == "deepseek/deepseek-flash"
+    assert "Using the key saved in profile 'deepseek'" in res.output              # never asked for a key it already had
+    assert {r["name"] for r in P.list_profiles(napmem_home)} == {"deepseek", "deepseek-2"}
+
+
+def test_chat_profile_command_switches_the_live_conversation(napmem_home: Path, monkeypatch, tmp_path: Path) -> None:
+    res, seen, P = _switch_chat(napmem_home, monkeypatch, tmp_path, ["/profile other", "/profile ghost", "exit"],
+                                saved=(("deepseek", "deepseek/deepseek-chat", "dk"), ("other", "openai/gpt-4o", "ok")))
+    assert res.exit_code == 0, res.output
+    assert seen.conversation.agent.llm.model == "openai/gpt-4o"
+    assert _switch_events(napmem_home) == [{"model": "openai/gpt-4o", "provider": "openai", "profile_name": "other", "reason": "profile_switch"}]
+    assert "switched to 'other' (openai/gpt-4o)" in res.output and "ghost" in res.output
+
+
+def test_chat_model_ambiguous_prefix_falls_back_to_the_full_list(napmem_home: Path, monkeypatch, tmp_path: Path) -> None:
+    res, seen, P = _switch_chat(napmem_home, monkeypatch, tmp_path, ["/model open", "exit"])       # openai AND openrouter
+    assert "'open' is not one provider name here" in res.output and "Switch to which provider?" in res.output
+    assert seen.conversation.agent is seen.first_agent
+
+
+def test_chat_extraction_failure_after_exit_is_one_line_not_a_traceback(napmem_home: Path, monkeypatch, tmp_path: Path) -> None:
+    """A provider error (here a class napmem does not know: like litellm's auth error) must not crash the exit."""
+    import types
+
+    class ProviderAuthError(Exception):
+        pass
+
+    def boom(*a, **k):
+        raise ProviderAuthError('Authentication Fails, Your api key: ****-key is invalid\n{"error": "long json ..."}')
+
+    res, seen, P = _switch_chat(napmem_home, monkeypatch, tmp_path, ["exit"])
+    # _switch_chat made assemble raise; now let assemble succeed and extraction fail
+    monkeypatch.setattr("napmem.cli.main.assemble_episode_from_session",
+                        lambda *a, **k: types.SimpleNamespace(derived_id="EP1", source_event_ids=["e1", "e2"]))
+    monkeypatch.setattr("napmem.cli.main.run_extraction", boom)
+    import builtins
+    monkeypatch.setattr(builtins, "input", lambda prompt="": "exit")
+    res = runner.invoke(cli_main.app, ["chat", "--new", "--workspace", str(tmp_path / "ws2")])
+    assert res.exit_code == 0, res.output
+    assert "assembled episode EP1" in res.output
+    assert "extraction failed (ProviderAuthError: Authentication Fails" in res.output and "the session itself is saved" in res.output
+    assert "long json" not in res.output and "Traceback" not in res.output

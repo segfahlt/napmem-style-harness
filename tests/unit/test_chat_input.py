@@ -106,3 +106,12 @@ def test_ctrl_d_and_ctrl_c_still_propagate(monkeypatch):
     monkeypatch.setattr("prompt_toolkit.PromptSession", Quitting)
     with pytest.raises(EOFError):
         CI.make_reader()("> ")
+
+
+def test_model_command_completes_provider_names_with_their_status():
+    providers = lambda: [("deepseek", "key saved in profile 'd'"), ("openai", "needs a key"), ("ollama", "local")]    # noqa: E731
+    got = CI.completions("/model ", providers=providers)
+    assert [(c.text, c.meta) for c in got] == [("deepseek", "key saved in profile 'd'"), ("openai", "needs a key"), ("ollama", "local")]
+    assert [c.text for c in CI.completions("/model o", providers=providers)] == ["openai", "ollama"]
+    assert CI.completions("/model o", providers=providers)[0].start_position == -1
+    assert "/model" in [c.text for c in CI.completions("/mo")] and CI.completions("/model x y", providers=providers) == []

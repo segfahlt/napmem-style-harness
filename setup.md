@@ -179,6 +179,9 @@ Session/workflow details (auto-resume, `/archive`, `!` host commands,
 - `napmem chat` auto-assembles an **episode** and runs model-based extraction on
   exit (unless `--no-extract`); both are local to that machine's `~/.napmem`.
 
+To switch provider or model later, type `/model` in chat (it lists the models your key
+can use); no shell commands needed.
+
 ### Daily use: work, give feedback, check progress
 
 1. Work in `napmem chat` as you normally would with a coding agent.

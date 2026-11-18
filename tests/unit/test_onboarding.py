@@ -123,7 +123,7 @@ def test_a_key_in_the_environment_is_used_and_models_are_chosen_from_the_list(na
     name, s = run(napmem_home, store, ["1", "2"], env, fake_fetch(openai_style("deepseek-chat", "deepseek-flash"), calls))
     assert name == "deepseek" and s.secrets_asked == []                      # never asked for a key it already had
     assert calls == [("https://api.deepseek.com/models", {"Authorization": "Bearer sk-from-env"})]
-    assert "(key found)" in s.text and "Using the key in $DEEPSEEK_API_KEY" in s.text
+    assert "key found in $DEEPSEEK_API_KEY" in s.text and "Using the key found in $DEEPSEEK_API_KEY" in s.text
     resolved = P.resolve_llm(napmem_home, profile_store_dir=store)           # default profile now resolves: next start is silent
     assert resolved.model == "deepseek/deepseek-flash" and resolved.provider == "deepseek" and resolved.profile_name == "deepseek"
     assert resolved.api_key == "sk-from-env"
@@ -167,7 +167,7 @@ def test_quitting_or_empty_input_saves_nothing(napmem_home: Path, store: Path):
     for answers in (["1", "k", "q"], ["1", ""], [], ["9", "1", ""], ["99", "x"]):
         with pytest.raises((O.SetupCancelled,)):
             run(napmem_home, store, answers, {}, fetch)
-    assert not store.exists() or list(store.iterdir()) == []
+    assert not list(store.glob("*.json")) if store.exists() else True        # no profile saved (a lock file may exist)
     assert not (napmem_home / "profiles.json").exists()
 
 
@@ -265,5 +265,15 @@ def test_providers_with_a_key_in_the_environment_are_listed_first(napmem_home: P
     name, s = run(napmem_home, store, ["1", "1"], {"OPENAI_API_KEY": "sk-o"}, fake_fetch(openai_style("gpt-4o")))
     assert name == "openai" and s.secrets_asked == []
     first = next(line for line in s.said if line.startswith("  1."))
-    assert "OpenAI" in first and "(key found)" in first
-    assert "Found API keys in your environment for: OpenAI" in s.text
+    assert "OpenAI" in first and "key found in $OPENAI_API_KEY" in first
+    
+
+def test_repicking_a_saved_model_with_a_newly_typed_key_replaces_the_stored_key(napmem_home: Path, store: Path):
+    P.save_profile("deepseek", "deepseek/deepseek-chat", api_key="stale", home=napmem_home, profile_store_dir=store)
+    P.update_profile_key("deepseek", "", profile_store_dir=store)                # key lost/blank: provider shows "needs a key"
+    s = Script(["new-key", "1"])
+    name = O.select_model(napmem_home, s.io(), env={}, fetch=fake_fetch(openai_style("deepseek-chat", "deepseek-flash")),
+                          profile_store_dir=store, preselect="deepseek")
+    assert name == "deepseek" and s.secrets_asked == ["DeepSeek API key (input hidden): "]
+    assert P.profile_api_key("deepseek", store) == "new-key"
+    assert [r["name"] for r in P.list_profiles(napmem_home, store)] == ["deepseek"]

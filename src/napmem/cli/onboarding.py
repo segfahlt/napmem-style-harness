@@ -179,14 +179,50 @@ def choose_model(models: list[str], io: IO) -> str:
         shown = models
 
 
-def _choose_provider(io: IO, env: Mapping[str, str]) -> Optional[Provider]:
-    with_key = [p for p in PROVIDERS if p.env_var and env.get(p.env_var)]
-    io.say("No model is set up yet. Let's pick one (this is saved; you won't be asked again).")
-    if with_key:
-        io.say("Found API keys in your environment for: " + ", ".join(p.label for p in with_key))
-    ordered = with_key + [p for p in PROVIDERS if p not in with_key]
-    for i, p in enumerate(ordered, 1):
-        io.say(f"  {i}. {p.label}" + ("   (key found)" if p in with_key else ""))
+@dataclass(frozen=True)
+class Status:
+    provider: Provider
+    key: Optional[str]          # a usable key, if one is already available
+    note: str                   # shown beside the provider in the menu
+
+
+def provider_statuses(home: Path, env: Mapping[str, str], profile_store_dir: Optional[Path] = None) -> list[Status]:
+    """Each known provider with whatever key is already available: the environment wins, then a saved profile."""
+    saved: dict[str, tuple[str, str]] = {}
+    try:
+        for row in profiles_mod.list_profiles(home, profile_store_dir):
+            key = profiles_mod.profile_api_key(row["name"], profile_store_dir)
+            if key and row["provider"] not in saved:
+                saved[row["provider"]] = (row["name"], key)
+    except Exception:  # noqa: BLE001 - a broken profile store must not stop setup
+        saved = {}
+    out: list[Status] = []
+    for p in PROVIDERS:
+        if p.env_var is None:
+            out.append(Status(p, None, "local, no key needed"))
+        elif env.get(p.env_var):
+            out.append(Status(p, env[p.env_var], f"key found in ${p.env_var}"))
+        elif p.name in saved:
+            out.append(Status(p, saved[p.name][1], f"key saved in profile '{saved[p.name][0]}'"))
+        else:
+            out.append(Status(p, None, "needs a key"))
+    return out
+
+
+def _pick_provider(io: IO, statuses: list[Status], preselect: Optional[str], current: Optional[str], header: str) -> Optional[Status]:
+    """A Status, or None for 'something else'."""
+    if preselect:
+        wanted = preselect.lower()
+        hits = [st for st in statuses if st.provider.name == wanted] or [st for st in statuses if st.provider.name.startswith(wanted)]
+        if len(hits) == 1:
+            return hits[0]
+        io.say(f"'{preselect}' is not one provider name here; here is the full list.")
+    io.say(header)
+    if current:
+        io.say(f"current model: {current}")
+    ordered = [st for st in statuses if st.key] + [st for st in statuses if not st.key]   # providers with a key first
+    for i, st in enumerate(ordered, 1):
+        io.say(f"  {i}. {st.provider.label:<24} ({st.note})")
     io.say(f"  {len(ordered) + 1}. Something else (type a litellm model name yourself)")
     while True:
         answer = _ask(io, "provider (number): ")
@@ -204,36 +240,47 @@ def _unique_name(base: str, home: Path, profile_store_dir: Optional[Path]) -> st
     return name
 
 
-def run(home: Path, io: IO, env: Optional[Mapping[str, str]] = None, fetch: Optional[Fetch] = None,
-        profile_store_dir: Optional[Path] = None) -> str:
-    """Interactive setup. Saves a profile and makes it the default. Returns the profile name.
+FIRST_RUN_HEADER = "No model is set up yet. Let's pick one (this is saved; you won't be asked again)."
+SWITCH_HEADER = "Switch to which provider?"
+
+
+def select_model(home: Path, io: IO, env: Optional[Mapping[str, str]] = None, fetch: Optional[Fetch] = None,
+                 profile_store_dir: Optional[Path] = None, preselect: Optional[str] = None,
+                 current: Optional[str] = None, header: str = FIRST_RUN_HEADER) -> str:
+    """Interactive provider -> key -> model choice. Returns the name of a saved profile for that model
+    (an existing one is reused; otherwise a new one is saved, never overwriting another).
 
     Raises :class:`SetupCancelled`; nothing is saved unless the whole flow completed."""
     env = os.environ if env is None else env
-    provider = _choose_provider(io, env)
+    statuses = provider_statuses(home, env, profile_store_dir)
+    chosen = _pick_provider(io, statuses, preselect, current, header)
     api_key: Optional[str] = None
+    typed_key = False
     base_url: Optional[str] = None
 
-    if provider is None:                                   # free-form litellm name
+    if chosen is None:                                      # free-form litellm name
         model = _ask(io, "litellm model name, e.g. openai/gpt-4o-mini: ")
         if "/" not in model:
             raise SetupCancelled
         provider_label = profiles_mod.derive_provider(model)
         env_var = f"{provider_label.upper()}_API_KEY"
-        api_key = env.get(env_var) or _secret(io, f"API key for {provider_label} (input hidden; empty to rely on ${env_var}): ") or None
-        profile_name = _unique_name(provider_label, home, profile_store_dir)
+        api_key = env.get(env_var)
+        if not api_key:
+            api_key = _secret(io, f"API key for {provider_label} (input hidden; empty to rely on ${env_var}): ") or None
+            typed_key = api_key is not None
     else:
+        provider = chosen.provider
         provider_label = provider.name
         if provider.name == "ollama":
             base_url = _ask(io, f"Ollama URL [{OLLAMA_DEFAULT_URL}]: ") or OLLAMA_DEFAULT_URL
+        elif chosen.key:
+            api_key = chosen.key
+            io.say(f"Using the {chosen.note}.")
         else:
-            if env.get(provider.env_var or ""):
-                api_key = env[provider.env_var]
-                io.say(f"Using the key in ${provider.env_var}.")
-            else:
-                api_key = _secret(io, f"{provider.label} API key (input hidden): ")
-                if not api_key:
-                    raise SetupCancelled
+            api_key = _secret(io, f"{provider.label} API key (input hidden): ")
+            typed_key = True
+            if not api_key:
+                raise SetupCancelled
         while True:
             try:
                 models = list_models(provider, api_key, base_url, fetch)
@@ -245,7 +292,9 @@ def run(home: Path, io: IO, env: Optional[Mapping[str, str]] = None, fetch: Opti
                     if provider.name == "ollama":
                         base_url = _ask(io, f"Ollama URL [{OLLAMA_DEFAULT_URL}]: ") or OLLAMA_DEFAULT_URL
                     else:
-                        api_key = _secret(io, f"{provider.label} API key (input hidden): ") or api_key
+                        new_key = _secret(io, f"{provider.label} API key (input hidden): ")
+                        if new_key:
+                            api_key, typed_key = new_key, True
                 elif choice.startswith("t"):
                     models = []
                     break
@@ -259,14 +308,34 @@ def run(home: Path, io: IO, env: Optional[Mapping[str, str]] = None, fetch: Opti
             if not model_id:
                 raise SetupCancelled
         model = litellm_name(provider, model_id)
-        profile_name = _unique_name(provider.name, home, profile_store_dir)
 
-    profiles_mod.save_profile(profile_name, model, provider=provider_label, api_key=api_key,
+    for row in profiles_mod.list_profiles(home, profile_store_dir):       # same model already saved: reuse it
+        if row["model"] == model:
+            if typed_key and api_key:
+                profiles_mod.update_profile_key(row["name"], api_key, profile_store_dir=profile_store_dir)
+            return row["name"]
+    name = _unique_name(provider_label, home, profile_store_dir)
+    profiles_mod.save_profile(name, model, provider=provider_label, api_key=api_key,
                               ollama_base_url=base_url, home=home, profile_store_dir=profile_store_dir)
-    profiles_mod.use_profile(profile_name, home=home, profile_store_dir=profile_store_dir)
-    io.say(f"Saved profile '{profile_name}' ({model}) as your default. Change it later with /profile, "
-           "or re-run setup by deleting it.")
-    return profile_name
+    return name
+
+
+def run(home: Path, io: IO, env: Optional[Mapping[str, str]] = None, fetch: Optional[Fetch] = None,
+        profile_store_dir: Optional[Path] = None) -> str:
+    """First-run setup: choose a model, save it, make it the default. Returns the profile name."""
+    name = select_model(home, io, env=env, fetch=fetch, profile_store_dir=profile_store_dir)
+    profiles_mod.use_profile(name, home=home, profile_store_dir=profile_store_dir)
+    row = next(r for r in profiles_mod.list_profiles(home, profile_store_dir) if r["name"] == name)
+    io.say(f"Saved profile '{name}' ({row['model']}) as your default. Switch any time with /model.")
+    return name
+
+
+def provider_hints(home: Path, env: Optional[Mapping[str, str]] = None, profile_store_dir: Optional[Path] = None) -> list[tuple[str, str]]:
+    """(provider name, status note) for the ``/model`` completion menu."""
+    try:
+        return [(st.provider.name, st.note) for st in provider_statuses(home, os.environ if env is None else env, profile_store_dir)]
+    except Exception:  # noqa: BLE001 - completion must never break typing
+        return []
 
 
 def ensure_key(resolved: "profiles_mod.ResolvedModel", home: Path, io: IO, env: Optional[Mapping[str, str]] = None,

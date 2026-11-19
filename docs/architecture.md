@@ -97,13 +97,30 @@ conversation live via an additive `extra_callbacks` seam that
 supports switching models mid-session via `/profile <name>` -- see
 `docs/episode-architecture.md` for both.
 
+The chat window shows the *conversation*, not the agent's internals: the
+assistant's answers and the user's turns are kept, while tool calls,
+observations and private reasoning are routed by `napmem.activity.ActivityLog`
+to a per-session file (`NAPMEM_HOME/activity/<session_id>.log`, flushed per
+line, ANSI-stripped). Both the line-mode `TerminalEchoCallback` (given an
+activity log, tool lines go to it and only answers stay on stdout) and the
+opt-in `--tui`/`nsh` Textual front-end (`cli/tui/`: a visualizer that mounts
+colorized turns + Markdown and streams tool detail to the same log, with a
+`Ctrl-A` panel that tails it) share that one sink. `--activity off` or
+`--incognito` writes nothing; `/activity` prints the path for a separate
+`tail -f`.
+
 Two napmem-side storefronts extend that driver:
 
 - **MCP servers** (`napmem.mcp`): registered once via `napmem mcp add`,
   persisted at `NAPMEM_HOME/mcp.json` (`0600`), and attached to every
   `Agent` as `mcp_config`. OpenHands turns each enabled server into agent
   tools at run time, and re-connects the same servers when a conversation is
-  resumed.
+  resumed. Because the SDK connects lazily on the *first* turn, `chat` calls
+  `mcp.prewarm` during startup (before the prompt) so the first-time `uvx`
+  resolve and server start happen then, not mid-conversation; the stdio
+  servers' startup banner (written to stderr) is diverted -- discarded during
+  prewarm, and sent to the activity log for the real first-turn connect -- so
+  it never prints into the chat window.
 - **Session resume** (`napmem.session_registry`): every `chat` run writes a
   small `sessions.json` sidecar mapping its napmem `session_id` to the
   OpenHands conversation identity (conversation UUID + persistence dir +

@@ -16,3 +16,17 @@ def napmem_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 @pytest.fixture
 def fixtures_dir() -> Path:
     return Path(__file__).parent / "fixtures"
+
+
+@pytest.fixture(autouse=True)
+def _dummy_provider_keys(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Give every test a dummy provider API key.
+
+    ``napmem chat`` refuses to start a *non-interactive* session with no key
+    (it prints platform-aware setup guidance and exits). Tests drive ``chat``
+    non-interactively with a faked agent/conversation and never call the real
+    API, so a placeholder key keeps them exercising the code path they mean to
+    test (slash commands, resume, etc.) rather than the key guard.
+    """
+    for var in ("DEEPSEEK_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY"):
+        monkeypatch.setenv(var, "sk-test-dummy")

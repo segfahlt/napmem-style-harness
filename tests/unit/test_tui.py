@@ -1,0 +1,393 @@
+"""Headless tests for the ``napmem chat --tui`` layer (Textual + visualizer).
+
+Skipped entirely if the ``napmem[tui]`` extra (``textual``) or the
+``openhands`` extra (for real SDK event objects) is not installed.
+"""
+
+from __future__ import annotations
+
+import asyncio
+
+import pytest
+
+pytest.importorskip("textual")
+openhands_sdk = pytest.importorskip("openhands.sdk")
+
+from textual.widgets import Static  # noqa: E402
+
+from napmem.cli.tui.app import ChatTUI  # noqa: E402
+from napmem.cli.tui.visualizer import COLORS, NapmemVisualizer  # noqa: E402
+from napmem.cli.tui.widgets import Collapsible  # noqa: E402
+
+
+def _message_event(role: str, text: str):
+    from openhands.sdk.event.llm_convertible.message import MessageEvent
+    from openhands.sdk.llm import Message, TextContent
+
+    return MessageEvent.model_construct(
+        id="e", timestamp="t", source=role,
+        llm_message=Message(role=role, content=[TextContent(text=text)]),
+    )
+
+
+def _action_event(tool_name: str, thought: str | None = None):
+    from openhands.sdk.event.llm_convertible.action import ActionEvent
+    from openhands.sdk.llm import TextContent
+
+    return ActionEvent.model_construct(
+        id="a", timestamp="t", source="agent", tool_name=tool_name,
+        tool_call_id="c1", action=None, tool_call=None,
+        thought=[TextContent(text=thought)] if thought else [],
+        reasoning_content=None,
+    )
+
+
+def test_colors_are_distinct_per_role():
+    # The whole point of the visual request: user / assistant / reasoning differ.
+    assert COLORS["user"] != COLORS["assistant"]
+    assert COLORS["assistant"] != COLORS["reasoning"]
+    assert COLORS["user"] != COLORS["reasoning"]
+
+
+def test_visualizer_renders_events_into_widgets():
+    async def run():
+        viz = NapmemVisualizer()  # no activity log -> inline collapsibles (legacy)
+        app = ChatTUI(run_turn=lambda line: None, should_exit=lambda line: line == "exit", visualizer=viz)
+        async with app.run_test(size=(100, 40)) as pilot:
+            await pilot.pause()
+            viz.on_event(_message_event("user", "find the latest python release"))
+            viz.on_event(_action_event("terminal", thought="search first, then fetch"))
+            viz.on_event(_message_event("assistant", "**3.15.2** released.\n\n- source: python.org"))
+            await pilot.pause()
+            log = app.query_one("#log")
+            collapsibles = list(log.query(Collapsible))
+            statics = list(log.query(Static))
+
+            # Without an activity log, reasoning + tool call stay as (collapsed) collapsibles.
+            assert len(collapsibles) == 2
+            assert all(c.collapsed for c in collapsibles)
+            # User + assistant are both plain (colored) Static lines; no Markdown widget.
+            assert len(statics) >= 2
+            titles = [str(c.title) for c in collapsibles]
+            assert any("reasoning" in t for t in titles)
+            assert any("terminal" in t for t in titles)
+
+    asyncio.run(run())
+
+
+def test_visualizer_routes_tool_traffic_to_activity_file(tmp_path):
+    """With an activity log, tool calls/output/reasoning go to the file, not the transcript."""
+    from napmem.activity import ActivityLog
+
+    log_path = tmp_path / "activity.log"
+
+    async def run():
+        viz = NapmemVisualizer(activity=ActivityLog(log_path))
+        app = ChatTUI(run_turn=lambda line: None, should_exit=lambda line: line == "exit", visualizer=viz)
+        async with app.run_test(size=(100, 40)) as pilot:
+            await pilot.pause()
+            viz.on_event(_message_event("user", "do the thing"))
+            viz.on_event(_action_event("terminal", thought="plan it"))
+            viz.on_event(_message_event("assistant", "done."))
+            await pilot.pause()
+            log = app.query_one("#log")
+            # No inline collapsibles for the tool call -- its detail is in the file.
+            assert list(log.query(Collapsible)) == []
+            # Exactly one dim marker line about the terminal call appears in the transcript.
+            statics = [s for s in log.query(Static)]
+            rendered = [str(s.render()) for s in statics]
+            assert any("terminal" in r for r in rendered)
+
+    asyncio.run(run())
+    text = log_path.read_text(encoding="utf-8")
+    assert "[thinking] plan it" in text
+    assert "[tool] terminal" in text
+
+
+def test_activity_marker_and_answer_are_colorized():
+    from napmem.cli.tui.colors import assistant_answer, user_line
+
+    answer = assistant_answer("# Heading\n\n- a bullet with `code`")
+    # Body/markup styles are baked in as spans (headings/bullets get their own color).
+    assert answer.spans, "assistant answer should carry styling spans"
+    assert any(s.style for s in answer.spans)
+    # user line has the user color baked in.
+    line = user_line("hi")
+    assert line.spans and line.spans[0].style is not None
+    # color=False yields a plain Text with no spans.
+    plain = assistant_answer("**bold**", color=False)
+    assert plain.spans == []
+
+
+def test_activity_panel_toggles_and_tails_the_file(tmp_path):
+    from napmem.activity import ActivityLog
+
+    log_path = tmp_path / "activity.log"
+    writer = ActivityLog(log_path)
+    writer.write("[tool] terminal ls -la")
+
+    async def run():
+        app = ChatTUI(
+            run_turn=lambda line: None,
+            should_exit=lambda line: line == "exit",
+            activity_path=log_path,
+        )
+        async with app.run_test(size=(100, 40)) as pilot:
+            await pilot.pause()
+            activity = app.query_one("#activity")
+            assert not activity.has_class("-visible")
+            app.action_toggle_activity()
+            await pilot.pause()
+            assert activity.has_class("-visible")
+            # A new line appended after opening is picked up by the poller.
+            writer.write("[result] terminal file1 file2")
+            app._poll_activity()
+            await pilot.pause()
+            app.action_toggle_activity()
+            await pilot.pause()
+            assert not activity.has_class("-visible")
+
+    asyncio.run(run())
+
+
+def test_chat_tui_input_runs_turn_on_worker_and_exits():
+    calls: list[str] = []
+
+    def run_turn(line: str) -> None:
+        calls.append(line)
+
+    async def run():
+        app = ChatTUI(
+            run_turn=run_turn,
+            should_exit=lambda line: line.strip() in {"exit", "quit"},
+            banner="test banner",
+        )
+        async with app.run_test(size=(100, 30)) as pilot:
+            await pilot.pause()
+            prompt = app.query_one("#prompt")
+            prompt.value = "hello"
+            await pilot.press("enter")
+            for _ in range(100):
+                await pilot.pause(0.02)
+                if calls:
+                    break
+            assert calls == ["hello"]
+            # after the worker finishes, the app is idle again
+            for _ in range(100):
+                await pilot.pause(0.02)
+                if not app._busy:
+                    break
+            assert app._busy is False
+            prompt.value = "exit"
+            await pilot.press("enter")
+            await pilot.pause()
+        return calls
+
+    result = asyncio.run(run())
+    assert result == ["hello"]
+
+
+def test_toggle_all_action_expands_then_collapses():
+    async def run():
+        viz = NapmemVisualizer()
+        app = ChatTUI(run_turn=lambda line: None, should_exit=lambda line: line == "exit", visualizer=viz)
+        async with app.run_test(size=(100, 40)) as pilot:
+            await pilot.pause()
+            viz.on_event(_action_event("terminal", thought="one"))
+            viz.on_event(_action_event("file_editor", thought="two"))
+            await pilot.pause()
+            log = app.query_one("#log")
+            colls = list(log.query(Collapsible))
+            assert all(c.collapsed for c in colls)
+            app.action_toggle_all()  # any collapsed -> expand all
+            await pilot.pause()
+            assert all(not c.collapsed for c in log.query(Collapsible))
+            app.action_toggle_all()  # none collapsed -> collapse all
+            await pilot.pause()
+            assert all(c.collapsed for c in log.query(Collapsible))
+
+    asyncio.run(run())
+
+
+# -- prompt info bar + prompt highlighting ------------------------------------
+
+
+def test_info_fields_and_formatting():
+    from napmem.cli.tui.infobar import (
+        ContextUsage,
+        build_fields,
+        format_tokens,
+        model_context_window,
+    )
+
+    assert format_tokens(131072) == "131k"
+    assert format_tokens(8192) == "8k"
+    assert format_tokens(1500000) == "2M"
+    assert format_tokens(999) == "999"
+    assert format_tokens(None) is None and format_tokens(0) is None
+
+    # live usage with a fallback window -> "used/window (pct)"
+    f = build_fields(provider="deepseek", model="deepseek-chat",
+                     usage=ContextUsage(used=12000, window=131072))
+    assert f.provider == "deepseek" and f.model == "deepseek-chat"
+    assert f.context == "12k/131k (9%)"
+
+    # no usage yet, but a known window -> just the ceiling (label adds "ctx")
+    f2 = build_fields(provider="p", model="m", fallback_window=131072)
+    assert f2.context == "131k"
+
+    # totally unknown -> no context field (never a placeholder)
+    f3 = build_fields(provider="p", model="m")
+    assert f3.context is None
+    # litellm may or may not know a made-up model; either None or an int.
+    w = model_context_window("definitely/not-a-real-model-xyz")
+    assert w is None or isinstance(w, int)
+
+
+def test_context_usage_reads_metrics_and_never_raises():
+    from napmem.cli.tui.infobar import context_usage
+
+    class _Tok:
+        prompt_tokens = 5000
+        context_window = 100000
+
+    class _M:
+        token_usages = [_Tok()]
+        accumulated_token_usage = None
+        accumulated_cost = 0.0123
+
+    class _Stats:
+        def get_combined_metrics(self):
+            return _M()
+
+    class _State:
+        stats = _Stats()
+
+    u = context_usage(_State())
+    assert u.used == 5000 and u.window == 100000 and u.pct == 5
+    assert round(u.cost, 4) == 0.0123
+
+    class _Bad:
+        @property
+        def stats(self):
+            raise RuntimeError("no metrics yet")
+
+    assert context_usage(_Bad()).used is None  # degrades, never raises
+
+
+def test_info_bar_color_and_plain():
+    from napmem.cli.tui.colors import info_bar
+    from napmem.cli.tui.infobar import build_fields
+
+    f = build_fields(provider="deepseek", model="deepseek-chat", profile="work",
+                     fallback_window=131072)
+    styled = info_bar(f)
+    assert "deepseek" in styled.plain and "deepseek-chat" in styled.plain
+    assert styled.spans  # colored
+    plain = info_bar(f, color=False)
+    assert plain.spans == []
+    assert "deepseek-chat [work]" in plain.plain
+
+
+def test_tui_shows_and_updates_info_bar():
+    from napmem.cli.tui.infobar import build_fields
+    from napmem.cli.tui.colors import info_bar
+
+    async def run():
+        app = ChatTUI(run_turn=lambda line: None, should_exit=lambda line: False,
+                      info_text=info_bar(build_fields(provider="p", model="m1", fallback_window=8000)))
+        async with app.run_test(size=(100, 20)) as pilot:
+            await pilot.pause()
+            bar = app.query_one("#infobar")
+            assert "m1" in str(bar.render()) and "8k" in str(bar.render())
+            # Update to a different model/usage, like after a turn or /profile.
+            from napmem.cli.tui.infobar import ContextUsage
+            app.set_info(info_bar(build_fields(provider="p", model="m2",
+                                               usage=ContextUsage(used=4000, window=8000))))
+            await pilot.pause()
+            rendered = str(app.query_one("#infobar").render())
+            assert "m2" in rendered and "50%" in rendered
+
+    asyncio.run(run())
+
+
+def test_stamped_prompt_colors_the_stamp(monkeypatch):
+    from datetime import datetime
+    from napmem.cli import chat_input
+
+    fixed = datetime(2026, 11, 18, 14, 52, 3)
+    colored = chat_input.stamped_prompt(now=lambda: fixed, color=True)()
+    assert colored.startswith("\x1b[")
+    assert "2026-11-18 14:52:03" in colored
+    assert chat_input._PROMPT_ANSI_RESET in colored
+    # the suffix is outside the highlight (after the reset)
+    assert colored.endswith("> ")
+
+    plain = chat_input.stamped_prompt(now=lambda: fixed, color=False)()
+    assert plain == "2026-11-18 14:52:03 > "
+    assert "\x1b[" not in plain
+
+
+def test_tui_profile_switch_updates_info_bar_and_notifies_caller():
+    """A TUI /profile switch must refresh the info bar and tell the caller, so
+    the active model (used for the bar and post-session assembly) stays in sync."""
+    from napmem.cli.tui.session import _Session, _handle_line
+    from napmem.cli.tui.infobar import InfoFields
+
+    class _FakeLLM:
+        pass
+
+    class _FakeAgent:
+        def model_copy(self, update=None):
+            return self
+
+    class _FakeConv:
+        agent = _FakeAgent()
+
+        def send_message(self, *a, **k):
+            pass
+
+        def run(self):
+            pass
+
+    switched = {}
+
+    class _Profiles:
+        def resolve_llm(self, home, profile_name=None):
+            return type("R", (), {"model": "deepseek-chat", "provider": "deepseek",
+                                   "profile_name": profile_name, "system_prompt": None})()
+
+        def build_llm(self, resolved):
+            return _FakeLLM()
+
+    class _App:
+        def __init__(self):
+            self.info = None
+            self.lines = []
+
+        def write_line(self, text):
+            self.lines.append(text)
+
+        def set_info(self, text):
+            self.info = text
+
+    # info() reports whatever model the caller currently considers active -- here
+    # it reflects the 'switched' dict that on_model_change updates.
+    def info():
+        return InfoFields(provider="deepseek", model="deepseek-chat",
+                          profile=switched.get("profile"))
+
+    def on_model_change(resolved):
+        switched["profile"] = resolved.profile_name
+
+    s = _Session(conversation=_FakeConv(), home=__import__("pathlib").Path("."),
+                 workdir=__import__("pathlib").Path("."), profiles_mod=_Profiles(),
+                 mcp_mod=None, list_known_workspaces=lambda: [], mark_session_archived=lambda *a, **k: None,
+                 info=info, on_model_change=on_model_change)
+    s.app = _App()
+    _handle_line(s, "/profile work")
+
+    assert switched.get("profile") == "work"          # caller notified
+    assert s.app.info is not None
+    assert "work" in str(s.app.info)                  # info bar refreshed with new profile
+    assert any("switched to 'work'" in line for line in s.app.lines)

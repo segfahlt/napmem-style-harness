@@ -20,7 +20,9 @@ which is therefore lazy-imported (so ``napmem mcp list`` works without the
 
 from __future__ import annotations
 
+import contextlib
 import json
+import threading
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
@@ -197,3 +199,86 @@ def load_mcp_config(home: Optional[Path] = None) -> dict[str, Any]:
         name: MCPServer.model_validate(_raw_server(server))
         for name, server in sidecar["servers"].items()
     }
+
+
+def _stderr_sink(path: Optional[Path]):
+    """A writable real file (not a StringIO) for subprocess stderr, or ``os.devnull``.
+
+    fastmcp hands the *subprocess's* stderr straight to whatever ``sys.stderr``
+    is when the MCP transport is created, and a non-fd sink (a ``StringIO``)
+    makes the stdio client fail. A real file -- or devnull -- works, and is what
+    lets us capture a server's startup banner away from the chat window.
+    """
+    import os
+
+    if path is None:
+        return open(os.devnull, "w")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return open(path, "a", encoding="utf-8", errors="replace")
+
+
+# `prepare_mcp_stderr` swaps the process-global `sys.stderr`, so a background
+# prewarm and a foreground first-turn connect must never overlap their redirects.
+# Every user of it serializes on this lock.
+_STDERR_REDIRECT_LOCK = threading.Lock()
+
+
+@contextlib.contextmanager
+def prepare_mcp_stderr(mcp_config: dict[str, Any], path: Optional[Path]):
+    """Context manager that diverts MCP server stderr during a connect.
+
+    Use it around the code that first materializes MCP tools (the SDK connects
+    to the servers then, and stdio servers like the DuckDuckGo one print a long
+    startup banner to stderr). Everything they write goes to ``path`` (the
+    activity log) if given, else to the null device -- never the chat window.
+    A no-op when there are no servers configured.
+
+    Note this swaps the process-global ``sys.stderr`` (that is the only handle
+    fastmcp gives us), so it is serialized on a module lock: two concurrent
+    connects cannot nest their redirects.
+    """
+    if not mcp_config:
+        yield
+        return
+    with _STDERR_REDIRECT_LOCK:
+        sink = _stderr_sink(path)
+        try:
+            with contextlib.redirect_stderr(sink):
+                yield
+        finally:
+            try:
+                sink.close()
+            except Exception:
+                pass
+
+
+def prewarm(mcp_config: dict[str, Any], *, stderr_path: Optional[Path] = None,
+            timeout: float = 60.0) -> bool:
+    """Connect to the MCP servers once, ahead of the first turn, so the slow
+    first-time ``uvx`` resolve/download and server startup happen *during*
+    ``nsh`` startup rather than blocking your first prompt.
+
+    Best-effort: any failure is swallowed (returns ``False``) -- a server that
+    is down should not stop you chatting; the real connect on the first turn
+    will surface it. The server's stderr is diverted to ``stderr_path`` (the
+    activity log) or the null device, so its banner never reaches the chat
+    window. Intended to be called from a background thread.
+    """
+    if not mcp_config:
+        return False
+    try:
+        from openhands.sdk.mcp.utils import create_mcp_tools
+    except Exception:
+        return False
+    try:
+        with prepare_mcp_stderr(mcp_config, stderr_path):
+            client = create_mcp_tools(mcp_config, timeout=timeout)
+        try:
+            client.sync_close()
+        except Exception:
+            pass
+        return True
+    except Exception:
+        return False
+
+

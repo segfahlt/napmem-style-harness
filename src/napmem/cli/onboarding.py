@@ -357,15 +357,41 @@ def provider_hints(home: Path, env: Optional[Mapping[str, str]] = None, profile_
         return []
 
 
+def api_key_env_var(provider: str) -> str:
+    return f"{provider.upper()}_API_KEY"
+
+
+def missing_key_help(provider: str) -> str:
+    """Platform-aware instructions for supplying a provider's API key.
+
+    napmem reads keys only from the ``<PROVIDER>_API_KEY`` environment variable
+    (or a saved profile). The way you *set* an env var differs by shell, and
+    Windows and WSL do NOT share environment variables by default -- so this
+    spells out the exact command for the common cases instead of leaving the
+    user to guess. Multi-line; callers print it as-is.
+    """
+    var = api_key_env_var(provider)
+    return (
+        f"No {provider} API key found (looked in the profile and ${var}).\n"
+        f"Set it in your shell and restart:\n"
+        f"  Linux / WSL (bash/zsh):   export {var}=sk-...\n"
+        f"  PowerShell (Windows):     $env:{var} = \"sk-...\"\n"
+        f"  cmd.exe (Windows):        set {var}=sk-...\n"
+        f"Note: Windows and WSL don't share env vars -- if you run napmem inside WSL, "
+        f"set it in WSL (e.g. ~/.bashrc); setting it in PowerShell won't reach a WSL shell "
+        f"unless you forward it via WSLENV."
+    )
+
+
 def ensure_key(resolved: "profiles_mod.ResolvedModel", home: Path, io: IO, env: Optional[Mapping[str, str]] = None,
                profile_store_dir: Optional[Path] = None) -> "profiles_mod.ResolvedModel":
     """If the chosen model has no API key anywhere, ask for one (and offer to keep it in the profile)."""
     env = os.environ if env is None else env
     if resolved.api_key or resolved.ollama_base_url or resolved.provider in ("ollama", "unknown"):
         return resolved
-    if env.get(f"{resolved.provider.upper()}_API_KEY"):
+    if env.get(api_key_env_var(resolved.provider)):
         return resolved
-    io.say(f"There is no API key for {resolved.provider} (looked in the profile and ${resolved.provider.upper()}_API_KEY).")
+    io.say(missing_key_help(resolved.provider))
     key = _secret(io, f"{resolved.provider} API key (empty to continue without): ")
     if not key:
         return resolved

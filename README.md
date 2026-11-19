@@ -62,6 +62,81 @@ uv run napmem profile save mine --model deepseek/deepseek-flash
 uv run napmem profile use mine
 ```
 
+### API keys come from the environment
+
+napmem reads a provider's key **only** from `<PROVIDER>_API_KEY` (e.g. `DEEPSEEK_API_KEY`),
+or from a key you saved into a profile. Set the env var in the shell you launch from:
+
+```bash
+# Linux / WSL (bash/zsh) -- put this in ~/.bashrc to persist
+export DEEPSEEK_API_KEY=sk-...
+
+# Windows PowerShell
+$env:DEEPSEEK_API_KEY = "sk-..."
+
+# Windows cmd.exe
+set DEEPSEEK_API_KEY=sk-...
+```
+
+Windows and WSL do **not** share environment variables by default: if you run napmem
+inside WSL, set the key in WSL (e.g. `~/.bashrc`); setting it in PowerShell won't reach
+a WSL shell unless you forward it via `WSLENV`. If a key is missing, `napmem` prints these
+exact instructions instead of failing opaquely.
+
+### The short daily command: `nsh`
+
+`nsh` is `napmem chat` with the full-screen TUI on by default, so day-to-day use is one
+short command (install it once with `uv tool install --editable . ...`, see `setup.md`):
+
+```bash
+nsh
+```
+
+Interface and other defaults are remembered in `~/.napmem/settings.json` and editable
+from inside a session (they apply to the *next* start):
+
+```text
+/settings                 # show current settings
+/settings tui off         # use the plain line interface by default
+/settings resume auto     # auto-continue the last session in this workspace
+/settings resume never    # always start fresh
+/settings workspace ~/proj
+```
+
+`--tui`/`--no-tui` and `--new`/`--resume` on the command line override the saved values
+for that run.
+
+**A quiet chat window.** The transcript shows the *conversation* -- your turns in
+gold, the agent's answers in blue with Markdown (headings, bullets, code) tinted so
+structure is visible. The agent's "working" traffic -- every tool call, its output,
+and its private reasoning -- does **not** clutter that window. It is written to a
+per-session file instead:
+
+```text
+/settings activity auto   # default: NAPMEM_HOME/activity/<session>.log
+/settings activity off    # never write one
+/settings activity ~/logs/agent.log   # or pick the file
+/settings color off       # plain monochrome transcript
+```
+
+In the TUI, `Ctrl-A` toggles a panel that tails that file; in either interface,
+`/activity` prints its exact path so you can `tail -f` it in a second terminal.
+In line mode the tool lines go to the file and only the assistant's answers appear
+on screen. `--activity FILE` (or `--activity off`) overrides the saved setting for a
+single run; an `--incognito` session never writes one.
+
+MCP servers are warmed up **during startup, before your prompt**, not on your first
+turn -- so the first-time `uvx` package download and the server's `DuckDuckGo MCP
+Server initialized: ...` banner no longer pop into the chat window when you send your
+first message. The first-turn connection's banner is routed to the activity log too.
+
+In the TUI, a one-line **info bar under the prompt** always shows what you're talking
+to and how full its context is -- e.g. `provider deepseek · model deepseek-chat ·
+profile work · ctx 12k/131k (9%)` -- refreshed after every turn and on `/profile`
+switches (the context ceiling comes from litellm; the live fill from the SDK's own
+token metrics). In line mode the `date >` prompt is highlighted (gold) so it stands out;
+`/settings color off` disables all of this colouring.
+
 **Then just chat.** `chat` is the actual daily-driver: a real, multi-turn
 interactive session, fully captured, that automatically turns itself into
 an episode (and runs model-based extraction against it) the moment you end

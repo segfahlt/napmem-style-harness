@@ -137,3 +137,67 @@ def test_cli_add_rejects_incomplete(napmem_home: Path) -> None:
     res = runner.invoke(cli_main.app, ["mcp", "add", "bad", "--transport", "stdio"])
     assert res.exit_code == 1
     assert "require --command" in res.output
+
+
+# -- MCP stderr diversion + prewarm ------------------------------------------
+# These keep a stdio server's startup banner out of the chat window and let the
+# (slow, first-time) uvx resolve happen during startup instead of on turn one.
+
+
+def test_prepare_mcp_stderr_noop_without_servers(tmp_path: Path) -> None:
+    import sys
+    before = sys.stderr
+    with mcp_mod.prepare_mcp_stderr({}, tmp_path / "x.log"):
+        assert sys.stderr is before        # untouched when nothing to connect to
+    assert sys.stderr is before
+
+
+def test_prepare_mcp_stderr_diverts_to_file_while_inside(tmp_path: Path) -> None:
+    import sys
+    log = tmp_path / "activity.log"
+    real = sys.stderr
+    with mcp_mod.prepare_mcp_stderr({"s": object()}, log):
+        assert sys.stderr is not real              # redirected to a real file
+        sys.stderr.write("DuckDuckGo MCP Server initialized:\n")
+    assert sys.stderr is real                      # restored on exit
+    assert "DuckDuckGo MCP Server initialized" in log.read_text(encoding="utf-8")
+
+
+def test_prepare_mcp_stderr_devnull_without_path(tmp_path: Path) -> None:
+    import sys
+    real = sys.stderr
+    with mcp_mod.prepare_mcp_stderr({"s": object()}, None):
+        assert sys.stderr is not real
+        sys.stderr.write("this goes nowhere\n")   # must not raise
+    assert sys.stderr is real
+
+
+def test_prewarm_empty_config_is_false() -> None:
+    assert mcp_mod.prewarm({}) is False
+
+
+def test_prewarm_swallows_connect_errors(monkeypatch) -> None:
+    import openhands.sdk.mcp.utils as utils
+
+    def boom(*a, **k):
+        raise RuntimeError("server down")
+
+    monkeypatch.setattr(utils, "create_mcp_tools", boom)
+    # A dead server must not raise; prewarm is best-effort.
+    assert mcp_mod.prewarm({"s": object()}) is False
+
+
+def test_prewarm_closes_client_on_success(monkeypatch) -> None:
+    import openhands.sdk.mcp.utils as utils
+
+    closed = {"n": 0}
+
+    class _Client:
+        tools = []
+
+        def sync_close(self):
+            closed["n"] += 1
+
+    monkeypatch.setattr(utils, "create_mcp_tools", lambda cfg, timeout=60.0: _Client())
+    assert mcp_mod.prewarm({"s": object()}) is True
+    assert closed["n"] == 1

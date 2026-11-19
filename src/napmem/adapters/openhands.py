@@ -41,13 +41,16 @@ import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterator, Optional
+from typing import TYPE_CHECKING, Any, Iterator, Optional
 
 from ulid import ULID
 
 from napmem.adapters.base import SessionCapture, classify_command_category
 from napmem.events.envelope import EventType
 from napmem.recorder import EventRecorder
+
+if TYPE_CHECKING:
+    from napmem.activity import ActivityLog
 
 logger = logging.getLogger("napmem.adapters.openhands")
 
@@ -267,8 +270,17 @@ class OpenHandsCaptureCallback:
 
 class TerminalEchoCallback:
     """``Callable[[Event], None]`` -- an *extra* callback (see
-    ``captured_conversation``'s ``extra_callbacks``) that prints a live,
-    human-readable trace of a conversation to stdout, for ``napmem chat``.
+    ``captured_conversation``'s ``extra_callbacks``) for ``napmem chat``.
+
+    Two sinks, chosen by whether ``activity`` was supplied:
+
+    - **no activity log** (the old behaviour): a live, human-readable trace of
+      the whole turn to stdout.
+    - **with an** :class:`~napmem.activity.ActivityLog`: the assistant's answers
+      stay on stdout (line mode *is* the conversation), while tool calls,
+      observations, errors, and reasoning go to the activity log instead -- so
+      the chat window shows the conversation and the "working" traffic lives in
+      the file you can tail separately.
 
     Same ``type(event).__name__``-keyed dispatch pattern as
     ``OpenHandsCaptureCallback``, deliberately a *separate* class: printing
@@ -278,6 +290,16 @@ class TerminalEchoCallback:
     than letting it propagate -- the mirror image of why capture itself is
     fail-open (see ``napmem.recorder``).
     """
+
+    def __init__(self, activity: Optional["ActivityLog"] = None) -> None:
+        self.activity = activity
+
+    def _emit_tool(self, text: str) -> None:
+        """Route a tool/reasoning line to whatever sink is configured."""
+        if self.activity is not None:
+            self.activity.write(text)
+        else:
+            print(text)
 
     def __call__(self, event: Any) -> None:
         kind = type(event).__name__
@@ -311,20 +333,34 @@ class TerminalEchoCallback:
         if tool_name == "finish" and isinstance(action.get("message"), str) and action["message"].strip():
             print(f"\nassistant: {action['message'].strip()}\n")
             return
+        thought = _extract_thought(event)
+        if thought:
+            self._emit_tool(f"  [thinking] {thought}")
         detail = action.get("path") or action.get("command") or ""
-        print(f"  [tool] {tool_name} {detail}".rstrip())
+        self._emit_tool(f"  [tool] {tool_name} {detail}".rstrip())
 
     def _handle_ObservationEvent(self, event: Any) -> None:
         tool_name = getattr(event, "tool_name", None)
         observation = _model_dump(getattr(event, "observation", None)) or {}
         if observation.get("is_error"):
-            print(f"  [tool] {tool_name} failed")
+            self._emit_tool(f"  [tool] {tool_name} failed")
 
     def _handle_UserRejectObservation(self, event: Any) -> None:
-        print(f"  [tool] rejected: {getattr(event, 'rejection_reason', None)}")
+        self._emit_tool(f"  [tool] rejected: {getattr(event, 'rejection_reason', None)}")
 
     def _handle_AgentErrorEvent(self, event: Any) -> None:
-        print(f"  [error] {getattr(event, 'error', None)}")
+        self._emit_tool(f"  [error] {getattr(event, 'error', None)}")
+
+
+def _extract_thought(event: Any) -> str:
+    """The agent's private reasoning carried on an ``ActionEvent`` (thought field)."""
+    thought = _extract_text_content(getattr(event, "thought", None))
+    if thought and thought.strip():
+        return " ".join(thought.split())
+    reasoning = getattr(event, "reasoning_content", None)
+    if reasoning and str(reasoning).strip():
+        return " ".join(str(reasoning).split())
+    return ""
 
 
 @dataclass

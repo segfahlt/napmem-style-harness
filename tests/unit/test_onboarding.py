@@ -324,3 +324,28 @@ def test_masked_input_falls_back_when_the_terminal_cannot_be_driven_and_propagat
 
 def test_default_io_reads_secrets_through_masked_input():
     assert O.default_io().secret is O.masked_input
+
+
+def test_missing_key_help_names_each_shell_and_the_wsl_caveat():
+    msg = O.missing_key_help("deepseek")
+    assert "DEEPSEEK_API_KEY" in msg
+    assert "export DEEPSEEK_API_KEY" in msg          # linux/wsl
+    assert "$env:DEEPSEEK_API_KEY" in msg            # powershell
+    assert "set DEEPSEEK_API_KEY" in msg             # cmd
+    assert "WSLENV" in msg                            # the Windows<->WSL caveat
+
+
+def test_api_key_env_var_name():
+    assert O.api_key_env_var("deepseek") == "DEEPSEEK_API_KEY"
+    assert O.api_key_env_var("openai") == "OPENAI_API_KEY"
+
+
+def test_ensure_key_prints_help_when_key_missing_then_accepts_entered(napmem_home, store):
+    sc = Script(["sk-entered"])
+    from napmem.cli.profiles import ResolvedModel
+
+    resolved = ResolvedModel(model="deepseek/deepseek-flash", provider="deepseek", api_key=None,
+                             ollama_base_url=None, profile_name=None, system_prompt=None)
+    out = O.ensure_key(resolved, napmem_home, sc.io(), env={})
+    assert any("No deepseek API key" in s for s in sc.said)
+    assert out.api_key == "sk-entered"

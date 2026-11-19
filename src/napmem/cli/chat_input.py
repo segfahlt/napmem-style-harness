@@ -39,7 +39,9 @@ CHAT_COMMANDS: tuple[ChatCommand, ...] = (
     ChatCommand("/profiles", "", "list saved profiles"),
     ChatCommand("/mcp", "", "list registered MCP servers (and whether each is enabled)"),
     ChatCommand("/workspaces", "", "list every workspace chat sessions have run in"),
+    ChatCommand("/activity", "", "show the file the agent's tool calls / output / reasoning are logged to"),
     ChatCommand("/archive", "", "park this session so auto-resume stops offering it (undo: napmem sessions archive <id> --unarchive)"),
+    ChatCommand("/settings", "[key] [value]", "view/change saved defaults (tui on|off, resume ask|auto|never, workspace <path>)"),
     ChatCommand("/help", "", "show this text"),
 )
 
@@ -86,14 +88,58 @@ Prompt = Union[str, Callable[[], str]]
 
 TIMESTAMP_FORMAT = "%Y-%m-%d %H:%M:%S"
 
+# The "date >" prompt is highlighted (gold block, dark text) so it stands out
+# from the agent's output -- the same accent as the TUI info bar / user color.
+_PROMPT_ANSI = "\x1b[48;2;255;225;101m\x1b[38;2;40;34;63m\x1b[1m"
+_PROMPT_ANSI_RESET = "\x1b[0m"
 
-def stamped_prompt(now: Callable[[], datetime] = datetime.now, suffix: str = "> ") -> Callable[[], str]:
+
+def _supports_color(stream=None) -> bool:
+    """True when the stream is a TTY and NO_COLOR / TERM=dumb aren't set."""
+    import os
+
+    stream = stream or sys.stdout
+    try:
+        if not stream.isatty():
+            return False
+    except Exception:
+        return False
+    if os.environ.get("NO_COLOR"):
+        return False
+    if os.environ.get("TERM", "").lower() == "dumb":
+        return False
+    return True
+
+
+def stamped_prompt(now: Callable[[], datetime] = datetime.now, suffix: str = "> ",
+                   color: Optional[bool] = None) -> Callable[[], str]:
     """A prompt that begins with the local date and time: ``2026-11-18 14:52:03 > ``.
 
     It is a callable so a real terminal can redraw it every second (the line left in the scrollback then
     shows when you pressed Enter); plain ``input()`` shows the time the prompt appeared.
+
+    ``color`` highlights the whole stamp (date + ``>``) so it stands out from the
+    conversation; ``None`` auto-detects (only when stdout is a colour TTY and
+    ``NO_COLOR``/``TERM=dumb`` are unset). The suffix is *not* coloured so your
+    typed text starts on a normal background.
     """
-    return lambda: f"{now():{TIMESTAMP_FORMAT}} {suffix}"
+    use_color = _supports_color() if color is None else color
+
+    def _prompt() -> str:
+        stamp = f"{now():{TIMESTAMP_FORMAT}} {suffix}"
+        if not use_color:
+            return stamp
+        # Colour the timestamp block, leave the trailing "> " unhighlighted so
+        # the cursor and typed text sit on the normal background.
+        hlen = len(suffix)
+        body = stamp[: -hlen] if hlen and stamp.endswith(suffix) else stamp
+        tail = stamp[len(body):]
+        return f"{_PROMPT_ANSI}{body}{_PROMPT_ANSI_RESET}{tail}"
+
+    # Signal to make_reader that this callable emits ANSI (so prompt_toolkit must
+    # wrap it as formatted text); uncoloured prompts pass through untouched.
+    _prompt._ansi = use_color  # type: ignore[attr-defined]
+    return _prompt
 
 
 def _text(prompt: Prompt) -> str:
@@ -127,10 +173,21 @@ def make_reader(profile_names: Callable[[], list[str]] = lambda: [],
         if not complete or state["broken"]:
             return input(_text(prompt))
         try:
+            from prompt_toolkit.formatted_text import ANSI
+
             if state["session"] is None:
                 state["session"] = PromptSession(completer=_SlashCompleter(), complete_while_typing=True, history=InMemoryHistory())
             live = callable(prompt)                  # a callable prompt (the clock) is redrawn every second
-            return state["session"].prompt(prompt, refresh_interval=1.0 if live else None)  # type: ignore[union-attr]
+            # prompt_toolkit does not interpret raw ANSI in a plain string; wrap
+            # only prompts that actually emit colour (stamped_prompt marks these
+            # with _ansi) so a plain callable passes through unchanged.
+            if live and getattr(prompt, "_ansi", False):
+                pt_prompt = (lambda: ANSI(prompt()))  # type: ignore[operator]
+            elif isinstance(prompt, str) and "\x1b[" in prompt:
+                pt_prompt = ANSI(prompt)
+            else:
+                pt_prompt = prompt
+            return state["session"].prompt(pt_prompt, refresh_interval=1.0 if live else None)  # type: ignore[union-attr]
         except (EOFError, KeyboardInterrupt):
             raise
         except Exception:

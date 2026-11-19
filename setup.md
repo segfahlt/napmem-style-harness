@@ -182,6 +182,37 @@ Session/workflow details (auto-resume, `/archive`, `!` host commands,
 To switch provider or model later, type `/model` in chat (it lists the models your key
 can use); no shell commands needed.
 
+### The short command: `nsh` (optional, recommended)
+
+For daily use, install napmem as a tool so you get a short `nsh` command that starts the
+full-screen TUI by default — no `uv run`, no `--extra` flags:
+
+```bash
+uv tool install --force --editable . \
+  --with textual --with openhands-sdk --with openhands-tools --with prompt-toolkit \
+  --with typer --with pydantic --with python-ulid --with zstandard
+```
+
+`--editable` means `nsh` runs the repo's `src/` live (code changes apply on the next
+start, no reinstall). Then just:
+
+```bash
+nsh
+```
+
+Persisted defaults live in `~/.napmem/settings.json` and are set in-session with
+`/settings` (e.g. `/settings tui off`, `/settings resume auto`, `/settings workspace ~/proj`);
+`--tui`/`--no-tui`, `--new`, `--resume` override them for one run. The TUI needs the
+`napmem[tui]` extra (`textual`), which the install above includes.
+
+A quiet chat window is the default: your turns and the agent's answers are colorized
+(user gold, assistant blue, Markdown markup tinted) while the agent's tool calls,
+output and reasoning go to a per-session file instead of the transcript. `Ctrl-A`
+tails it in-panel; `/activity` prints its path for `tail -f` in another terminal.
+Change it with `/settings activity auto|off|<file>` (or `--activity` for one run) and
+`/settings color on|off`. The TUI also shows a one-line info bar under the prompt
+(`provider · model · profile · ctx used/window`), refreshed each turn.
+
 ### Daily use: work, give feedback, check progress
 
 1. Work in `napmem chat` as you normally would with a coding agent.

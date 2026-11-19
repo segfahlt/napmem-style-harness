@@ -161,8 +161,19 @@ def test_terminal_reader_redraws_a_callable_prompt_every_second_but_not_a_plain_
 
     monkeypatch.setattr("prompt_toolkit.PromptSession", FakeSession)
     read = CI.make_reader()
-    stamp = CI.stamped_prompt()
+    # An uncoloured callable prompt is passed through unchanged (live clock).
+    stamp = CI.stamped_prompt(color=False)
     read(stamp)
     read("> ")
     assert seen[0] == (stamp, 1.0) and callable(seen[0][0])                      # the live clock
     assert seen[1] == ("> ", None)
+
+    # A coloured callable prompt is wrapped so prompt_toolkit renders the ANSI
+    # instead of printing escape codes; it is still redrawn every second.
+    seen.clear()
+    colored = CI.stamped_prompt(color=True)
+    read(colored)
+    text, interval = seen[0]
+    assert interval == 1.0 and callable(text)
+    rendered = str(text())
+    assert "2026-" in rendered  # the stamp (ANSI-wrapped) is still what's drawn

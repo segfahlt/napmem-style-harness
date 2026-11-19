@@ -144,6 +144,48 @@ def _thinking_indicator(label: str) -> Iterator[None]:
             ticker.join(timeout=1)
 
 
+@contextmanager
+def _startup_notice(label: str) -> Iterator[None]:
+    """Show an immediate, self-erasing "loading" line while slow startup runs.
+
+    ``napmem chat`` spent several silent seconds importing the OpenHands SDK and
+    resolving the profile before printing anything, which read as a hang. This
+    prints a spinner + label to *stderr* the instant the command starts (only in
+    an interactive terminal, so scripts/pipes stay clean) and erases the line when
+    the block ends -- the resume prompt / banner then appears exactly as before,
+    with no leftover clutter. Silently does nothing if rich isn't importable.
+    """
+    from napmem.cli.onboarding import interactive
+
+    if not interactive():
+        yield
+        return
+    try:
+        from rich.console import Console
+    except ImportError:
+        yield
+        return
+
+    console = Console(stderr=True)
+    stop = threading.Event()
+
+    def _tick(status: Any) -> None:
+        frames = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+        i = 0
+        while not stop.wait(0.1):
+            status.update(f"[dim]{frames[i % len(frames)]} {label}…[/dim]")
+            i += 1
+
+    with console.status(f"[dim]{label}…[/dim]", spinner="dots") as status:
+        ticker = threading.Thread(target=_tick, args=(status,), daemon=True)
+        ticker.start()
+        try:
+            yield
+        finally:
+            stop.set()
+            ticker.join(timeout=1)
+
+
 # --------------------------------------------------------------------------
 # Direct-scan helpers: thin re-exports of napmem.query (kept here too since
 # existing tests import them from this module -- see module docstring).
@@ -1166,6 +1208,16 @@ def chat(
         None, "--system-prompt-file", help="Read the full system-prompt override from this file"
     ),
     incognito: bool = typer.Option(False, "--incognito"),
+    tui: Optional[bool] = typer.Option(
+        None, "--tui/--no-tui",
+        help="Full-screen Textual interface. Defaults to your saved /settings (tui).",
+    ),
+    activity_path: Optional[str] = typer.Option(
+        None, "--activity",
+        help="File to write the agent's working traffic (tool calls, output, reasoning) "
+             "to instead of the chat window. Default: NAPMEM_HOME/activity/<session>.log; "
+             "pass 'off' to disable.",
+    ),
     no_extract: bool = typer.Option(
         False, "--no-extract", help="Still auto-assemble the episode when the session ends, but skip extraction"
     ),
@@ -1230,11 +1282,63 @@ def chat(
     os.environ.setdefault("LOG_LEVEL", "WARNING")
 
     home = napmem_home()
-    resolved = _resolve_for_chat(
-        home, profile_name, model, provider, api_key, ollama_base_url, system_prompt, system_prompt_file
-    )
-    agent = _build_openhands_agent(resolved)
+
+    # Apply persisted defaults (from /settings) for anything not explicitly
+    # passed on the command line. --tui/--no-tui wins over the saved value;
+    # --new skips the resume prompt; a saved workspace is used only when
+    # --workspace wasn't given.
+    from napmem import settings as settings_mod
+
+    saved = settings_mod.load(home)
+    if tui is None:
+        tui = bool(saved.get("tui", False))
+    if workspace is None and saved.get("workspace"):
+        workspace = Path(saved["workspace"]).expanduser()
+    resume_mode = saved.get("resume", "ask")
+    # --activity on the command line wins; otherwise the saved setting
+    # ("auto" -> per-session default, "off" -> disabled, or an explicit path).
+    if activity_path is None:
+        activity_path = saved.get("activity", "auto")
+    color_enabled = bool(saved.get("color", True))
+
+    with _startup_notice("starting napmem"):
+        resolved = _resolve_for_chat(
+            home, profile_name, model, provider, api_key, ollama_base_url, system_prompt, system_prompt_file
+        )
+        # Non-interactive runs skip the onboarding prompt; if there is still no
+        # key, fail with platform-aware guidance rather than an opaque API error
+        # deep in the first model call.
+        if (
+            not onboarding.interactive()
+            and not (resolved.api_key or resolved.ollama_base_url)
+            and resolved.provider not in ("ollama", "unknown")
+            and not os.environ.get(onboarding.api_key_env_var(resolved.provider))
+        ):
+            typer.echo(onboarding.missing_key_help(resolved.provider), err=True)
+            raise typer.Exit(code=1)
+        agent = _build_openhands_agent(resolved)
     active = resolved  # tracks the last-active model/provider/system_prompt across /profile switches
+
+    # MCP servers (stdio ones spawn via `uvx`) are connected lazily by the SDK on
+    # the *first* turn, so without help you'd watch `uvx` resolve packages and the
+    # server print its startup banner *after* typing your first prompt. Warm them
+    # now, during startup and before the prompt appears, so that first-turn
+    # connect is fast. Best-effort, and its own stderr (the banner) is discarded
+    # here -- the real first-turn connect diverts to the activity log below, so it
+    # never lands in the chat window.
+    try:
+        chat_mcp_config = mcp_mod.load_mcp_config(home)
+    except Exception:
+        chat_mcp_config = {}
+    if chat_mcp_config:
+        # Its own startup notice: prewarm swaps sys.stderr to discard the
+        # servers' banner, but this notice's Console was bound to the real
+        # stderr on entry, so the spinner keeps animating (no silent 5s pause).
+        with _startup_notice("starting MCP servers"):
+            try:
+                mcp_mod.prewarm(chat_mcp_config, stderr_path=None, timeout=60.0)
+            except Exception:
+                pass
 
     from napmem.adapters.openhands import TerminalEchoCallback, captured_conversation
     from napmem.events.envelope import EventType
@@ -1268,20 +1372,24 @@ def chat(
     # is a *hint* for which thread to offer, never the session's identity --
     # the operator always sees the prompt (or opted out with --new), so resume
     # is never silent. Answering "n" (or a bad interactive read) starts fresh.
-    if resume_session is None and not new:
+    if resume_session is None and not new and resume_mode != "never":
         candidate = latest_active_session(str(workdir), home=home)
         if candidate is not None:
-            try:
-                answer = input(
-                    f"Resume session {candidate.session_id} "
-                    f"(workspace {candidate.workspace!r}, last {candidate.updated_at})? [Y/n] "
-                )
-            except (EOFError, KeyboardInterrupt):
-                answer = ""
-            typer.echo("")
-            if not answer.strip() or answer.strip().lower() in {"y", "yes"}:
+            if resume_mode == "auto":
                 resume_session = candidate
                 workspace = Path(candidate.workspace) if candidate.workspace else workdir
+            else:  # "ask"
+                try:
+                    answer = input(
+                        f"Resume session {candidate.session_id} "
+                        f"(workspace {candidate.workspace!r}, last {candidate.updated_at})? [Y/n] "
+                    )
+                except (EOFError, KeyboardInterrupt):
+                    answer = ""
+                typer.echo("")
+                if not answer.strip() or answer.strip().lower() in {"y", "yes"}:
+                    resume_session = candidate
+                    workspace = Path(candidate.workspace) if candidate.workspace else workdir
 
     if resume_session is not None:
         # The persisted OpenHands state lives under the recorded base dir, not
@@ -1290,11 +1398,48 @@ def chat(
     else:
         persistence_base = persistence_dir or (home / "openhands_state")
     persistence_base.mkdir(parents=True, exist_ok=True)
-    typer.echo(
-        f"workspace={workdir}  model={active.model}"
-        f"  {'[resumed session]' if resume_session else ''}"
-        "  (type 'exit'/Ctrl-D to end, '/help' for in-session commands)"
+    if not tui:
+        typer.echo(
+            f"workspace={workdir}  model={active.model}"
+            f"  {'[resumed session]' if resume_session else ''}"
+            "  (type 'exit'/Ctrl-D to end, '/help' for in-session commands)"
+        )
+
+    # TUI mode (opt-in via --tui): render through a Textual visualizer instead of
+    # the line-based TerminalEchoCallback. Capture is unchanged either way -- the
+    # visualizer is the SDK's `visualizer=` hook; capture is `callbacks=`.
+    # The agent's "working" traffic (tool calls, observations, reasoning) is
+    # routed to a file instead of the chat window. `off` disables it entirely;
+    # `incognito` also disables it (a session that leaves no capture must not
+    # leave a stray log). The default path is per-session so it is easy to find
+    # again (`/activity` prints it); the session id is only known once capture
+    # starts, so we resolve the default path after `captured_conversation` (see
+    # below) and use an explicit override immediately when given.
+    from napmem.activity import ActivityLog, default_path
+    from napmem.adapters.openhands import TerminalEchoCallback, captured_conversation
+    from napmem.events.envelope import EventType
+
+    activity_enabled = not incognito and (activity_path or "auto") != "off"
+    explicit_activity = (
+        Path(activity_path).expanduser()
+        if activity_path and activity_path not in {"off", "auto"}
+        else None
     )
+    activity_log = ActivityLog(explicit_activity, enabled=activity_enabled and explicit_activity is not None) \
+        if explicit_activity is not None else None
+    echo_callback = None if tui else TerminalEchoCallback(activity_log)
+
+    tui_visualizer = None
+    if tui:
+        try:
+            from napmem.cli.tui.visualizer import NapmemVisualizer
+        except ImportError:
+            typer.echo(
+                "--tui needs the 'napmem[tui]' extra: `uv sync --extra openhands --extra tui`",
+                err=True,
+            )
+            raise typer.Exit(code=1)
+        tui_visualizer = NapmemVisualizer(activity=activity_log, color=color_enabled)
 
     with captured_conversation(
         agent=agent,
@@ -1305,11 +1450,71 @@ def chat(
         profile_name=active.profile_name,
         persistence_dir=str(persistence_base),
         incognito=incognito,
-        extra_callbacks=[TerminalEchoCallback()],
-        visualizer=None,  # see the quiet-daily-driver comment above
+        extra_callbacks=[] if tui else [echo_callback],
+        visualizer=tui_visualizer,  # None in line mode (the quiet daily driver)
         session_id=resume_session.session_id if resume_session else None,
         conversation_id=resume_session.openhands_conversation_id if resume_session else None,
     ) as session:
+        # Resolve the default activity path now that the session id is known, and
+        # attach the log to whatever sink exists (TUI visualizer and/or the line
+        # echo callback), so both front-ends route work to the same file.
+        if activity_enabled and activity_log is None:
+            activity_log = ActivityLog(default_path(session.session_id, home), enabled=True)
+        if activity_log is not None:
+            if echo_callback is not None:
+                echo_callback.activity = activity_log
+            if tui_visualizer is not None:
+                tui_visualizer.set_activity(activity_log)
+            if not tui and activity_log.path is not None:
+                # Tell line-mode users where the tool traffic went, once, up front.
+                typer.echo(f"agent activity -> {activity_log.path}  (tail -f it in another terminal)")
+
+        # The SDK connects the MCP servers (spawning `uvx`, which prints its own
+        # progress and the server's banner to stderr) on the *first* turn. Divert
+        # that stderr to the activity log for that one connect so the chat window
+        # stays clean; later turns are untouched. With no activity log (incognito
+        # / --activity off) it goes to the null device instead.
+        mcp_stderr_path = activity_log.path if (activity_log is not None and activity_log.enabled) else None
+        _first_turn = {"pending": bool(chat_mcp_config)}
+
+        def _run_conversation() -> None:
+            if _first_turn["pending"]:
+                _first_turn["pending"] = False
+                with mcp_mod.prepare_mcp_stderr(chat_mcp_config, mcp_stderr_path):
+                    session.conversation.run()
+            else:
+                session.conversation.run()
+
+        # The prompt info bar: provider + model (+ profile) from the *active*
+        # model, and live context fill from the conversation's SDK metrics. The
+        # context-window ceiling comes from litellm's table (looked up lazily and
+        # cached per model) because most SDK metrics only report a window after
+        # the first turn. Rebuilt after each turn and after a /profile switch.
+        from napmem.cli.tui import infobar as _infobar
+
+        _window_cache: dict[str, Optional[int]] = {}
+
+        # The currently-active resolved model, readable by the info bar and
+        # mutable from both the line-mode /model switch and the TUI's in-session
+        # /profile switch (which the session performs, so it updates this holder).
+        _active_holder: dict[str, Any] = {"resolved": active}
+
+        def _context_window(model: str) -> Optional[int]:
+            if model not in _window_cache:
+                _window_cache[model] = _infobar.model_context_window(model)
+            return _window_cache[model]
+
+        def _info() -> "_infobar.InfoFields":
+            usage = _infobar.context_usage(conversation.state)
+            cur = _active_holder["resolved"]
+            return _infobar.build_fields(
+                provider=cur.provider,
+                model=cur.model,
+                profile=cur.profile_name,
+                usage=usage,
+                fallback_window=_context_window(cur.model),
+            )
+
         if resume_session is not None:
             # Refresh metadata (workspace/persistence now canonicalized) on
             # resume so a later resume stays consistent.
@@ -1355,105 +1560,143 @@ def chat(
             if session.callback is not None:
                 session.callback.set_model(new_resolved.model, new_resolved.provider, new_resolved.profile_name)
             active = new_resolved
+            _active_holder["resolved"] = new_resolved
             prompt_note = "  [custom system prompt]" if new_resolved.system_prompt else ""
             typer.echo(f"switched to '{new_resolved.profile_name}' ({new_resolved.model}){prompt_note}")
 
-        prompt = chat_input.stamped_prompt()
-        read_line = chat_input.make_reader(
-            lambda: [row["name"] for row in profiles_mod.list_profiles(home)],
-            lambda: onboarding.provider_hints(home),
-        )
-        while True:
-            try:
-                line = read_line(prompt)
-            except (EOFError, KeyboardInterrupt):
-                typer.echo("\nending session.")
-                break
-            stripped = line.strip()
+        def _on_tui_model_change(new_resolved: Any) -> None:
+            """The TUI's /profile switch happens in session; reflect it here so
+            the info bar (and post-session assembly) use the new model."""
+            nonlocal active
+            active = new_resolved
+            _active_holder["resolved"] = new_resolved
 
-            if stripped in {"exit", "quit"}:
-                break
-            if not stripped:
-                continue
-            if stripped == "/help":
-                typer.echo(_CHAT_HELP_TEXT)
-                continue
-            if stripped == "/profiles":
-                rows = profiles_mod.list_profiles(home)
-                if not rows:
-                    typer.echo("no saved profiles -- `napmem profile save <name> --model ...`")
-                for row in rows:
-                    marker = " (default)" if row["is_default"] else ""
-                    prompt_note = "  [custom system prompt]" if row["system_prompt_source"] else ""
-                    typer.echo(f"  {row['name']}  {row['model']}  provider={row['provider']}{marker}{prompt_note}")
-                continue
-            if stripped == "/mcp":
-                rows = mcp_mod.list_servers(home)
-                if not rows:
-                    typer.echo("no MCP servers registered -- `napmem mcp add <name> --command ...`")
-                else:
-                    for row in rows:
-                        tag = "(disabled)" if not row["enabled"] else ""
-                        typer.echo(f"  {row['name']}  {row['label']}  {tag}".rstrip())
-                continue
-            if stripped == "/workspaces":
-                rows = list_known_workspaces()
-                if not rows:
-                    typer.echo("no workspaces yet -- this session records its own on the next chat run")
-                else:
-                    for row in rows:
-                        typer.echo(
-                            f"  {row['workspace']}  sessions={row['session_count']}  "
-                            f"last={row['last_used'] or 'n/a'}"
-                        )
-                continue
-            if stripped == "/archive":
-                mark_session_archived(session.session_id, home=home)
-                typer.echo(
-                    f"session {session.session_id} archived -- "
-                    "auto-resume will start fresh here next time "
-                    "(undo: `napmem sessions archive <id> --unarchive`)"
-                )
-                continue
-            if stripped.split(" ", 1)[0] in chat_input.SIGNAL_COMMANDS:
-                chat_signals_cmd.handle(stripped, home, session.session_id, incognito, read_line)
-                continue
-            if stripped.startswith("!"):
-                _run_host_command(stripped[1:].lstrip(), cwd=workdir)
-                continue
-            if stripped == "/model" or stripped.startswith("/model "):
-                arg = stripped[len("/model"):].strip()
-                io = onboarding.default_io()
+        if tui:
+            from napmem.cli.tui.session import run_tui_session
+            banner = (f"workspace={workdir}  model={active.model}"
+                      "  (TUI: 'exit'/Ctrl-C to end, /help for commands, Ctrl-A for agent activity)")
+            run_tui_session(
+                conversation=conversation,
+                visualizer=tui_visualizer,
+                session_id=session.session_id,
+                home=home,
+                workdir=workdir,
+                banner=banner,
+                profiles_mod=profiles_mod,
+                mcp_mod=mcp_mod,
+                list_known_workspaces=list_known_workspaces,
+                mark_session_archived=mark_session_archived,
+                activity=activity_log,
+                run_conversation=_run_conversation,
+                info=_info,
+                on_model_change=_on_tui_model_change,
+            )
+        else:
+            prompt = chat_input.stamped_prompt(color=color_enabled)
+            read_line = chat_input.make_reader(
+                lambda: [row["name"] for row in profiles_mod.list_profiles(home)],
+                lambda: onboarding.provider_hints(home),
+            )
+            while True:
                 try:
-                    chosen = onboarding.select_model(home, io, preselect=arg or None, current=active.model,
-                                                     header=onboarding.SWITCH_HEADER)
-                    new_resolved = profiles_mod.resolve_llm(home, profile_name=chosen)
-                    _swap_model(new_resolved, "model_switch")
-                    if not any(r["is_default"] and r["name"] == chosen for r in profiles_mod.list_profiles(home)):
-                        if input("Make it your default for new chats too? [y/N] ").strip().lower() in ("y", "yes"):
-                            profiles_mod.use_profile(chosen, home=home)
-                            typer.echo(f"'{chosen}' is now your default.")
-                except onboarding.SetupCancelled:
-                    typer.echo("cancelled; still using " + active.model)
+                    line = read_line(prompt)
                 except (EOFError, KeyboardInterrupt):
-                    typer.echo("\ncancelled; still using " + active.model)
-                except (ProfileNotFoundError, ProfileResolutionError, ValueError, RuntimeError) as exc:
-                    typer.echo(f"could not switch: {exc}", err=True)
-                continue
-            if stripped.startswith("/profile "):
-                name = stripped[len("/profile ") :].strip()
-                try:
-                    new_resolved = profiles_mod.resolve_llm(home, profile_name=name)
-                except (ProfileNotFoundError, ProfileResolutionError) as exc:
-                    typer.echo(str(exc), err=True)
+                    typer.echo("\nending session.")
+                    break
+                stripped = line.strip()
+    
+                if stripped in {"exit", "quit"}:
+                    break
+                if not stripped:
                     continue
-                _swap_model(new_resolved, "profile_switch")
-                continue
-
-            conversation.send_message(line)
-            with _thinking_indicator("Thinking"):
-                conversation.run()
-
+                if stripped == "/help":
+                    typer.echo(_CHAT_HELP_TEXT)
+                    continue
+                if stripped == "/settings" or stripped.startswith("/settings "):
+                    settings_mod.handle_command(stripped[len("/settings"):].strip(), home, typer.echo)
+                    continue
+                if stripped == "/activity":
+                    if activity_log is not None and activity_log.path is not None and activity_log.enabled:
+                        typer.echo(f"activity log: {activity_log.path}\n  tail -f {activity_log.path}")
+                    else:
+                        typer.echo("activity logging is off for this session (incognito or --activity off)")
+                    continue
+                if stripped == "/profiles":
+                    rows = profiles_mod.list_profiles(home)
+                    if not rows:
+                        typer.echo("no saved profiles -- `napmem profile save <name> --model ...`")
+                    for row in rows:
+                        marker = " (default)" if row["is_default"] else ""
+                        prompt_note = "  [custom system prompt]" if row["system_prompt_source"] else ""
+                        typer.echo(f"  {row['name']}  {row['model']}  provider={row['provider']}{marker}{prompt_note}")
+                    continue
+                if stripped == "/mcp":
+                    rows = mcp_mod.list_servers(home)
+                    if not rows:
+                        typer.echo("no MCP servers registered -- `napmem mcp add <name> --command ...`")
+                    else:
+                        for row in rows:
+                            tag = "(disabled)" if not row["enabled"] else ""
+                            typer.echo(f"  {row['name']}  {row['label']}  {tag}".rstrip())
+                    continue
+                if stripped == "/workspaces":
+                    rows = list_known_workspaces()
+                    if not rows:
+                        typer.echo("no workspaces yet -- this session records its own on the next chat run")
+                    else:
+                        for row in rows:
+                            typer.echo(
+                                f"  {row['workspace']}  sessions={row['session_count']}  "
+                                f"last={row['last_used'] or 'n/a'}"
+                            )
+                    continue
+                if stripped == "/archive":
+                    mark_session_archived(session.session_id, home=home)
+                    typer.echo(
+                        f"session {session.session_id} archived -- "
+                        "auto-resume will start fresh here next time "
+                        "(undo: `napmem sessions archive <id> --unarchive`)"
+                    )
+                    continue
+                if stripped.split(" ", 1)[0] in chat_input.SIGNAL_COMMANDS:
+                    chat_signals_cmd.handle(stripped, home, session.session_id, incognito, read_line)
+                    continue
+                if stripped.startswith("!"):
+                    _run_host_command(stripped[1:].lstrip(), cwd=workdir)
+                    continue
+                if stripped == "/model" or stripped.startswith("/model "):
+                    arg = stripped[len("/model"):].strip()
+                    io = onboarding.default_io()
+                    try:
+                        chosen = onboarding.select_model(home, io, preselect=arg or None, current=active.model,
+                                                         header=onboarding.SWITCH_HEADER)
+                        new_resolved = profiles_mod.resolve_llm(home, profile_name=chosen)
+                        _swap_model(new_resolved, "model_switch")
+                        if not any(r["is_default"] and r["name"] == chosen for r in profiles_mod.list_profiles(home)):
+                            if input("Make it your default for new chats too? [y/N] ").strip().lower() in ("y", "yes"):
+                                profiles_mod.use_profile(chosen, home=home)
+                                typer.echo(f"'{chosen}' is now your default.")
+                    except onboarding.SetupCancelled:
+                        typer.echo("cancelled; still using " + active.model)
+                    except (EOFError, KeyboardInterrupt):
+                        typer.echo("\ncancelled; still using " + active.model)
+                    except (ProfileNotFoundError, ProfileResolutionError, ValueError, RuntimeError) as exc:
+                        typer.echo(f"could not switch: {exc}", err=True)
+                    continue
+                if stripped.startswith("/profile "):
+                    name = stripped[len("/profile ") :].strip()
+                    try:
+                        new_resolved = profiles_mod.resolve_llm(home, profile_name=name)
+                    except (ProfileNotFoundError, ProfileResolutionError) as exc:
+                        typer.echo(str(exc), err=True)
+                        continue
+                    _swap_model(new_resolved, "profile_switch")
+                    continue
+    
+                conversation.send_message(line)
+                with _thinking_indicator("Thinking"):
+                    _run_conversation()
+    
         session_id = session.session_id
 
     typer.echo(f"done. workspace={workdir}")

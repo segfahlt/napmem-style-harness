@@ -1010,3 +1010,238 @@ def test_chat_extraction_failure_after_exit_is_one_line_not_a_traceback(napmem_h
     assert "assembled episode EP1" in res.output
     assert "extraction failed (ProviderAuthError: Authentication Fails" in res.output and "the session itself is saved" in res.output
     assert "long json" not in res.output and "Traceback" not in res.output
+
+
+def test_terminal_echo_routes_tool_traffic_to_activity_log(tmp_path, capsys):
+    """With an ActivityLog, tool calls go to the file; assistant answers stay on stdout."""
+    from napmem.activity import ActivityLog
+
+    log_path = tmp_path / "activity.log"
+    echo = TerminalEchoCallback(ActivityLog(log_path))
+    import io
+    import contextlib
+
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        echo(_FakeAssistantMessageEvent("here is the answer"))
+        echo(_FakeErrorObservationEvent())
+
+    printed = out.getvalue()
+    # The answer is the conversation, so it stays on stdout; the tool failure does not.
+    assert "assistant: here is the answer" in printed
+    assert "terminal failed" not in printed
+    text = log_path.read_text(encoding="utf-8")
+    assert "terminal failed" in text
+
+
+def test_chat_routes_tool_traffic_to_default_activity_file(napmem_home: Path, monkeypatch, tmp_path: Path) -> None:
+    """End-to-end: a chat turn's tool calls land in NAPMEM_HOME/activity/<session>.log,
+    the transcript still gets the assistant's answer, and the path is announced."""
+    import builtins
+
+    feed = iter(["hi", "exit"])
+
+    def typed(prompt: str = "") -> str:
+        try:
+            return next(feed)
+        except StopIteration:
+            raise EOFError from None
+
+    monkeypatch.setattr(builtins, "input", typed)
+    monkeypatch.setattr("napmem.cli.main._build_openhands_agent", lambda resolved: object())
+    monkeypatch.setattr(
+        "napmem.cli.main.assemble_episode_from_session",
+        lambda *a, **k: (_ for _ in ()).throw(ValueError("boom")),
+    )
+
+    # A fake OpenHands Conversation that fires the capture+echo callbacks on run():
+    # one tool action + its success observation, then the assistant's answer.
+    from napmem.activity import default_path
+
+    class _EchoConv:
+        def __init__(self, agent=None, workspace=None, callbacks=None, **kw) -> None:
+            self.state = _FakeState("conv-uuid")
+            self._callbacks = list(callbacks or [])
+
+        def send_message(self, text, *a, **k):
+            pass
+
+        def run(self):
+            events = [
+                _FakeActionEvent(tool_name="terminal"),
+                _FakeOkObservationEvent(tool_name="terminal"),
+                _FakeAssistantMessageEvent("all done, see the file"),
+            ]
+            for ev in events:
+                for cb in self._callbacks:
+                    cb(ev)
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr("openhands.sdk.Conversation", _EchoConv)
+
+    res = runner.invoke(
+        cli_main.app,
+        ["chat", "--no-extract", "--new", "--model", "deepseek/deepseek-chat",
+         "--workspace", str(tmp_path / "ws")],
+    )
+    assert res.exit_code == 0, res.output
+
+    # Tool traffic is in the per-session activity file, not dumped to the terminal.
+    out = res.output
+    activity_dir = napmem_home / "activity"
+    logs = list(activity_dir.glob("*.log"))
+    assert logs, f"expected an activity log under {activity_dir}; output was:\n{out}"
+    text = logs[0].read_text(encoding="utf-8")
+    assert "[tool] terminal" in text
+    assert f"activity -> {logs[0]}" in out or str(logs[0]) in out
+    # The answer is still part of the conversation on the terminal.
+    assert "all done, see the file" in out
+
+
+class _FakeActionEventImpl:
+    source = "agent"
+
+    def __init__(self, tool_name: str) -> None:
+        self.tool_name = tool_name
+        self.tool_call_id = "c1"
+        self.thought = []
+        self.reasoning_content = None
+        self.action = {"command": "ls"}
+        self.id = "a1"
+        self.parent_id = None
+
+
+_FakeActionEvent = type("ActionEvent", (_FakeActionEventImpl,), {})
+
+
+class _FakeOkObservationEventImpl:
+    def __init__(self, tool_name: str) -> None:
+        self.tool_name = tool_name
+        self.observation = {"is_error": False, "content": "file1"}
+
+
+_FakeOkObservationEvent = type("ObservationEvent", (_FakeOkObservationEventImpl,), {})
+
+
+def test_chat_activity_off_creates_no_file(napmem_home: Path, monkeypatch, tmp_path: Path) -> None:
+    import builtins
+    _feed = iter(["hi", "exit"])
+    def typed(prompt: str = "") -> str:
+        try:
+            return next(_feed)
+        except StopIteration:
+            raise EOFError from None
+    monkeypatch.setattr(builtins, "input", typed)
+    monkeypatch.setattr("napmem.cli.main._build_openhands_agent", lambda resolved: object())
+    monkeypatch.setattr("napmem.cli.main.assemble_episode_from_session",
+                        lambda *a, **k: (_ for _ in ()).throw(ValueError("boom")))
+
+    class _Conv:
+        def __init__(self, agent=None, workspace=None, callbacks=None, **kw):
+            self.state = _FakeState("conv")
+            self.cb = list(callbacks or [])
+        def send_message(self, *a, **k): pass
+        def run(self):
+            for ev in [_FakeActionEvent("terminal")]:
+                for cb in self.cb:
+                    cb(ev)
+        def close(self): pass
+
+    monkeypatch.setattr("openhands.sdk.Conversation", _Conv)
+    res = runner.invoke(cli_main.app,
+                        ["chat", "--activity", "off", "--no-extract", "--new",
+                         "--model", "deepseek/deepseek-chat", "--workspace", str(tmp_path / "ws")])
+    assert res.exit_code == 0, res.output
+    assert not (napmem_home / "activity").exists() or not list((napmem_home / "activity").glob("*.log"))
+
+
+def test_chat_first_turn_mcp_banner_is_diverted_to_activity_log(
+    napmem_home: Path, monkeypatch, tmp_path: Path, capsys
+) -> None:
+    """The first turn is where the SDK connects MCP servers and their stdio
+    banner is written to stderr. That banner must land in the activity log, not
+    the terminal -- and later turns are unaffected."""
+    import builtins
+    import sys as _sys
+
+    # A configured server so the first-turn stderr diversion is armed.
+    from napmem import mcp as mcp_mod
+
+    mcp_mod.add_server("ddg", command="uvx", args=["x"], home=napmem_home)
+
+    _feed = iter(["hi", "again", "exit"])
+    def typed(prompt: str = "") -> str:
+        try:
+            return next(_feed)
+        except StopIteration:
+            raise EOFError from None
+    monkeypatch.setattr(builtins, "input", typed)
+    monkeypatch.setattr("napmem.cli.main._build_openhands_agent", lambda resolved: object())
+    monkeypatch.setattr("napmem.cli.main.assemble_episode_from_session",
+                        lambda *a, **k: (_ for _ in ()).throw(ValueError("boom")))
+
+    turns = {"n": 0}
+
+    class _Conv:
+        def __init__(self, agent=None, workspace=None, callbacks=None, **kw):
+            self.state = _FakeState("conv")
+            self.cb = list(callbacks or [])
+        def send_message(self, *a, **k):
+            pass
+        def run(self):
+            turns["n"] += 1
+            # Emulate the SDK's MCP connect banner on the first turn only.
+            if turns["n"] == 1:
+                print("DuckDuckGo MCP Server initialized:", file=_sys.stderr)
+        def close(self):
+            pass
+
+    monkeypatch.setattr("openhands.sdk.Conversation", _Conv)
+    res = runner.invoke(cli_main.app,
+                        ["chat", "--no-extract", "--new", "--model", "deepseek/deepseek-chat",
+                         "--workspace", str(tmp_path / "ws")])
+    assert res.exit_code == 0, res.output
+
+    captured = capsys.readouterr()
+    streamed = res.output + captured.out + captured.err
+    assert "DuckDuckGo MCP Server initialized" not in streamed, streamed
+    logs = list((napmem_home / "activity").glob("*.log"))
+    assert logs, "expected an activity log"
+    assert "DuckDuckGo MCP Server initialized" in logs[0].read_text(encoding="utf-8")
+
+
+def test_nsh_enables_tui_when_no_setting_saved_and_honors_explicit_off(napmem_home: Path, monkeypatch) -> None:
+    from napmem.cli import nsh
+    from napmem import settings
+
+    seen = {}
+
+    class _App:
+        def __call__(self):
+            import sys
+            seen["argv"] = list(sys.argv)
+
+    monkeypatch.setattr(nsh, "app", _App())
+    # no saved setting -> TUI on
+    monkeypatch.setattr("sys.argv", ["nsh"])
+    nsh.main()
+    assert "--tui" in seen["argv"]
+
+    # explicit --no-tui wins
+    monkeypatch.setattr("sys.argv", ["nsh", "--no-tui"])
+    nsh.main()
+    assert "--tui" not in seen["argv"]
+
+    # saved tui off -> honored
+    settings.set_value("tui", "off", napmem_home)
+    monkeypatch.setattr("sys.argv", ["nsh"])
+    nsh.main()
+    assert "--tui" not in seen["argv"]
+
+    # saved tui on -> on
+    settings.set_value("tui", "on", napmem_home)
+    monkeypatch.setattr("sys.argv", ["nsh"])
+    nsh.main()
+    assert "--tui" in seen["argv"]

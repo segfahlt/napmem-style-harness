@@ -351,6 +351,35 @@ class TerminalEchoCallback:
     def _handle_AgentErrorEvent(self, event: Any) -> None:
         self._emit_tool(f"  [error] {getattr(event, 'error', None)}")
 
+    def _handle_ConversationErrorEvent(self, event: Any) -> None:
+        # A run-level failure must be seen, so it goes to the terminal even
+        # when tool traffic is routed to the activity log.
+        message = conversation_error_text(event)
+        if self.activity is not None:
+            self.activity.write(f"  [error] {message}")
+        print(f"\n✗ {message}\n")
+
+
+def conversation_error_text(event: Any) -> str:
+    """One readable line for a run-level ``ConversationErrorEvent``.
+
+    The SDK emits this when a turn can't run at all (bad API key, unreachable
+    provider, iteration limit). Auth failures get a hint, because the usual
+    cause is a stale key saved in the profile, which takes precedence over the
+    ``<PROVIDER>_API_KEY`` environment variable.
+    """
+    code = getattr(event, "code", None) or "error"
+    detail = (str(getattr(event, "detail", "") or "").strip().splitlines() or [""])[0][:300]
+    text = f"{code}: {detail}" if detail else str(code)
+    classification = getattr(event, "classification", None)
+    kind = getattr(classification, "kind", None)
+    if kind is None and isinstance(classification, dict):
+        kind = classification.get("kind")
+    if kind == "auth" or "Authentication" in str(code):
+        text += ("  -- check this model's API key: a key saved in the profile overrides "
+                 "the <PROVIDER>_API_KEY environment variable")
+    return text
+
 
 def _extract_thought(event: Any) -> str:
     """The agent's private reasoning carried on an ``ActionEvent`` (thought field)."""

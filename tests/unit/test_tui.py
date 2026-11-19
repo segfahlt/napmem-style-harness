@@ -808,3 +808,37 @@ def test_failed_turn_is_visible_not_silently_cleared():
             assert "turn failed" in log_text and "provider rejected the request" in log_text
 
     asyncio.run(run())
+
+
+def _auth_error_event():
+    from openhands.sdk.event.conversation_error import ConversationErrorEvent
+    return ConversationErrorEvent(source="environment", code="LLMAuthenticationError",
+                                  detail="Your LLM API key appears to be invalid or has expired.")
+
+
+def test_conversation_error_is_shown_with_auth_hint():
+    """A run-level failure (e.g. a bad API key) must appear in the transcript,
+    not vanish -- the SDK reports it as ConversationErrorEvent."""
+    viz = NapmemVisualizer()
+
+    async def run():
+        app = ChatTUI(run_turn=lambda line: None, should_exit=lambda line: False, visualizer=viz)
+        async with app.run_test(size=(120, 30)) as pilot:
+            await pilot.pause()
+            viz.on_event(_auth_error_event())
+            await pilot.pause()
+            text = " ".join(str(w.render()) for w in app.query_one("#log").query(Static))
+            assert "API key appears to be invalid" in text
+            assert "overrides" in text            # the profile-key hint
+
+    asyncio.run(run())
+
+
+def test_line_mode_echo_prints_conversation_error(capsys, tmp_path):
+    from napmem.activity import ActivityLog
+    from napmem.adapters.openhands import TerminalEchoCallback
+
+    echo = TerminalEchoCallback(ActivityLog(tmp_path / "a.log"))
+    echo(_auth_error_event())
+    out = capsys.readouterr().out
+    assert "LLMAuthenticationError" in out and "API key appears to be invalid" in out

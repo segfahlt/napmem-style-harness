@@ -45,6 +45,7 @@ from napmem.cli.tui.colors import (
     error_line,
     user_line,
 )
+from napmem.adapters.openhands import conversation_error_text
 from napmem.cli.tui.widgets import Collapsible
 
 if TYPE_CHECKING:
@@ -144,6 +145,8 @@ class NapmemVisualizer(ConversationVisualizerBase):
             self._render_reject(event)
         elif isinstance(event, AgentErrorEvent):
             self._render_error(event)
+        elif type(event).__name__ == "ConversationErrorEvent":
+            self._render_conversation_error(event)
 
     # -- activity routing ---------------------------------------------------
 
@@ -244,6 +247,14 @@ class NapmemVisualizer(ConversationVisualizerBase):
         if self._has_activity:
             self._to_activity(f"  [error] {message}")
         # Errors always surface in the transcript, regardless of sink.
+        self._mount(Static(error_line(f"  ✗ {message}", self._color), markup=False))
+
+    def _render_conversation_error(self, event: Any) -> None:
+        # A run-level failure (bad key, unreachable provider, ...): always shown
+        # in the transcript, never only in the activity log.
+        message = conversation_error_text(event)
+        if self._has_activity:
+            self._to_activity(f"  [error] {message}")
         self._mount(Static(error_line(f"  ✗ {message}", self._color), markup=False))
 
     def _action_title_detail(self, event: ActionEvent) -> str:

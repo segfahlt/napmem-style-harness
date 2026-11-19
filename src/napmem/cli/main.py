@@ -91,6 +91,7 @@ nodes_app = typer.Typer(add_completion=False, no_args_is_help=True)
 profile_app = typer.Typer(add_completion=False, no_args_is_help=True)
 mcp_app = typer.Typer(add_completion=False, no_args_is_help=True)
 eval_app = typer.Typer(add_completion=False, no_args_is_help=True)
+label_app = typer.Typer(add_completion=False, no_args_is_help=True)
 app.add_typer(sessions_app, name="sessions")
 app.add_typer(workspaces_app, name="workspaces")
 app.add_typer(episodes_app, name="episodes")
@@ -98,6 +99,7 @@ app.add_typer(nodes_app, name="nodes")
 app.add_typer(profile_app, name="profile")
 app.add_typer(mcp_app, name="mcp")
 app.add_typer(eval_app, name="eval")
+app.add_typer(label_app, name="labels")
 app.add_typer(sync_app, name="sync")
 app.add_typer(memory_app, name="memory")
 app.add_typer(data_app, name="data")
@@ -495,6 +497,92 @@ def episodes_extract(
                 "that are not in this episode",
                 err=True,
             )
+
+# --------------------------------------------------------------------------
+# label: post-hoc labelling of episodes / records, incl. JSONL interchange
+# --------------------------------------------------------------------------
+
+
+@label_app.command("export")
+def label_export(
+    out: Optional[Path] = typer.Option(None, "--out", "-o", help="Write JSONL here (default: stdout)"),
+    kind: Optional[str] = typer.Option(None, "--type", help="episode | node | relationship"),
+    pending: bool = typer.Option(False, "--pending", help="Only targets not yet labelled"),
+) -> None:
+    """Export captured episodes/nodes/relationships as JSONL for external labelling."""
+    from napmem.derived import labels as labels_mod
+
+    rows = labels_mod.export_targets(napmem_home(), kind=kind, pending_only=pending)
+    payload = "".join(json.dumps(r, default=str) + "\n" for r in rows)
+    if out is None:
+        typer.echo(payload, nl=False)
+    else:
+        out.write_text(payload, encoding="utf-8")
+        typer.echo(f"exported {len(rows)} target(s) to {out}")
+
+
+@label_app.command("import")
+def label_import(
+    files: list[Path] = typer.Argument(..., help="JSONL label file(s)"),
+) -> None:
+    """Import labels from JSONL (applies through the same path as the TUI)."""
+    from napmem.derived import labels as labels_mod
+
+    try:
+        result = labels_mod.import_labels(files, napmem_home())
+    except OSError as exc:
+        typer.echo(f"could not read label file: {exc}", err=True)
+        raise typer.Exit(code=1)
+    typer.echo(f"applied {result['applied']}, skipped {result['skipped']} (already applied), "
+               f"{result['errors']} line(s) could not be applied")
+    if result["errors"]:
+        raise typer.Exit(code=1)
+
+
+@label_app.command("episode")
+def label_episode_cmd(
+    episode_id: str = typer.Argument(...),
+    good: bool = typer.Option(False, "--good"),
+    bad: bool = typer.Option(False, "--bad"),
+    rate: Optional[int] = typer.Option(None, "--rate", help="1-5"),
+    note: Optional[str] = typer.Option(None, "--note"),
+) -> None:
+    """Verdict for one episode (good/bad/rate + note)."""
+    from napmem.derived import labels as labels_mod
+
+    verdict = "good" if good else "bad" if bad else "confirm"
+    try:
+        labels_mod.label_episode(napmem_home(), episode_id, verdict, note=note, rating=rate)
+    except labels_mod.LabelError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=1)
+    typer.echo(f"labelled episode {episode_id} ({verdict}" + (f", {rate}/5" if rate else "") + ")")
+
+
+@label_app.command("record")
+def label_record_cmd(
+    derived_id: str = typer.Argument(...),
+    confirm: bool = typer.Option(False, "--confirm"),
+    reject: bool = typer.Option(False, "--reject", help="wrong"),
+    retire: bool = typer.Option(False, "--retire", help="outdated"),
+    correct: Optional[str] = typer.Option(None, "--correct", help="replacement text"),
+    note: Optional[str] = typer.Option(None, "--note"),
+) -> None:
+    """Verdict for one node/relationship (confirm/reject/retire/correct)."""
+    from napmem.derived import labels as labels_mod
+
+    verdict = "correct" if correct else "reject" if reject else "retire" if retire else "confirm"
+    try:
+        new_id = labels_mod.label_record(napmem_home(), derived_id, verdict,
+                                         corrected_text=correct, reason=note)
+    except labels_mod.LabelError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=1)
+    if new_id:
+        typer.echo(f"corrected {derived_id} -> {new_id}")
+    else:
+        typer.echo(f"labelled {derived_id} ({verdict})")
+
 
 
 # --------------------------------------------------------------------------

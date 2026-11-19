@@ -237,6 +237,22 @@ class ChatTUI(CollapsibleNavigationMixin, App):
     def action_tune_model(self) -> None:
         self.open_model_settings()
 
+    def _open_label_review(self) -> None:
+        """Open the labelling review modal over pending targets."""
+        if self._api is None:
+            return
+        try:
+            items = self._api.label_items()
+        except Exception as exc:  # noqa: BLE001
+            self._set_status(f"could not load label targets: {type(exc).__name__}: {exc}")
+            return
+        if not items:
+            self._set_status("nothing to label")
+            return
+        from napmem.cli.tui.menu import LabelReviewScreen
+
+        self.push_screen(LabelReviewScreen(items, self._api.apply_label))
+
     def open_model_settings(self) -> None:
         """Open the per-model settings screen for the current model."""
         if self._api is None or not hasattr(self._api, "model_settings"):
@@ -383,6 +399,10 @@ class ChatTUI(CollapsibleNavigationMixin, App):
             self.exit()
             return
         if not line.strip():
+            return
+        if line.strip() == "/label" and self._api is not None and hasattr(self._api, "label_items"):
+            # Opens a modal (UI thread) -- don't route to the turn worker.
+            self._open_label_review()
             return
         self._set_status("thinking…")
         self._busy = True

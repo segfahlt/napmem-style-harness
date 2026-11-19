@@ -113,3 +113,117 @@ class MenuScreen(ModalScreen[Optional[str]]):
 
     def action_cancel(self) -> None:
         self.dismiss(None)
+
+
+@dataclass
+class ReviewItem:
+    """One labellable target shown in the review screen."""
+
+    id: str
+    kind: str            # episode | node | relationship
+    title: str
+    body: str = ""
+
+
+class LabelReviewScreen(ModalScreen[None]):
+    """Step through targets and label each: g/b/1-5 for episodes, c/x/r(+e).
+
+    Applies a verdict per item through ``apply(item, verdict, text)`` (the
+    caller's wrapper over napmem.derived.labels), then advances. Keys:
+      n / p      next / previous
+      g / b      good / bad (episodes)
+      1-5        rate (episodes)
+      c          confirm (records)
+      x          reject  (records, "wrong")
+      r          retire  (records, "outdated")
+      e          edit -> prompt for replacement text (records: correct)
+      q          quit
+    """
+
+    BINDINGS: BindingType = [  # type: ignore[assignment]
+        Binding("q", "quit", "Quit", show=False),
+        Binding("n", "next", "Next", show=False),
+        Binding("p", "prev", "Prev", show=False),
+        Binding("g", "verdict('good')", "Good", show=False),
+        Binding("b", "verdict('bad')", "Bad", show=False),
+        Binding("c", "verdict('confirm')", "Confirm", show=False),
+        Binding("x", "verdict('reject')", "Reject", show=False),
+        Binding("r", "verdict('retire')", "Retire", show=False),
+        Binding("e", "edit", "Edit", show=False),
+        Binding("1", "verdict('1')"), Binding("2", "verdict('2')"), Binding("3", "verdict('3')"),
+        Binding("4", "verdict('4')"), Binding("5", "verdict('5')"),
+    ]
+
+    DEFAULT_CSS = """
+    LabelReviewScreen { align: center middle; }
+    LabelReviewScreen > Vertical {
+        width: 85%; max-width: 110; height: auto; max-height: 85%;
+        border: thick $accent; background: $surface; padding: 1 2;
+    }
+    LabelReviewScreen #lr-progress { color: $text-muted; }
+    LabelReviewScreen #lr-title { text-style: bold; padding: 1 0 0 0; }
+    LabelReviewScreen #lr-body { padding: 1 0; height: auto; max-height: 18; }
+    LabelReviewScreen #lr-keys { color: $text-muted; padding: 1 0 0 0; }
+    """
+
+    def __init__(self, items: list[ReviewItem], apply) -> None:
+        super().__init__()
+        self._items = items
+        self._apply = apply
+        self._i = 0
+        self._done = 0
+
+    def compose(self) -> ComposeResult:
+        with Vertical():
+            yield Label("", id="lr-progress")
+            yield Label("", id="lr-title")
+            yield Label("", id="lr-body")
+            yield Label("keys: n/p move · g/b/1-5 (episode) · c/x/r/e edit (record) · q quit",
+                        id="lr-keys")
+
+    def on_mount(self) -> None:
+        self._render()
+
+    def _cur(self) -> Optional[ReviewItem]:
+        return self._items[self._i] if 0 <= self._i < len(self._items) else None
+
+    def _render(self) -> None:
+        it = self._cur()
+        self.query_one("#lr-progress", Label).update(
+            f"{self._i + 1} of {len(self._items)}   ·   {self._done} labelled")
+        if it is None:
+            self.query_one("#lr-title", Label).update("nothing left to label")
+            self.query_one("#lr-body", Label).update("")
+            return
+        self.query_one("#lr-title", Label).update(f"[{it.kind}] {it.title}")
+        body = it.body if len(it.body) <= 1200 else it.body[:1200] + "…"
+        self.query_one("#lr-body", Label).update(body)
+
+    def _advance(self) -> None:
+        self._done += 1
+        self._i += 1
+        if self._i >= len(self._items):
+            self.dismiss(None)
+        else:
+            self._render()
+
+    def action_next(self) -> None:
+        self._i = min(self._i + 1, len(self._items) - 1)
+        self._render()
+
+    def action_prev(self) -> None:
+        self._i = max(self._i - 1, 0)
+        self._render()
+
+    def action_verdict(self, verdict: str) -> None:
+        it = self._cur()
+        if it is None:
+            return
+        try:
+            if verdict.isdigit():
+                self._apply(it, "confirm", None, rating=int(verdict))
+            else:
+                self._apply(it, verdict, None)
+        except Exception:  # noqa: BLE001 - a failed label must not trap you in the modal
+            pass
+        self._advance()

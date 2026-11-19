@@ -25,6 +25,7 @@ module pulls in ``textual``.
 from __future__ import annotations
 
 import contextlib
+import json
 import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterator, Optional
@@ -482,6 +483,35 @@ class _MenuAPI:
 
     def train_on(self) -> bool:
         return bool(getattr(self._session, "train_on", {}).get("on"))
+
+    def label_items(self) -> list:
+        """Pending targets (episode/node/relationship) as ReviewItems for /label."""
+        from napmem.derived import labels as _labels
+        from napmem.cli.tui.menu import ReviewItem
+
+        s = self._session
+        items = []
+        for row in _labels.export_targets(s.home, pending_only=True):
+            content = row["content"]
+            if isinstance(content, dict):
+                body = content.get("text") or json.dumps(content, default=str)
+            else:
+                body = str(content)
+            title = row["source_snippet"] or body[:80]
+            items.append(ReviewItem(id=row["id"], kind=row["kind"], title=title, body=body))
+        return items
+
+    def apply_label(self, item, verdict: str, text=None, rating=None) -> None:
+        """Apply one verdict from the review screen via the labels module."""
+        from napmem.derived import labels as _labels
+
+        h = self._session.home
+        if item.kind == "episode":
+            _labels.label_episode(h, item.id, verdict if verdict in _labels.EPISODE_VERDICTS else "confirm",
+                                  rating=rating)
+        else:
+            _labels.label_record(h, item.id, verdict if verdict in _labels.RECORD_VERDICTS else "confirm",
+                                 corrected_text=text)
 
     def grade(self, choice: str) -> None:
         """Record a grade for the last answer (from the post-turn prompt)."""

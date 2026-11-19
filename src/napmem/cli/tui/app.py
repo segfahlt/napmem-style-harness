@@ -86,6 +86,7 @@ class ChatTUI(CollapsibleNavigationMixin, App):
     #infobar { height: 1; background: $panel; width: 100%; padding: 0 0; }
     MenuLaunch { width: auto; padding: 0 1; margin: 0 1 0 0; color: $text; }
     MenuLaunch:hover { background: $accent; color: $text; }
+    MenuLaunch.-hidden { display: none; }
     #info-ctx { width: auto; padding: 0 1; color: $text-muted; }
     #infobar .spacer { width: 1fr; }
     Footer { dock: bottom; }
@@ -138,6 +139,7 @@ class ChatTUI(CollapsibleNavigationMixin, App):
                 yield MenuLaunch("model", "", id="chip-model")
                 yield MenuLaunch("profile", "", id="chip-profile")
                 yield Static("", id="info-ctx", markup=False)
+                yield MenuLaunch("cost", "", id="chip-cost")
                 yield Static("", classes="spacer")
                 yield MenuLaunch("model-settings", "⚙ tune", id="chip-tune")
                 yield MenuLaunch("commands", "☰ commands", id="chip-commands")
@@ -178,9 +180,12 @@ class ChatTUI(CollapsibleNavigationMixin, App):
                 f"profile: {fields.profile}" if fields.profile else "profile: —"
             )
             ctx = fields.context or ""
-            if fields.cost:
-                ctx = f"{ctx}  {fields.cost}".strip()
             self.query_one("#info-ctx", Static).update(f"ctx {ctx}".rstrip() if ctx else "")
+            # Cost is its own clickable chip (opens the per-model breakdown).
+            # Hidden until there's something to show.
+            cost_chip = self.query_one("#chip-cost", MenuLaunch)
+            cost_chip.update(fields.cost if fields.cost else "")
+            cost_chip.set_class(not fields.cost, "-hidden")
         except Exception:  # noqa: BLE001
             pass
 

@@ -161,3 +161,32 @@ def test_build_llm_applies_subq_curated_settings(tmp_path, monkeypatch):
     assert llm.reasoning_effort == "high"
     assert llm.max_input_tokens == 4_000_000
     assert llm.output_cost_per_token == 5.0e-7
+
+
+# -- per-model usage_id (so cost is tracked per model) ----------------------
+
+
+def test_usage_id_is_stable_and_distinct_per_model():
+    from napmem.cli import profiles
+    a = profiles.usage_id_for("deepseek", "deepseek/deepseek-chat")
+    b = profiles.usage_id_for("subq", "subq/subq-savant-1.4")
+    assert a != b                                   # distinct models -> distinct ids
+    assert a == profiles.usage_id_for("deepseek", "deepseek/deepseek-chat")  # stable
+    # bare model name normalizes to provider/model
+    assert profiles.usage_id_for("deepseek", "deepseek-chat") == a
+    # id is a slug (no slashes / spaces)
+    assert "/" not in a and " " not in a
+
+
+def test_build_llm_uses_distinct_usage_id_per_model(tmp_path, monkeypatch):
+    pytest.importorskip("openhands.sdk")
+    from napmem.cli import profiles
+    monkeypatch.setenv("NAPMEM_HOME", str(tmp_path))
+    a = profiles.build_llm(profiles.ResolvedModel(model="deepseek/deepseek-chat", provider="deepseek",
+                                                  api_key="x", ollama_base_url=None))
+    b = profiles.build_llm(profiles.ResolvedModel(model="subq/subq-savant-1.4", provider="subq",
+                                                  api_key="x", ollama_base_url=None,
+                                                  base_url="https://api.subq.ai/v1"))
+    assert a.usage_id != b.usage_id
+    assert a.usage_id == profiles.usage_id_for("deepseek", "deepseek/deepseek-chat")
+    assert b.usage_id == profiles.usage_id_for("subq", "subq/subq-savant-1.4")

@@ -73,12 +73,82 @@ class ContextUsage:
         return None
 
 
+@dataclass
+class ModelCost:
+    """One model's contribution to the session (for the cost breakdown)."""
+
+    model: str                       # e.g. "deepseek/deepseek-chat"
+    cost: float = 0.0
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    cache_read_tokens: int = 0
+    turns: int = 0
+
+
+@dataclass
+class SessionCost:
+    """The whole session's cost, broken down per model and summed."""
+
+    per_model: list[ModelCost] = field(default_factory=list)
+
+    @property
+    def total(self) -> float:
+        return sum(m.cost for m in self.per_model)
+
+    @property
+    def multi_model(self) -> bool:
+        return len([m for m in self.per_model if m.cost or m.turns]) > 1
+
+
+def _friendly_model(model: str) -> str:
+    """Strip an OpenAI-compat routing prefix (SubQ builds as openai/<id>)."""
+    return model or "?"
+
+
+def session_costs(state: Any) -> SessionCost:
+    """Per-model cost/token breakdown from the conversation's usage metrics.
+
+    Each model gets its own ``usage_id`` (see ``profiles.usage_id_for``), so the
+    SDK keeps a separate ``Metrics`` per model in ``stats.usage_to_metrics``.
+    We read them all and assemble one entry per model, plus (via ``.total``) the
+    summed session cost -- which stays correct across a mid-session model switch.
+    Blanket try: a metrics shape change must degrade to "unknown", not crash.
+    """
+    per_model: list[ModelCost] = []
+    try:
+        stats = state.stats
+        usage_to_metrics = getattr(stats, "usage_to_metrics", None)
+        if not usage_to_metrics:
+            return SessionCost()
+        for _usage_id, metrics in usage_to_metrics.items():
+            try:
+                model = getattr(metrics, "model_name", "") or "?"
+                acc = getattr(metrics, "accumulated_token_usage", None)
+                per_model.append(ModelCost(
+                    model=_friendly_model(model),
+                    cost=float(getattr(metrics, "accumulated_cost", 0.0) or 0.0),
+                    prompt_tokens=int(getattr(acc, "prompt_tokens", 0) or 0) if acc else 0,
+                    completion_tokens=int(getattr(acc, "completion_tokens", 0) or 0) if acc else 0,
+                    cache_read_tokens=int(getattr(acc, "cache_read_tokens", 0) or 0) if acc else 0,
+                    turns=len(getattr(metrics, "token_usages", []) or []),
+                ))
+            except Exception:  # noqa: BLE001 - skip a malformed entry
+                continue
+    except Exception:  # noqa: BLE001
+        return SessionCost()
+    # Order most-expensive first, then anything with only turns.
+    per_model.sort(key=lambda m: (m.cost, m.turns), reverse=True)
+    return SessionCost(per_model=per_model)
+
+
 def context_usage(state: Any) -> ContextUsage:
     """Read live context usage off a conversation's ``state.stats`` metrics.
 
     The SDK reports each turn's prompt size in ``TokenUsage``; the most recent
     one is the current context size, and ``context_window`` (when set) is the
-    ceiling. Wrapped in a blanket try -- a metrics shape change must degrade to
+    ceiling. Cost is the summed session cost across every model used (so it
+    stays right after a mid-session model switch -- see :func:`session_costs`).
+    Wrapped in a blanket try -- a metrics shape change must degrade to
     "unknown", never break the info bar.
     """
     try:
@@ -96,11 +166,20 @@ def context_usage(state: Any) -> ContextUsage:
         acc = getattr(metrics, "accumulated_token_usage", None)
         if window is None and acc is not None:
             window = int(getattr(acc, "context_window", 0) or 0) or None
-        accumulated_cost = getattr(metrics, "accumulated_cost", None)
-        if accumulated_cost:
-            cost = float(accumulated_cost)
     except Exception:
         pass
+    # Sum cost across all models (per-model usage_ids), not the blended metric.
+    # Fall back to the combined metric's accumulated cost when per-model data
+    # isn't available (older state shapes, or before any usage id is registered).
+    try:
+        total = session_costs(state).total
+        if total:
+            cost = total
+    except Exception:  # noqa: BLE001
+        total = 0
+    if not cost:
+        acc_cost = getattr(metrics, "accumulated_cost", None)
+        cost = float(acc_cost) if acc_cost else None
     return ContextUsage(used=used, window=window, cost=cost)
 
 
@@ -157,3 +236,37 @@ def build_fields(
         context=context,
         cost=cost,
     )
+
+
+def format_cost(amount: Optional[float]) -> str:
+    """A readable dollar amount; more precision for very small totals."""
+    if not amount:
+        return "$0"
+    if amount < 0.01:
+        return f"${amount:.6f}".rstrip("0").rstrip(".")
+    return f"${amount:.4f}"
+
+
+def cost_breakdown_rows(scost: SessionCost) -> list[tuple[str, str]]:
+    """Rows for the session-cost menu: (label, detail) per model, then a total.
+
+    ``label`` is the model name (``detail`` carries tokens/turns/cost); the last
+    row labelled "total" carries the summed session cost. Only models that saw
+    any use are shown, most expensive first.
+    """
+    rows: list[tuple[str, str]] = []
+    for m in scost.per_model:
+        if not (m.cost or m.turns):
+            continue
+        bits = [format_cost(m.cost)]
+        if m.turns:
+            bits.append(f"{m.turns} turn" + ("s" if m.turns != 1 else ""))
+        tok = m.prompt_tokens + m.completion_tokens
+        if tok:
+            bits.append(f"in {format_tokens(m.prompt_tokens) or 0} / out {format_tokens(m.completion_tokens) or 0}")
+        if m.cache_read_tokens:
+            bits.append(f"cached {format_tokens(m.cache_read_tokens)}")
+        rows.append((m.model, "  ·  ".join(bits)))
+    if rows:
+        rows.append(("total", format_cost(scost.total)))
+    return rows

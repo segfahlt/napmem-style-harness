@@ -372,6 +372,7 @@ _MENU_TITLES = {
     "model": ("Model", "pick a model (● = current)"),
     "models": ("Model", "pick a model (● = current)"),
     "profile": ("Profile", "switch to a saved profile (● = current)"),
+    "cost": ("Session cost", "cost per model this session, then the total"),
 }
 
 
@@ -408,7 +409,27 @@ class _MenuAPI:
 
             label = next((p.label for p in PROVIDERS if p.name == provider), provider)
             return f"Model · {label or 'current'}", model_menu_items(s, provider), hint
+        if kind == "cost":
+            return self._cost_menu()
         return title, [], hint
+
+    def _cost_menu(self):
+        from napmem.cli.tui.infobar import cost_breakdown_rows, session_costs
+        from napmem.cli.tui.menu import MenuItem
+
+        try:
+            state = self._session.conversation.state
+            scost = session_costs(state)
+        except Exception:  # noqa: BLE001
+            return "Session cost", [MenuItem("no usage recorded yet", None)], ""
+        rows = cost_breakdown_rows(scost)
+        if not rows:
+            return "Session cost", [MenuItem("no usage recorded yet", None)], ""
+        items = [MenuItem(label, None, note=detail) for label, detail in rows]
+        hint = "cost per model this session, then the total (Esc to close)"
+        if not scost.multi_model:
+            hint = "this session's cost (Esc to close)"
+        return "Session cost", items, hint
 
     def on_menu_choice(self, value: str) -> None:
         run_menu_choice(self._session, value)

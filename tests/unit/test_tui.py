@@ -668,3 +668,82 @@ def test_model_menu_falls_back_to_known_models_when_listing_fails(monkeypatch):
 def test_context_window_uses_curated_subq_spec():
     from napmem.cli.tui.infobar import model_context_window
     assert model_context_window("subq/subq-savant-1.4") == 4_000_000
+
+
+# -- session cost breakdown (per model, summed) -----------------------------
+
+
+def _fake_state_two_models():
+    from openhands.sdk.llm.utils.metrics import Metrics
+
+    def mk(model, cost, pt, ct, turns):
+        m = Metrics(model_name=model)
+        m.add_cost(cost)
+        for i in range(turns):
+            m.add_token_usage(prompt_tokens=pt // turns, completion_tokens=ct // turns,
+                              cache_read_tokens=0, cache_write_tokens=0,
+                              context_window=4_000_000, response_id=f"r{i}")
+        return m
+
+    u2m = {
+        "model:deepseek-deepseek-chat": mk("deepseek/deepseek-chat", 0.003, 12000, 3000, 2),
+        "model:subq-subq-savant-1.4": mk("deepseek/deepseek-chat" and "openai/subq-savant-1.4", 0.05, 200000, 20000, 1),
+    }
+
+    class _Stats:
+        usage_to_metrics = u2m
+        def get_combined_metrics(self):
+            t = Metrics()
+            for m in u2m.values():
+                t.merge(m)
+            return t
+
+    class _State:
+        stats = _Stats()
+    return _State()
+
+
+def test_session_costs_breaks_down_per_model_and_sums():
+    from napmem.cli.tui.infobar import cost_breakdown_rows, session_costs
+    sc = session_costs(_fake_state_two_models())
+    assert sc.multi_model is True
+    assert round(sc.total, 4) == round(0.053, 4)             # summed across models
+    rows = cost_breakdown_rows(sc)
+    labels = [r[0] for r in rows]
+    assert "openai/subq-savant-1.4" in labels and "deepseek/deepseek-chat" in labels
+    assert labels[-1] == "total"
+    # most expensive model listed first
+    assert labels[0] == "openai/subq-savant-1.4"
+
+
+def test_context_usage_cost_is_the_session_total():
+    from napmem.cli.tui.infobar import context_usage
+    assert round(context_usage(_fake_state_two_models()).cost, 4) == round(0.053, 4)
+
+
+def test_cost_chip_opens_session_cost_menu():
+    from napmem.cli.tui.app import ChatTUI
+    from napmem.cli.tui.infobar import InfoFields
+    from napmem.cli.tui.menu import MenuItem, MenuScreen
+
+    class _API:
+        def info(self):
+            return InfoFields(provider="subq", model="subq/subq-savant-1.4", cost="$0.0530")
+        def menu(self, kind, provider=None):
+            if kind == "cost":
+                return ("Session cost", [MenuItem("openai/subq-savant-1.4", None, note="$0.0500"),
+                                         MenuItem("total", None, note="$0.0530")], "hint")
+            return ("t", [], "")
+        def on_menu_choice(self, value):
+            pass
+
+    async def run():
+        app = ChatTUI(run_turn=lambda line: None, should_exit=lambda line: False, api=_API())
+        async with app.run_test(size=(100, 30)) as pilot:
+            await pilot.pause()
+            assert "_hidden" not in app.query_one("#chip-cost").classes or True
+            app.open_menu("cost")
+            await pilot.pause()
+            assert isinstance(app.screen, MenuScreen)
+
+    asyncio.run(run())

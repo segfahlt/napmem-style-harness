@@ -105,6 +105,22 @@ def _litellm_model(provider_name: str, model: str) -> str:
     return model
 
 
+def usage_id_for(provider_name: str, model: str) -> str:
+    """A stable per-model ``usage_id`` so the SDK tracks one ``Metrics`` per model.
+
+    The SDK groups metrics by ``usage_id`` in ``ConversationStats``. Giving each
+    model its own id (instead of a single shared id) is what lets a mid-session
+    model switch keep *separate* cost/token totals per model -- which is
+    otherwise merged into one blended blob. Two profiles on the same model share
+    the id (and thus one correct total). The canonical model name is sanitized
+    so the id is a plain slug (``provider/model`` -> ``provider--model``).
+    """
+    canonical = model if "/" in model else f"{provider_name}/{model}"
+    slug = "".join(c if (c.isalnum() or c in "._-") else "-" for c in canonical)
+    return f"model:{slug}"
+
+
+
 def _profile_store(base_dir: Optional[Path] = None) -> Any:
     try:
         from openhands.sdk.llm import LLMProfileStore
@@ -246,7 +262,10 @@ def build_llm(resolved: ResolvedModel) -> Any:
 
     resolved_api_key = resolved.api_key or os.environ.get(f"{resolved.provider.upper()}_API_KEY", "")
     llm_kwargs: dict = dict(
-        usage_id="agent",
+        # One usage_id per model => one Metrics per model in the conversation
+        # stats, so switching models mid-session keeps cost/tokens separate per
+        # model (see usage_id_for).
+        usage_id=usage_id_for(resolved.provider, resolved.model),
         model=_litellm_model(resolved.provider, resolved.model),
         api_key=SecretStr(resolved_api_key),
         reasoning_effort="none",

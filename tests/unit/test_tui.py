@@ -747,3 +747,41 @@ def test_cost_chip_opens_session_cost_menu():
             assert isinstance(app.screen, MenuScreen)
 
     asyncio.run(run())
+
+
+def test_context_follows_a_model_switch():
+    """After switching models, ctx must use the new model's window -- and until
+    the new model answers, the carried-over history is shown as an estimate."""
+    from openhands.sdk.llm.utils.metrics import Metrics
+    from napmem.cli import profiles as P
+    from napmem.cli.tui.infobar import build_fields, context_usage
+
+    prev = Metrics(model_name="deepseek/deepseek-v4-pro")
+    prev.add_token_usage(prompt_tokens=497000, completion_tokens=900, cache_read_tokens=0,
+                         cache_write_tokens=0, context_window=1_000_000, response_id="r")
+    u2m = {P.usage_id_for("deepseek", "deepseek/deepseek-v4-pro"): prev}
+
+    class _Stats:
+        usage_to_metrics = u2m
+        def get_combined_metrics(self):
+            t = Metrics()
+            for m in u2m.values():
+                t.merge(m)
+            return t
+
+    class _State:
+        stats = _Stats()
+
+    sid = P.usage_id_for("subq", "subq/subq-savant-1.4")
+
+    def ctx():
+        u = context_usage(_State(), usage_id=sid, window=4_000_000)
+        return build_fields(provider="subq", model="subq/subq-savant-1.4", usage=u,
+                            fallback_window=4_000_000).context
+
+    assert ctx() == "~497k/4M (12%)"          # new window, estimated fill
+    sq = Metrics(model_name="openai/subq-savant-1.4")
+    sq.add_token_usage(prompt_tokens=505000, completion_tokens=800, cache_read_tokens=0,
+                       cache_write_tokens=0, context_window=4_000_000, response_id="s")
+    u2m[sid] = sq
+    assert ctx() == "505k/4M (13%)"            # the new model's own measured fill

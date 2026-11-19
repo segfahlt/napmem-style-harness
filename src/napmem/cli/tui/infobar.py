@@ -65,6 +65,7 @@ class ContextUsage:
     used: Optional[int] = None       # last-turn prompt tokens (the live context size)
     window: Optional[int] = None     # context window, if advertised
     cost: Optional[float] = None     # accumulated cost, if tracked
+    estimated: bool = False          # fill is carried over from a previous model
 
     @property
     def pct(self) -> Optional[int]:
@@ -141,31 +142,51 @@ def session_costs(state: Any) -> SessionCost:
     return SessionCost(per_model=per_model)
 
 
-def context_usage(state: Any) -> ContextUsage:
+def _last_turn(metrics: Any) -> Any:
+    usages = getattr(metrics, "token_usages", None) or []
+    return usages[-1] if usages else None
+
+
+def context_usage(state: Any, *, usage_id: Optional[str] = None,
+                  window: Optional[int] = None) -> ContextUsage:
     """Read live context usage off a conversation's ``state.stats`` metrics.
 
-    The SDK reports each turn's prompt size in ``TokenUsage``; the most recent
-    one is the current context size, and ``context_window`` (when set) is the
-    ceiling. Cost is the summed session cost across every model used (so it
-    stays right after a mid-session model switch -- see :func:`session_costs`).
-    Wrapped in a blanket try -- a metrics shape change must degrade to
-    "unknown", never break the info bar.
+    ``usage_id`` names the *current* model's metrics (see
+    ``profiles.usage_id_for``) and ``window`` is the current model's context
+    ceiling. Both matter after a mid-session model switch: the combined metrics'
+    last turn belongs to the *previous* model, so reading it would show that
+    model's window and fill.
+
+    Fill: the current model's own last prompt size once it has taken a turn.
+    Before that, the conversation history still carries over to the new model,
+    so the best estimate is the most recent prompt size from any model, flagged
+    ``estimated`` (rendered with a ``~``). Cost is the summed session cost
+    across every model (see :func:`session_costs`). Never raises.
     """
     try:
-        metrics = state.stats.get_combined_metrics()
+        stats = state.stats
+        combined = stats.get_combined_metrics()
     except Exception:
-        return ContextUsage()
-    used = window = None
+        return ContextUsage(window=window)
+    used = None
+    estimated = False
     cost = None
     try:
-        usages = getattr(metrics, "token_usages", None) or []
-        if usages:
-            last = usages[-1]
+        current = (getattr(stats, "usage_to_metrics", None) or {}).get(usage_id) if usage_id else None
+        last = _last_turn(current) if current is not None else None
+        if last is None and usage_id is None:
+            last = _last_turn(combined)          # legacy: no current-model id known
+        if last is not None:
             used = int(getattr(last, "prompt_tokens", 0) or 0) or None
-            window = int(getattr(last, "context_window", 0) or 0) or None
-        acc = getattr(metrics, "accumulated_token_usage", None)
-        if window is None and acc is not None:
-            window = int(getattr(acc, "context_window", 0) or 0) or None
+            if window is None:
+                window = int(getattr(last, "context_window", 0) or 0) or None
+        else:
+            # The new model hasn't answered yet; history carries over, so the
+            # next prompt is roughly the previous model's last prompt size.
+            prev = _last_turn(combined)
+            if prev is not None:
+                used = int(getattr(prev, "prompt_tokens", 0) or 0) or None
+                estimated = used is not None
     except Exception:
         pass
     # Sum cost across all models (per-model usage_ids), not the blended metric.
@@ -178,9 +199,9 @@ def context_usage(state: Any) -> ContextUsage:
     except Exception:  # noqa: BLE001
         total = 0
     if not cost:
-        acc_cost = getattr(metrics, "accumulated_cost", None)
+        acc_cost = getattr(combined, "accumulated_cost", None)
         cost = float(acc_cost) if acc_cost else None
-    return ContextUsage(used=used, window=window, cost=cost)
+    return ContextUsage(used=used, window=window, cost=cost, estimated=estimated)
 
 
 @dataclass
@@ -212,14 +233,17 @@ def build_fields(
     the first turn, and ``used`` shows as ``0`` only once there's a window.
     """
     usage = usage or ContextUsage()
-    window = usage.window or fallback_window
+    # The current model's own ceiling wins over anything read off metrics: after
+    # a model switch the metrics can still describe the previous model.
+    window = fallback_window or usage.window
 
     context = None
     used_fmt = format_tokens(usage.used)
     window_fmt = format_tokens(window)
     if used_fmt and window_fmt:
-        pct = usage.pct
-        context = f"{used_fmt}/{window_fmt}" + (f" ({pct}%)" if pct is not None else "")
+        prefix = "~" if usage.estimated else ""
+        pct = (max(0, min(100, round(100 * usage.used / window))) if usage.used and window else None)
+        context = f"{prefix}{used_fmt}/{window_fmt}" + (f" ({pct}%)" if pct is not None else "")
     elif window_fmt:
         # Only the ceiling is known (no usage yet); the info bar's "ctx" label
         # supplies the word, so don't repeat it here.

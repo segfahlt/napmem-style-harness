@@ -1505,14 +1505,21 @@ def chat(
             return _window_cache[model]
 
         def _info() -> "_infobar.InfoFields":
-            usage = _infobar.context_usage(conversation.state)
             cur = _active_holder["resolved"]
+            window = _context_window(cur.model)
+            # Read fill/window for the *current* model, not whichever model took
+            # the last turn -- otherwise a switch keeps showing the old model.
+            usage = _infobar.context_usage(
+                conversation.state,
+                usage_id=profiles_mod.usage_id_for(cur.provider, cur.model),
+                window=window,
+            )
             return _infobar.build_fields(
                 provider=cur.provider,
                 model=cur.model,
                 profile=cur.profile_name,
                 usage=usage,
-                fallback_window=_context_window(cur.model),
+                fallback_window=window,
             )
 
         if resume_session is not None:

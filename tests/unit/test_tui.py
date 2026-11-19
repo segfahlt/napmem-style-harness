@@ -391,3 +391,46 @@ def test_tui_profile_switch_updates_info_bar_and_notifies_caller():
     assert s.app.info is not None
     assert "work" in str(s.app.info)                  # info bar refreshed with new profile
     assert any("switched to 'work'" in line for line in s.app.lines)
+
+
+def test_turn_redirects_stray_stdout_stderr_to_log(tmp_path):
+    """Prints from the SDK/tools during a turn must not bleed through the
+    full-screen UI; they go to the log instead. (The worker runs off-thread,
+    so this proves the redirect is applied inside the turn, not around run().)"""
+    import sys
+    from napmem.cli.tui.session import _redirect_stray_output
+
+    log = tmp_path / "tui.log"
+
+    def inner_turn(line: str) -> None:
+        print("TOOL-OUTPUT-LINE")
+        print("SDK-LOG-LINE", file=sys.stderr)
+
+    def run_turn(line: str) -> None:
+        with _redirect_stray_output(log):
+            inner_turn(line)
+
+    async def run():
+        app = ChatTUI(run_turn=run_turn, should_exit=lambda line: line in {"exit", "quit"})
+        async with app.run_test(size=(100, 30)) as pilot:
+            await pilot.pause()
+            app.query_one("#prompt").value = "go"
+            await pilot.press("enter")
+            for _ in range(200):
+                await pilot.pause(0.02)
+                if not app._busy:
+                    break
+
+    asyncio.run(run())
+    text = log.read_text(encoding="utf-8")
+    assert "TOOL-OUTPUT-LINE" in text
+    assert "SDK-LOG-LINE" in text
+
+
+def test_redirect_stray_output_noop_when_no_path():
+    import sys
+    from napmem.cli.tui.session import _redirect_stray_output
+
+    before_out, before_err = sys.stdout, sys.stderr
+    with _redirect_stray_output(None):
+        assert sys.stdout is before_out and sys.stderr is before_err

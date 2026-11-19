@@ -118,13 +118,11 @@ class _Session:
 
 
 def _refresh_info(session: _Session) -> None:
-    """Recompute and push the prompt info bar (thread-safe via app.set_info)."""
+    """Recompute and push the prompt info bar (thread-safe via app.refresh_info)."""
     if session.app is None or session.info is None:
         return
     try:
-        from napmem.cli.tui.colors import info_bar
-
-        session.app.set_info(info_bar(session.info()))
+        session.app.refresh_info()
     except Exception:  # noqa: BLE001 - a cosmetic bar must never break a turn
         pass
 
@@ -133,6 +131,162 @@ def _write(session: _Session, text: str) -> None:
     """Send an informational line to the transcript (thread-safe)."""
     if session.app is not None:
         session.app.write_line(text)
+
+
+def _switch_profile(session: _Session, name: str) -> bool:
+    """Switch the live conversation to a saved profile. Returns True on success."""
+    try:
+        new_resolved = session.profiles_mod.resolve_llm(session.home, profile_name=name)
+    except Exception as exc:  # noqa: BLE001 - show the error, keep the session
+        _write(session, f"could not switch: {exc}")
+        return False
+    new_llm = session.profiles_mod.build_llm(new_resolved)
+    session.conversation.agent = session.conversation.agent.model_copy(
+        update={"llm": new_llm, "system_prompt": new_resolved.system_prompt}
+    )
+    if session.on_model_change is not None:
+        session.on_model_change(new_resolved)
+    _write(session, f"switched to '{new_resolved.profile_name}' ({new_resolved.model})")
+    _refresh_info(session)
+    return True
+
+
+def _save_and_switch_model(session: _Session, provider_name: str, litellm_model: str) -> None:
+    """Save (or reuse) a profile for ``litellm_model`` on ``provider_name`` and switch to it.
+
+    Used by the clickable provider/model menus, which pick an already-reachable
+    model (a key is present) rather than walking the interactive key-entry flow.
+    """
+    from napmem.cli import profiles as _profiles
+
+    rows = session.profiles_mod.list_profiles(session.home)
+    existing = next((r for r in rows if r["model"] == litellm_model), None)
+    if existing is not None:
+        _switch_profile(session, existing["name"])
+        return
+    # Pick a non-colliding profile name from the provider label.
+    taken = {r["name"] for r in rows}
+    name, i = provider_name, 2
+    while name in taken:
+        name, i = f"{provider_name}-{i}", i + 1
+    try:
+        _profiles.save_profile(name, litellm_model, provider=provider_name, home=session.home)
+    except Exception as exc:  # noqa: BLE001
+        _write(session, f"could not save profile: {exc}")
+        return
+    _switch_profile(session, name)
+
+
+# -- menu data for the clickable UI ------------------------------------------
+# These gather the choices the app shows in a MenuScreen. They return
+# (title, items, hint); the app renders the menu and calls _run_menu_choice with
+# whatever value was picked. Keeping the data-gathering here (not in the widget)
+# keeps all session/model knowledge in one place.
+
+def command_menu_items() -> list:
+    from napmem.cli.chat_input import CHAT_COMMANDS
+    from napmem.cli.tui.menu import MenuItem
+
+    items = [
+        MenuItem(f"{c.name} {c.arg}".rstrip(), value=c.name, note=c.help)
+        for c in CHAT_COMMANDS
+    ]
+    items.append(MenuItem("!<command>", value="!", note="run a shell command in the workspace"))
+    items.append(MenuItem("exit / quit", value="exit", note="end the session"))
+    return items
+
+
+def profile_menu_items(session: _Session) -> list:
+    from napmem.cli.tui.menu import MenuItem
+
+    rows = session.profiles_mod.list_profiles(session.home)
+    if not rows:
+        return [MenuItem("no saved profiles", None, note="create one in line mode: /model")]
+    current = _current_profile(session)
+    items = []
+    for row in rows:
+        mark = " ●" if row["name"] == current else ""
+        note = f"{row['model']}  ({row['provider']})" + ("  default" if row["is_default"] else "")
+        items.append(MenuItem(row["name"] + mark, value=f"profile:{row['name']}", note=note))
+    return items
+
+
+def _current_profile(session: _Session) -> Optional[str]:
+    try:
+        fields = session.info() if session.info is not None else None
+        return getattr(fields, "profile", None) if fields is not None else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _current_model(session: _Session) -> Optional[str]:
+    try:
+        fields = session.info() if session.info is not None else None
+        return getattr(fields, "model", None) if fields is not None else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def provider_menu_items(session: _Session) -> list:
+    from napmem.cli.onboarding import provider_statuses
+    from napmem.cli.tui.menu import MenuItem
+
+    try:
+        statuses = provider_statuses(session.home, __import__("os").environ)
+    except Exception:  # noqa: BLE001
+        statuses = []
+    items = []
+    for st in statuses:
+        selectable = st.provider.name == "ollama" or bool(st.key)
+        value = st.provider.name if selectable else None
+        label = st.provider.label
+        items.append(MenuItem(label, value=value, note=st.note))
+    if not items:
+        items = [MenuItem("no providers available", None)]
+    return items
+
+
+def model_menu_items(session: _Session, provider_name: Optional[str] = None) -> list:
+    """Models for ``provider_name`` (default: the current provider's), best-effort."""
+    from napmem.cli.onboarding import PROVIDERS, list_models
+    from napmem.cli.tui.menu import MenuItem
+
+    model = _current_model(session)
+    if provider_name is None and model and "/" in model:
+        provider_name = model.split("/", 1)[0]
+    provider = next((p for p in PROVIDERS if p.name == provider_name), None)
+    if provider is None:
+        return [MenuItem("unknown provider for the current model", None, note=str(model))]
+
+    key = None
+    try:
+        from napmem.cli.onboarding import provider_statuses
+
+        st = next((s for s in provider_statuses(session.home, __import__("os").environ)
+                   if s.provider.name == provider.name), None)
+        key = st.key if st is not None else None
+    except Exception:  # noqa: BLE001
+        key = None
+    try:
+        ids = list_models(provider, key, None)
+    except Exception as exc:  # noqa: BLE001 - network/key problems degrade to a note
+        return [MenuItem("could not list models", None, note=str(exc))]
+    items = []
+    current_id = model.split("/", 1)[1] if model and "/" in model else None
+    for mid in ids:
+        mark = " ●" if mid == current_id else ""
+        items.append(MenuItem(mid + mark, value=f"model:{provider.name}:{mid}"))
+    return items or [MenuItem("provider returned no models", None)]
+
+
+def run_menu_choice(session: _Session, value: str) -> None:
+    """Act on a picked menu value (``profile:NAME`` / ``model:PROVIDER:ID``)."""
+    kind, _, rest = value.partition(":")
+    if kind == "profile":
+        _switch_profile(session, rest)
+    elif kind == "model":
+        provider_name, _, model_id = rest.partition(":")
+        _save_and_switch_model(session, provider_name, f"{provider_name}/{model_id}")
 
 
 def _handle_line(session: _Session, line: str) -> None:
@@ -188,20 +342,7 @@ def _handle_line(session: _Session, line: str) -> None:
                         "(undo: `napmem sessions archive <id> --unarchive`)")
         return
     if stripped.startswith("/profile "):
-        name = stripped[len("/profile "):].strip()
-        try:
-            new_resolved = session.profiles_mod.resolve_llm(session.home, profile_name=name)
-        except Exception as exc:  # noqa: BLE001 - show the error in the log, keep the session
-            _write(session, f"could not switch: {exc}")
-            return
-        new_llm = session.profiles_mod.build_llm(new_resolved)
-        session.conversation.agent = session.conversation.agent.model_copy(
-            update={"llm": new_llm, "system_prompt": new_resolved.system_prompt}
-        )
-        if session.on_model_change is not None:
-            session.on_model_change(new_resolved)
-        _write(session, f"switched to '{new_resolved.profile_name}' ({new_resolved.model})")
-        _refresh_info(session)
+        _switch_profile(session, stripped[len("/profile "):].strip())
         return
     if stripped in {"/model"} or stripped.startswith("/model "):
         _write(session, "/model is available in line mode only (run `napmem chat` without --tui)")
@@ -217,6 +358,55 @@ def _handle_line(session: _Session, line: str) -> None:
     session.conversation.send_message(line)
     session.run_conversation()
     _refresh_info(session)
+
+
+_MENU_TITLES = {
+    "commands": ("Commands", "choose one to put it in the prompt (Ctrl-P reopens this)"),
+    "provider": ("Provider", "pick a provider, then a model"),
+    "model": ("Model", "pick a model (● = current)"),
+    "models": ("Model", "pick a model (● = current)"),
+    "profile": ("Profile", "switch to a saved profile (● = current)"),
+}
+
+
+class _MenuAPI:
+    """The bridge the TUI widget uses for the info bar and menus.
+
+    Keeps all profile/model knowledge in the session: the widget asks for
+    ``info()`` (to draw the clickable bar) and ``menu(kind)`` (to populate a
+    chooser), then calls back ``on_menu_choice(value)`` to perform a switch.
+    """
+
+    def __init__(self, session: "_Session", info: Optional[Any]) -> None:
+        self._session = session
+        self._info = info
+
+    def info(self):
+        if self._info is None:
+            from napmem.cli.tui.infobar import InfoFields
+
+            return InfoFields()
+        return self._info()
+
+    def menu(self, kind: str, *, provider: Optional[str] = None):
+        title, hint = _MENU_TITLES.get(kind, (kind.title(), ""))
+        s = self._session
+        if kind == "commands":
+            return title, command_menu_items(), hint
+        if kind == "profile":
+            return title, profile_menu_items(s), hint
+        if kind == "provider":
+            return title, provider_menu_items(s), hint
+        if kind in {"model", "models"}:
+            from napmem.cli.onboarding import PROVIDERS
+
+            label = next((p.label for p in PROVIDERS if p.name == provider), provider)
+            return f"Model · {label or 'current'}", model_menu_items(s, provider), hint
+        return title, [], hint
+
+    def on_menu_choice(self, value: str) -> None:
+        run_menu_choice(self._session, value)
+
 
 
 def run_tui_session(
@@ -265,16 +455,9 @@ def run_tui_session(
     if activity is not None:
         visualizer.set_activity(activity)
 
-    # Build the initial info bar once up front (context window from litellm,
-    # before any usage exists); it is refreshed after every turn.
-    initial_info = None
-    if info is not None:
-        try:
-            from napmem.cli.tui.colors import info_bar
-
-            initial_info = info_bar(info())
-        except Exception:  # noqa: BLE001
-            initial_info = None
+    # The clickable info bar / command palette talk to the session through this
+    # small adapter, so the widget needs no knowledge of profiles/models.
+    api = _MenuAPI(session, info)
 
     # Keep stray stdout/stderr (SDK logging, tool output, subprocess chatter)
     # out of the full-screen TUI. This wraps the *turn* (which runs the SDK and
@@ -306,7 +489,7 @@ def run_tui_session(
         banner=banner,
         visualizer=visualizer,
         activity_path=getattr(activity, "path", None) if activity is not None and activity.enabled else None,
-        info_text=initial_info,
+        api=api,
     )
     session.app = app
     app.run()

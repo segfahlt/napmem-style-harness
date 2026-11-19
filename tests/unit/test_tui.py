@@ -290,23 +290,35 @@ def test_info_bar_color_and_plain():
 
 
 def test_tui_shows_and_updates_info_bar():
-    from napmem.cli.tui.infobar import build_fields
-    from napmem.cli.tui.colors import info_bar
+    from napmem.cli.tui.infobar import ContextUsage, build_fields
+
+    state = {"fields": build_fields(provider="p", model="m1", fallback_window=8000)}
+
+    class _API:
+        def info(self):
+            return state["fields"]
+
+        def menu(self, kind, provider=None):
+            return ("t", [], "")
+
+        def on_menu_choice(self, value):
+            pass
 
     async def run():
-        app = ChatTUI(run_turn=lambda line: None, should_exit=lambda line: False,
-                      info_text=info_bar(build_fields(provider="p", model="m1", fallback_window=8000)))
+        app = ChatTUI(run_turn=lambda line: None, should_exit=lambda line: False, api=_API())
         async with app.run_test(size=(100, 20)) as pilot:
             await pilot.pause()
-            bar = app.query_one("#infobar")
-            assert "m1" in str(bar.render()) and "8k" in str(bar.render())
+            model_chip = app.query_one("#chip-model")
+            ctx = app.query_one("#info-ctx")
+            assert "m1" in str(model_chip.render())
+            assert "8k" in str(ctx.render())
             # Update to a different model/usage, like after a turn or /profile.
-            from napmem.cli.tui.infobar import ContextUsage
-            app.set_info(info_bar(build_fields(provider="p", model="m2",
-                                               usage=ContextUsage(used=4000, window=8000))))
+            state["fields"] = build_fields(provider="p", model="m2",
+                                           usage=ContextUsage(used=4000, window=8000))
+            app.refresh_info()
             await pilot.pause()
-            rendered = str(app.query_one("#infobar").render())
-            assert "m2" in rendered and "50%" in rendered
+            assert "m2" in str(app.query_one("#chip-model").render())
+            assert "50%" in str(app.query_one("#info-ctx").render())
 
     asyncio.run(run())
 
@@ -362,14 +374,14 @@ def test_tui_profile_switch_updates_info_bar_and_notifies_caller():
 
     class _App:
         def __init__(self):
-            self.info = None
+            self.refreshed = 0
             self.lines = []
 
         def write_line(self, text):
             self.lines.append(text)
 
-        def set_info(self, text):
-            self.info = text
+        def refresh_info(self):
+            self.refreshed += 1
 
     # info() reports whatever model the caller currently considers active -- here
     # it reflects the 'switched' dict that on_model_change updates.
@@ -388,8 +400,7 @@ def test_tui_profile_switch_updates_info_bar_and_notifies_caller():
     _handle_line(s, "/profile work")
 
     assert switched.get("profile") == "work"          # caller notified
-    assert s.app.info is not None
-    assert "work" in str(s.app.info)                  # info bar refreshed with new profile
+    assert s.app.refreshed >= 1                        # info bar refreshed
     assert any("switched to 'work'" in line for line in s.app.lines)
 
 
@@ -434,3 +445,104 @@ def test_redirect_stray_output_noop_when_no_path():
     before_out, before_err = sys.stdout, sys.stderr
     with _redirect_stray_output(None):
         assert sys.stdout is before_out and sys.stderr is before_err
+
+
+def _fake_api(menu_items_by_kind, chosen=("profile:work",)):
+    from napmem.cli.tui.menu import MenuItem
+
+    class _API:
+        on_choice_calls: list = []
+
+        def info(self):
+            from napmem.cli.tui.infobar import InfoFields
+            return InfoFields(provider="deepseek", model="deepseek-chat", profile="work")
+
+        def menu(self, kind, provider=None):
+            return (kind, menu_items_by_kind.get(kind, [MenuItem("x", None)]), "")
+
+        def on_menu_choice(self, value):
+            self.on_choice_calls.append(value)
+
+    return _API()
+
+
+def test_typing_slash_opens_command_palette():
+    from napmem.cli.tui.menu import MenuItem, MenuScreen
+
+    api = _fake_api({"commands": [MenuItem("/help", value="/help")]})
+
+    async def run():
+        app = ChatTUI(run_turn=lambda line: None, should_exit=lambda line: False, api=api)
+        async with app.run_test(size=(100, 30)) as pilot:
+            await pilot.pause()
+            prompt = app.query_one("#prompt")
+            await pilot.press("/")
+            await pilot.pause()
+            assert isinstance(app.screen, MenuScreen)   # palette opened
+            assert prompt.value == ""                    # "/" consumed
+            await pilot.press("escape")
+            await pilot.pause()
+
+    asyncio.run(run())
+
+
+def test_command_chip_opens_palette_and_choice_fills_prompt():
+    from napmem.cli.tui.menu import MenuItem, MenuScreen
+
+    api = _fake_api({"commands": [MenuItem("/help", value="/help"),
+                                  MenuItem("/profile <name>", value="/profile")]})
+
+    async def run():
+        app = ChatTUI(run_turn=lambda line: None, should_exit=lambda line: False, api=api)
+        async with app.run_test(size=(100, 30)) as pilot:
+            await pilot.pause()
+            app.open_menu("commands")
+            await pilot.pause()
+            assert isinstance(app.screen, MenuScreen)
+            # Pick the "/profile" command (second selectable row).
+            app.screen.dismiss("/profile")
+            await pilot.pause()
+            assert app.query_one("#prompt").value == "/profile "
+
+    asyncio.run(run())
+
+
+def test_profile_chip_opens_menu_and_runs_choice():
+    from napmem.cli.tui.menu import MenuItem, MenuScreen
+
+    api = _fake_api({"profile": [MenuItem("work", value="profile:work")]})
+
+    async def run():
+        app = ChatTUI(run_turn=lambda line: None, should_exit=lambda line: False, api=api)
+        async with app.run_test(size=(100, 30)) as pilot:
+            await pilot.pause()
+            app.open_menu("profile")
+            await pilot.pause()
+            assert isinstance(app.screen, MenuScreen)
+            app.screen.dismiss("profile:work")
+            await pilot.pause()
+            assert api.on_choice_calls == ["profile:work"]
+
+    asyncio.run(run())
+
+
+def test_provider_choice_chains_into_model_menu():
+    from napmem.cli.tui.menu import MenuItem, MenuScreen
+
+    api = _fake_api({"provider": [MenuItem("DeepSeek", value="deepseek")],
+                     "models": [MenuItem("deepseek-chat", value="model:deepseek:deepseek-chat")]})
+
+    async def run():
+        app = ChatTUI(run_turn=lambda line: None, should_exit=lambda line: False, api=api)
+        async with app.run_test(size=(100, 30)) as pilot:
+            await pilot.pause()
+            app.open_menu("provider")
+            await pilot.pause()
+            app.screen.dismiss("deepseek")        # pick a provider
+            await pilot.pause()
+            assert isinstance(app.screen, MenuScreen)   # now the model list
+            app.screen.dismiss("model:deepseek:deepseek-chat")
+            await pilot.pause()
+            assert api.on_choice_calls == ["model:deepseek:deepseek-chat"]
+
+    asyncio.run(run())

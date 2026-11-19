@@ -28,10 +28,33 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from textual.app import App, ComposeResult
-from textual.containers import Vertical, VerticalScroll
+from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.message import Message
 from textual.widgets import Footer, Input, RichLog, Static
 
 from napmem.cli.tui.widgets import Collapsible, CollapsibleNavigationMixin
+
+
+class MenuLaunch(Static):
+    """A clickable chip in the info bar that opens a menu.
+
+    ``kind`` names which menu (``commands`` / ``provider`` / ``model`` /
+    ``profile``); clicking posts :class:`MenuLaunch.Clicked` for the app to
+    handle. Rendered as a subtle ``[label]`` chip so it reads as a button.
+    """
+
+    class Clicked(Message):
+        def __init__(self, kind: str) -> None:
+            super().__init__()
+            self.kind = kind
+
+    def __init__(self, kind: str, text: Any, *, id: str | None = None) -> None:
+        super().__init__(text, markup=False, id=id)
+        self.kind = kind
+
+    def on_click(self, event) -> None:  # noqa: ANN001 - textual event
+        event.stop()
+        self.post_message(self.Clicked(self.kind))
 
 
 class ChatTUI(CollapsibleNavigationMixin, App):
@@ -60,13 +83,18 @@ class ChatTUI(CollapsibleNavigationMixin, App):
     #status { height: 1; padding: 0 1; color: $text-muted; }
     #bottom { height: auto; width: 100%; }
     #prompt { height: 3; }
-    #infobar { height: 1; padding: 0 1; background: $panel; }
+    #infobar { height: 1; background: $panel; width: 100%; padding: 0 0; }
+    MenuLaunch { width: auto; padding: 0 1; margin: 0 1 0 0; color: $text; }
+    MenuLaunch:hover { background: $accent; color: $text; }
+    #info-ctx { width: auto; padding: 0 1; color: $text-muted; }
+    #infobar .spacer { width: 1fr; }
     Footer { dock: bottom; }
     """
 
     BINDINGS = [
         ("ctrl+o", "toggle_all", "Expand/collapse all"),
         ("ctrl+a", "toggle_activity", "Activity log"),
+        ("ctrl+p", "command_palette", "Commands"),
         ("ctrl+c", "quit_session", "Quit"),
     ]
 
@@ -80,6 +108,7 @@ class ChatTUI(CollapsibleNavigationMixin, App):
         visualizer: Any | None = None,
         activity_path: Optional[Path] = None,
         info_text: Any | None = None,
+        api: Any | None = None,
     ) -> None:
         super().__init__()
         self._run_turn = run_turn
@@ -89,6 +118,7 @@ class ChatTUI(CollapsibleNavigationMixin, App):
         self._visualizer = visualizer
         self._activity_path = activity_path
         self._info_text = info_text
+        self._api = api
         self._activity_visible = False
         self._activity_pos = 0          # bytes of the file already shown
         self._activity_timer = None
@@ -102,7 +132,13 @@ class ChatTUI(CollapsibleNavigationMixin, App):
         yield Footer()
         with Vertical(id="bottom"):
             yield Input(placeholder="message, /command, or 'exit'", id="prompt")
-            yield Static("", id="infobar", markup=False)
+            with Horizontal(id="infobar"):
+                yield MenuLaunch("provider", "", id="chip-provider")
+                yield MenuLaunch("model", "", id="chip-model")
+                yield MenuLaunch("profile", "", id="chip-profile")
+                yield Static("", id="info-ctx", markup=False)
+                yield Static("", classes="spacer")
+                yield MenuLaunch("commands", "☰ commands", id="chip-commands")
 
     def on_mount(self) -> None:
         self._ui_thread_id = threading.get_ident()
@@ -111,8 +147,7 @@ class ChatTUI(CollapsibleNavigationMixin, App):
             log.mount(Static(self._banner, markup=False))
         if self._visualizer is not None:
             self._visualizer.attach(log, self)
-        if self._info_text is not None:
-            self.query_one("#infobar", Static).update(self._info_text)
+        self.refresh_info()
         self.query_one("#prompt", Input).focus()
 
     def write_line(self, text: str) -> None:
@@ -123,17 +158,89 @@ class ChatTUI(CollapsibleNavigationMixin, App):
         else:
             self.call_from_thread(self.query_one("#log", VerticalScroll).mount, widget)
 
-    def set_info(self, text: Any) -> None:
-        """Set the persistent info bar under the prompt (thread-safe).
+    def refresh_info(self) -> None:
+        """Rebuild the clickable info bar from ``api.info()`` (thread-safe)."""
+        if self._api is None:
+            return
+        if threading.get_ident() != self._ui_thread_id:
+            self.call_from_thread(self.refresh_info)
+            return
+        try:
+            fields = self._api.info()
+        except Exception:  # noqa: BLE001 - a cosmetic bar must never break the UI
+            return
+        try:
+            self.query_one("#chip-provider", MenuLaunch).update(f"provider: {fields.provider or '—'}")
+            self.query_one("#chip-model", MenuLaunch).update(f"model: {fields.model or '—'}")
+            self.query_one("#chip-profile", MenuLaunch).update(
+                f"profile: {fields.profile}" if fields.profile else "profile: —"
+            )
+            ctx = fields.context or ""
+            if fields.cost:
+                ctx = f"{ctx}  {fields.cost}".strip()
+            self.query_one("#info-ctx", Static).update(f"ctx {ctx}".rstrip() if ctx else "")
+        except Exception:  # noqa: BLE001
+            pass
 
-        ``text`` is a Rich renderable (or str); the caller builds it from
-        :mod:`napmem.cli.tui.infobar` + :func:`napmem.cli.tui.colors.info_bar`.
-        """
-        bar = self.query_one("#infobar", Static)
-        if threading.get_ident() == self._ui_thread_id:
-            bar.update(text)
+    # Back-compat: the session used to push a pre-rendered Text here.
+    def set_info(self, text: Any) -> None:  # noqa: ARG002
+        self.refresh_info()
+
+    # -- menus (command palette + clickable info bar) -----------------------
+
+    def on_menu_launch_clicked(self, message: "MenuLaunch.Clicked") -> None:
+        message.stop()
+        self.open_menu(message.kind)
+
+    def action_command_palette(self) -> None:
+        self.open_menu("commands")
+
+    def open_menu(self, kind: str, *, provider: str | None = None) -> None:
+        """Open a menu of ``kind`` (commands/provider/model/profile) as a modal."""
+        if self._api is None:
+            self._set_status("menus unavailable in this session")
+            return
+        try:
+            title, items, hint = self._api.menu(kind, provider=provider)
+        except Exception as exc:  # noqa: BLE001 - a broken menu must not kill the app
+            self._set_status(f"menu failed: {type(exc).__name__}: {exc}")
+            return
+        from napmem.cli.tui.menu import MenuScreen
+
+        screen = MenuScreen(title, items, hint=hint)
+        self.push_screen(screen, lambda value: self._apply_menu_choice(kind, provider, value))
+
+    def _apply_menu_choice(self, kind: str, provider: str | None, value: str | None) -> None:
+        if value is None or self._api is None:
+            return
+        if kind == "commands":
+            self._insert_command(value)
+        elif kind == "provider":
+            # Picking a provider lists that provider's models next. The option
+            # value here is the bare provider name.
+            self.open_menu("models", provider=value)
         else:
-            self.call_from_thread(bar.update, text)
+            # model / models: the option value is already a "model:prov:id" key.
+            self._run_choice(value)
+
+    def _insert_command(self, command: str) -> None:
+        prompt = self.query_one("#prompt", Input)
+        prompt.focus()
+        if command in {"/profile", "/settings", "/correct", "/rate", "/model"}:
+            prompt.value = command + " "
+        else:
+            prompt.value = command
+        prompt.cursor_position = len(prompt.value)
+
+    def _run_choice(self, value: str) -> None:
+        if self._api is None:
+            return
+        try:
+            self._api.on_menu_choice(value)
+        except Exception as exc:  # noqa: BLE001
+            self._set_status(f"switch failed: {type(exc).__name__}: {exc}")
+            return
+        self.refresh_info()
 
     # -- activity panel -----------------------------------------------------
 
@@ -187,6 +294,15 @@ class ChatTUI(CollapsibleNavigationMixin, App):
             activity.write(line)
 
     # -- input handling -----------------------------------------------------
+
+    def on_input_changed(self, event: Input.Changed) -> None:
+        # Typing "/" alone in an empty prompt pops the command palette (the
+        # same one the ⌘ commands chip opens), so "/" teaches you the commands
+        # instead of silently doing nothing.
+        if event.value == "/":
+            prompt = self.query_one("#prompt", Input)
+            prompt.value = ""
+            self.open_menu("commands")
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
         line = event.value

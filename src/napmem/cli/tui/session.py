@@ -79,6 +79,7 @@ _HELP_TUI = (
     "  /mcp             list registered MCP servers\n"
     "  /workspaces      list known workspaces\n"
     "  /activity        show where the agent's working traffic is logged\n"
+    "  /system-prompt   show the effective system prompt (instructions, tools)\n"
     "  /archive         park this session (auto-resume skips it)\n"
     "  /settings        view/change saved defaults (tui, resume, workspace)\n"
     "  exit / quit / Ctrl-C   end the session\n"
@@ -303,6 +304,12 @@ def _handle_line(session: _Session, line: str) -> None:
 
     if stripped == "/help":
         _write(session, _HELP_TUI)
+        return
+    if stripped == "/system-prompt" or stripped.startswith("/system-prompt "):
+        from napmem.adapters.openhands import system_prompt_report
+        agent = session.conversation.agent
+        tools = getattr(agent, "tools", None)
+        _write(session, system_prompt_report(agent, tool_count=len(tools) if tools else None))
         return
     if stripped == "/settings" or stripped.startswith("/settings "):
         from napmem import settings as settings_mod

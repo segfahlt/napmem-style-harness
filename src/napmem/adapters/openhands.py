@@ -392,6 +392,31 @@ def _sdk_version() -> str:
         return ""
 
 
+def system_prompt_report(agent: Any, *, mode: str = "default", tool_count: Optional[int] = None) -> str:
+    """A readable dump of the effective instruction block.
+
+    Shows the agent's system prompt (OpenHands' built-in template when no
+    override is set), a header naming the mode and tool count, and -- because
+    the model is stateless and the prompt is re-sent every call -- a reminder
+    that this is the stable instructions, not the growing history.
+    """
+    prompt = getattr(agent, "system_prompt", None)
+    lines = [f"mode: {mode}" + (f"   tools: {tool_count}" if tool_count is not None else "")]
+    if prompt:
+        lines.append(prompt)
+    else:
+        lines.append(
+            "(no override set -- using OpenHands' built-in system prompt template, "
+            "which includes the tool-use and safety instructions)"
+        )
+    lines.append(
+        "-- the system prompt is re-sent on every model call (the model is stateless); "
+        "the conversation history is separate and grows each turn. Tool descriptions "
+        "are part of it, so this reflects the current mode/tools."
+    )
+    return "\n".join(lines)
+
+
 def _extract_thought(event: Any) -> str:
     """The agent's private reasoning carried on an ``ActionEvent`` (thought field)."""
     thought = _extract_text_content(getattr(event, "thought", None))

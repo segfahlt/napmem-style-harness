@@ -1323,3 +1323,23 @@ def test_resume_restores_the_session_model(napmem_home: Path, monkeypatch, tmp_p
     assert res.exit_code == 0, res.output
     # The agent was built (at least once) with the restored SubQ model.
     assert built.get("model") == "subq/subq-savant-1.4"
+
+
+def test_system_prompt_report_shows_override_and_builtin_note():
+    """`/system-prompt` shows the effective instruction block, honestly noting
+    when it's OpenHands' built-in template rather than an override."""
+    from napmem.adapters.openhands import system_prompt_report
+
+    class WithOverride:
+        system_prompt = "PLAN FIRST. Do not edit files."
+
+    out = system_prompt_report(WithOverride(), mode="plan", tool_count=4)
+    assert "mode: plan" in out and "tools: 4" in out
+    assert "PLAN FIRST. Do not edit files." in out
+    assert "re-sent on every model call" in out        # the stateless reminder
+
+    class NoOverride:
+        system_prompt = None
+
+    out2 = system_prompt_report(NoOverride())
+    assert "OpenHands' built-in system prompt template" in out2

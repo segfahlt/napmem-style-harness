@@ -1646,6 +1646,12 @@ def chat(
                 if stripped == "/help":
                     typer.echo(_CHAT_HELP_TEXT)
                     continue
+                if stripped == "/system-prompt" or stripped.startswith("/system-prompt "):
+                    from napmem.adapters.openhands import system_prompt_report
+                    _tools = getattr(conversation.agent, "tools", None)
+                    typer.echo(system_prompt_report(conversation.agent,
+                                                    tool_count=len(_tools) if _tools else None))
+                    continue
                 if stripped == "/settings" or stripped.startswith("/settings "):
                     settings_mod.handle_command(stripped[len("/settings"):].strip(), home, typer.echo)
                     continue

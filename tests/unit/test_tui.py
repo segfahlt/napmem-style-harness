@@ -842,3 +842,21 @@ def test_line_mode_echo_prints_conversation_error(capsys, tmp_path):
     echo(_auth_error_event())
     out = capsys.readouterr().out
     assert "LLMAuthenticationError" in out and "API key appears to be invalid" in out
+
+
+def test_chat_input_paste_keeps_all_lines():
+    """A multi-line paste must not be truncated to its first line."""
+    from napmem.cli.tui.app import ChatInput
+    from textual import events
+
+    async def run():
+        app = ChatTUI(run_turn=lambda line: None, should_exit=lambda line: False)
+        async with app.run_test(size=(100, 20)) as pilot:
+            await pilot.pause()
+            prompt = app.query_one("#prompt")
+            assert isinstance(prompt, ChatInput)
+            prompt._on_paste(events.Paste("line one\nline two\nline three"))
+            await pilot.pause()
+            assert prompt.value == "line one line two line three"
+
+    asyncio.run(run())

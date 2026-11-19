@@ -495,3 +495,34 @@ def test_write_extraction_keeps_sourceless_node_as_before(napmem_home: Path):
         [{"local_id": "n0", "node_type": "objective", "text": "x", "source_event_ids": []}],
     )
     assert len(result.written) == 1 and result.invalid_source_event_ids == []
+
+
+def test_extraction_llm_uses_build_llm_routing_for_subq(monkeypatch):
+    """Extraction must build its LLM through profiles.build_llm so custom
+    providers (SubQ's base_url + openai/ prefix) are routed -- otherwise litellm
+    errors with 'LLM Provider NOT provided' for 'subq/...'."""
+    pytest.importorskip("openhands.sdk")
+    from napmem.cli import profiles
+    from napmem.derived import extract as ex
+
+    captured = {}
+
+    class _FakeLLM:
+        def __init__(self):
+            self.usage_id = "x"
+        def completion(self, messages):
+            class _Msg:
+                content = [type("C", (), {"text": "{}"})]
+            return type("R", (), {"message": _Msg()})
+
+    def fake_build(resolved):
+        captured["resolved"] = resolved
+        return _FakeLLM()
+
+    monkeypatch.setattr(profiles, "build_llm", fake_build)
+    complete = ex._default_llm_complete("subq/subq-savant-1.4", "subq", "sk-x", None)
+    complete("sys", "transcript")
+    r = captured["resolved"]
+    assert r.model == "subq/subq-savant-1.4"
+    assert r.provider == "subq"
+    assert r.base_url == "https://api.subq.ai/v1"      # routed, not bare

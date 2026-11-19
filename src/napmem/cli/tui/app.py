@@ -30,9 +30,32 @@ from typing import Any, Callable, Optional
 from textual.app import App, ComposeResult
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.message import Message
+from textual import events
 from textual.widgets import Footer, Input, RichLog, Static
 
 from napmem.cli.tui.widgets import Collapsible, CollapsibleNavigationMixin
+
+
+class ChatInput(Input):
+    """A single-line prompt that accepts multi-line pastes whole.
+
+    Textual's stock ``Input`` keeps only the first line of a paste
+    (``event.text.splitlines()[0]``), so copying several lines dropped
+    everything after the first. We insert the whole paste, flattening embedded
+    newlines to spaces -- the message is sent as one line anyway, and this way
+    nothing is silently lost.
+    """
+
+    def _on_paste(self, event: events.Paste) -> None:
+        if event.text:
+            text = " ".join(part.rstrip() for part in event.text.splitlines())
+            selection = self.selection
+            if selection.is_empty:
+                self.insert_text_at_cursor(text)
+            else:
+                self.replace(text, *selection)
+        event.stop()
+
 
 
 class MenuLaunch(Static):
@@ -133,7 +156,7 @@ class ChatTUI(CollapsibleNavigationMixin, App):
         yield Static("", id="status")
         yield Footer()
         with Vertical(id="bottom"):
-            yield Input(placeholder="message, /command, or 'exit'", id="prompt")
+            yield ChatInput(placeholder="message, /command, or 'exit'", id="prompt")
             with Horizontal(id="infobar"):
                 yield MenuLaunch("provider", "", id="chip-provider")
                 yield MenuLaunch("model", "", id="chip-model")

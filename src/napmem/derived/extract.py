@@ -206,17 +206,35 @@ def _default_llm_complete(
 
     def _complete(system_prompt: str, transcript: str) -> str:
         try:
-            from pydantic import SecretStr
-
-            from openhands.sdk.llm import LLM, Message, TextContent
+            from openhands.sdk.llm import Message, TextContent
         except ImportError as exc:
             raise RuntimeError(f"napmem[openhands] extra is required for extraction: {exc}") from exc
 
-        resolved_api_key = api_key or os.environ.get(f"{provider.upper()}_API_KEY", "")
-        llm_kwargs: dict = dict(usage_id="extract", model=model, api_key=SecretStr(resolved_api_key))
-        if ollama_base_url:
-            llm_kwargs["ollama_base_url"] = ollama_base_url
-        llm = LLM(**llm_kwargs)
+        # Build the extraction LLM through the same path chat uses, so provider
+        # routing (e.g. SubQ's OpenAI-compatible base_url + openai/ prefix),
+        # per-model params and API-key resolution all apply. Constructing LLM
+        # directly here left custom/base-url providers un-routed ("LLM Provider
+        # NOT provided" for subq/...).
+        try:
+            from napmem.cli import profiles as _profiles
+
+            resolved = _profiles.ResolvedModel(
+                model=model, provider=provider, api_key=api_key or None,
+                ollama_base_url=ollama_base_url,
+                base_url=_profiles._provider_base_url(provider),
+            )
+            llm = _profiles.build_llm(resolved)
+            llm.usage_id = "extract"
+        except Exception as exc:  # noqa: BLE001 - fall back to a bare LLM if profiles is unavailable
+            from pydantic import SecretStr
+
+            from openhands.sdk.llm import LLM
+
+            resolved_api_key = api_key or os.environ.get(f"{provider.upper()}_API_KEY", "")
+            llm_kwargs: dict = dict(usage_id="extract", model=model, api_key=SecretStr(resolved_api_key))
+            if ollama_base_url:
+                llm_kwargs["ollama_base_url"] = ollama_base_url
+            llm = LLM(**llm_kwargs)
 
         messages = [
             Message(role="system", content=[TextContent(text=system_prompt)]),

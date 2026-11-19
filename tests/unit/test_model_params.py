@@ -191,3 +191,22 @@ def test_build_llm_uses_distinct_usage_id_per_model(tmp_path, monkeypatch):
     assert a.usage_id != b.usage_id
     assert a.usage_id == profiles.usage_id_for("deepseek", "deepseek/deepseek-chat")
     assert b.usage_id == profiles.usage_id_for("subq", "subq/subq-savant-1.4")
+
+
+def test_base_url_provider_without_key_gets_placeholder(monkeypatch):
+    """An OpenAI-compatible provider (SubQ) routed via litellm's openai/ client
+    must not fall back to hunting OPENAI_API_KEY when it has no key of its own --
+    that produced 'Missing credentials' errors."""
+    pytest.importorskip("openhands.sdk")
+    from napmem.cli import profiles
+
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("SUBQ_API_KEY", raising=False)
+
+    r = profiles.ResolvedModel(model="subq/subq-savant-1.4", provider="subq",
+                               api_key=None, ollama_base_url=None,
+                               base_url="https://api.subq.ai/v1")
+    llm = profiles.build_llm(r)
+    # A non-empty placeholder so litellm's openai/ client doesn't demand OPENAI_API_KEY.
+    assert llm.api_key is not None and llm.api_key.get_secret_value()
+    assert llm.base_url == "https://api.subq.ai/v1"

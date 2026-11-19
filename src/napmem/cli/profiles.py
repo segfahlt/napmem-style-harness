@@ -261,12 +261,21 @@ def build_llm(resolved: ResolvedModel) -> Any:
         raise RuntimeError(f"napmem[openhands] extra is required: {exc}") from exc
 
     resolved_api_key = resolved.api_key or os.environ.get(f"{resolved.provider.upper()}_API_KEY", "")
+    litellm_model = _litellm_model(resolved.provider, resolved.model)
+    if not resolved_api_key and resolved.base_url and litellm_model.split("/", 1)[0] == "openai":
+        # An OpenAI-compatible provider (e.g. SubQ) routed via litellm's openai/
+        # client, with no key resolved: litellm then falls back to hunting for
+        # OPENAI_API_KEY and fails with "Missing credentials" (and retries). Give
+        # it a non-empty placeholder so it uses the custom base_url with the
+        # key we'd otherwise have -- the provider's own key, if any, was tried
+        # above; an empty string is what triggers the OpenAI fallback.
+        resolved_api_key = "not-needed"
     llm_kwargs: dict = dict(
         # One usage_id per model => one Metrics per model in the conversation
         # stats, so switching models mid-session keeps cost/tokens separate per
         # model (see usage_id_for).
         usage_id=usage_id_for(resolved.provider, resolved.model),
-        model=_litellm_model(resolved.provider, resolved.model),
+        model=litellm_model,
         api_key=SecretStr(resolved_api_key),
         reasoning_effort="none",
     )

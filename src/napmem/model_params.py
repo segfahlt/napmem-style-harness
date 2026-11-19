@@ -1,0 +1,249 @@
+"""Per-model tunable settings (sampling / reasoning / limits) and how to find
+out which ones a given model actually accepts.
+
+Different providers and models take different knobs: some have no temperature,
+some expose a reasoning ``effort``, some take ``top_k``, and token ceilings
+vary. Rather than guess, :func:`describe` asks litellm -- ``get_supported_openai_params``
+for the accepted parameter set and ``get_model_info`` for capabilities and token
+limits -- and turns the answer into a small list of :class:`ParamSpec` the UI can
+render (a dropdown for enums, a numeric field for numbers, etc.).
+
+Settings are stored in a **per-model sidecar** (``NAPMEM_HOME/model_params.json``)
+keyed by ``provider/model`` -- so tuning a model once applies to every profile
+that uses it, and you never have to re-tune per profile. :func:`apply_to_kwargs`
+folds the stored values into the ``openhands.sdk.llm.LLM`` constructor kwargs so
+:func:`napmem.cli.profiles.build_llm` picks them up on every build (startup,
+``/profile``, the clickable model menu, ...).
+
+The sidecar stores only *preferences* (no keys), is written atomically at
+``0600``, preserves unknown keys, and a corrupt/missing file falls back to
+"nothing tuned" rather than failing a launch.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Optional
+
+from napmem.config import atomic_write_json, napmem_home
+from napmem.osutil import read_text_shared
+
+_PARAMS_FILE_MODE = 0o600
+
+
+# -- the tuning catalog ------------------------------------------------------
+# Each entry is one user-facing knob. ``llm_field`` is the openhands LLM kwarg
+# the value lands in; ``needle`` is the litellm "openai param" name that says
+# whether a model accepts it (None = always offered, an napmem-level knob).
+
+
+@dataclass(frozen=True)
+class ParamSpec:
+    key: str                       # stable id used in the sidecar
+    llm_field: str                 # LLM(...) kwarg
+    label: str
+    kind: str                      # "enum" | "float" | "int" | "bool"
+    needle: Optional[str]          # litellm param name that gates this (None=always)
+    help: str = ""
+    choices: tuple = ()
+    minimum: Optional[float] = None
+    maximum: Optional[float] = None
+    default: Any = None
+
+
+CATALOG: tuple[ParamSpec, ...] = (
+    ParamSpec("temperature", "temperature", "Temperature", "float", "temperature",
+              help="0 = deterministic, higher = more random", minimum=0.0, maximum=2.0),
+    ParamSpec("top_p", "top_p", "Top-p", "float", "top_p",
+              help="nucleus sampling: consider tokens up to this cumulative probability",
+              minimum=0.0, maximum=1.0),
+    ParamSpec("top_k", "top_k", "Top-k", "int", "top_k",
+              help="only sample from the k most likely tokens", minimum=0, maximum=100000),
+    ParamSpec("max_output_tokens", "max_output_tokens", "Max output tokens", "int",
+              "max_completion_tokens", help="cap on generated tokens per reply", minimum=1),
+    ParamSpec("reasoning_effort", "reasoning_effort", "Reasoning effort", "enum",
+              "reasoning_effort", help="how hard a reasoning model thinks",
+              choices=("none", "low", "medium", "high", "xhigh")),
+    ParamSpec("seed", "seed", "Seed", "int", "seed",
+              help="fix the RNG seed for (best-effort) reproducible sampling", minimum=0),
+    ParamSpec("frequency_penalty", "frequency_penalty", "Frequency penalty", "float",
+              "frequency_penalty", help="penalise tokens by how often they appear",
+              minimum=-2.0, maximum=2.0),
+    ParamSpec("presence_penalty", "presence_penalty", "Presence penalty", "float",
+              "presence_penalty", help="penalise tokens that have appeared at all",
+              minimum=-2.0, maximum=2.0),
+    # napmem-level knobs that every SDK LLM supports regardless of provider.
+    ParamSpec("timeout", "timeout", "Request timeout (s)", "int", None,
+              help="seconds to wait for a reply", minimum=1),
+    ParamSpec("num_retries", "num_retries", "Retries", "int", None,
+              help="retries on a transient provider error", minimum=0, maximum=20),
+    ParamSpec("stream", "stream", "Stream", "bool", None,
+              help="stream tokens as they arrive", default=False),
+    ParamSpec("caching_prompt", "caching_prompt", "Prompt caching", "bool", None,
+              help="reuse cached prompt prefixes where the provider supports it", default=True),
+)
+
+_BY_KEY = {spec.key: spec for spec in CATALOG}
+# Which litellm param names satisfy each spec's gate (so max-output can be shown
+# if either max_tokens or max_completion_tokens is present).
+_GATE_ALIASES = {"max_completion_tokens": ("max_tokens", "max_completion_tokens")}
+
+
+def spec_for(key: str) -> Optional[ParamSpec]:
+    return _BY_KEY.get(key)
+
+
+# -- discovery ---------------------------------------------------------------
+
+
+@dataclass
+class ModelSpec:
+    """What a model accepts and its capabilities, from litellm (best-effort)."""
+
+    model: str
+    provider: str
+    parameters: list[ParamSpec] = field(default_factory=list)
+    capabilities: dict[str, Any] = field(default_factory=dict)
+    known: bool = False            # litellm recognised the model
+    note: str = ""                 # why it's unknown, if so
+
+
+def _supported_params(model: str) -> Optional[set[str]]:
+    try:
+        import litellm
+
+        params = litellm.get_supported_openai_params(model=model)
+        return set(params) if params else set()
+    except Exception:
+        return None
+
+
+def _model_info(model: str) -> dict:
+    try:
+        import litellm
+
+        return dict(litellm.get_model_info(model))
+    except Exception:
+        return {}
+
+
+def _gated(spec: ParamSpec, supported: set[str]) -> bool:
+    if spec.needle is None:
+        return True
+    names = _GATE_ALIASES.get(spec.needle, (spec.needle,))
+    return any(n in supported for n in names)
+
+
+def describe(provider: str, model: str, *, supported: Optional[set[str]] = None) -> ModelSpec:
+    """The tunable parameters for ``model`` and its notable capabilities.
+
+    ``model`` is a litellm-style ``provider/model`` name. If litellm doesn't
+    know it (a custom/self-hosted tag), ``known`` is False and we return a
+    conservative default set (temperature/top_p/max-output + the always-on
+    napmem knobs) so the screen is still usable, with a note explaining why the
+    list may not be exact.
+    """
+    full = model if "/" in model else f"{provider}/{model}"
+    supported = _supported_params(full) if supported is None else supported
+    # litellm is inconsistent for unknown models: sometimes it raises, sometimes
+    # it returns an empty list. Both mean "we don't really know" -- fall back to
+    # a portable default set rather than showing a near-empty screen.
+    known = bool(supported)
+    if not supported:
+        supported = {"temperature", "top_p", "max_tokens", "top_k"}
+
+    info = _model_info(full) if known else {}
+    caps = {
+        "reasoning": info.get("supports_reasoning"),
+        "vision": info.get("supports_vision"),
+        "function_calling": info.get("supports_function_calling"),
+        "max_input_tokens": info.get("max_input_tokens"),
+        "max_output_tokens": info.get("max_output_tokens"),
+        "mode": info.get("mode"),
+    }
+    params = [spec for spec in CATALOG if _gated(spec, supported)]
+    note = ""
+    if not known:
+        note = f"litellm doesn't recognise '{full}'; showing a portable default set."
+    return ModelSpec(model=full, provider=provider, parameters=params,
+                     capabilities=caps, known=known, note=note)
+
+
+# -- sidecar store -----------------------------------------------------------
+
+
+def params_file(home: Optional[Path] = None) -> Path:
+    return (home or napmem_home()) / "model_params.json"
+
+
+def _read(home: Optional[Path]) -> dict:
+    try:
+        data = json.loads(read_text_shared(params_file(home)))
+    except (FileNotFoundError, ValueError, OSError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _key(provider: str, model: str) -> str:
+    return model if "/" in model else (f"{provider}/{model}" if provider else model)
+
+
+def get_params(provider: str, model: str, home: Optional[Path] = None) -> dict[str, Any]:
+    """Stored tunables for ``provider/model`` (empty if none tuned)."""
+    return dict(_read(home).get("models", {}).get(_key(provider, model), {}))
+
+
+def save_params(provider: str, model: str, values: dict[str, Any],
+                home: Optional[Path] = None) -> None:
+    """Merge ``values`` into the stored tunables for ``provider/model``.
+
+    Only catalogued keys with a non-``None`` value are kept; passing ``None``
+    for a key clears it (falls back to the model/SDK default).
+    """
+    home = home or napmem_home()
+    data = _read(home)
+    models = data.setdefault("models", {})
+    key = _key(provider, model)
+    entry = dict(models.get(key, {}))
+    for k, v in values.items():
+        if k not in _BY_KEY:
+            continue
+        if v is None:
+            entry.pop(k, None)
+        else:
+            entry[k] = v
+    if entry:
+        models[key] = entry
+    else:
+        models.pop(key, None)
+    atomic_write_json(params_file(home), data, _PARAMS_FILE_MODE)
+
+
+def clear_params(provider: str, model: str, home: Optional[Path] = None) -> None:
+    home = home or napmem_home()
+    data = _read(home)
+    models = data.get("models", {})
+    if models.pop(_key(provider, model), None) is not None:
+        atomic_write_json(params_file(home), data, _PARAMS_FILE_MODE)
+
+
+# -- apply to an LLM constructor call ---------------------------------------
+
+
+def apply_to_kwargs(provider: str, model: str, kwargs: dict[str, Any],
+                    home: Optional[Path] = None) -> dict[str, Any]:
+    """Fold the stored tunables for ``provider/model`` into ``LLM(**kwargs)``.
+
+    Returns the (possibly new) kwargs dict. Values already present in
+    ``kwargs`` win only if the sidecar has nothing for that field -- the sidecar
+    is the user's explicit choice, so it overrides the built-in defaults.
+    """
+    stored = get_params(provider, model, home)
+    for key, value in stored.items():
+        spec = _BY_KEY.get(key)
+        if spec is None or value is None:
+            continue
+        kwargs[spec.llm_field] = value
+    return kwargs

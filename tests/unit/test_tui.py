@@ -546,3 +546,97 @@ def test_provider_choice_chains_into_model_menu():
             assert api.on_choice_calls == ["model:deepseek:deepseek-chat"]
 
     asyncio.run(run())
+
+
+# -- model settings screen ---------------------------------------------------
+
+
+def test_model_settings_screen_renders_and_saves():
+    from napmem.model_params import ModelSpec, spec_for
+    from napmem.cli.tui.settings_screen import ModelSettingsScreen
+
+    params = [spec_for("temperature"), spec_for("reasoning_effort"), spec_for("stream")]
+    spec = ModelSpec(model="deepseek/deepseek-chat", provider="deepseek",
+                     parameters=params, capabilities={"reasoning": True, "max_input_tokens": 131072},
+                     known=True)
+    saved = {}
+
+    async def run():
+        app = ChatTUI(run_turn=lambda line: None, should_exit=lambda line: False)
+        async with app.run_test(size=(100, 40)) as pilot:
+            screen = ModelSettingsScreen(spec, {"reasoning_effort": "high"},
+                                         lambda values: saved.update(values))
+            app.push_screen(screen)
+            await pilot.pause()
+            # Controls exist for each param, defaults reflect stored values.
+            from textual.widgets import Input, Select, Switch
+            assert screen.query_one("#ctl-temperature", Input)
+            assert screen.query_one("#ctl-stream", Switch)
+            eff = screen.query_one("#ctl-reasoning_effort", Select)
+            assert eff.value == "high"          # preloaded from current
+            # Set temperature and save.
+            screen.query_one("#ctl-temperature", Input).value = "0.25"
+            screen._save()
+            await pilot.pause()
+
+    asyncio.run(run())
+    assert saved.get("temperature") == 0.25
+    assert saved.get("reasoning_effort") == "high"
+    assert saved.get("stream") is False        # switch default
+
+
+def test_model_settings_screen_blank_means_default():
+    from napmem.model_params import ModelSpec, spec_for
+    from napmem.cli.tui.settings_screen import ModelSettingsScreen
+
+    params = [spec_for("temperature"), spec_for("reasoning_effort")]
+    spec = ModelSpec(model="p/m", provider="p", parameters=params, known=True)
+    saved = {}
+
+    async def run():
+        app = ChatTUI(run_turn=lambda line: None, should_exit=lambda line: False)
+        async with app.run_test(size=(100, 40)) as pilot:
+            screen = ModelSettingsScreen(spec, {}, lambda values: saved.update(values))
+            app.push_screen(screen)
+            await pilot.pause()
+            # leave temperature blank, leave reasoning at (default) -> both None
+            screen._save()
+            await pilot.pause()
+
+    asyncio.run(run())
+    assert saved.get("temperature") is None
+    assert saved.get("reasoning_effort") is None
+
+
+def test_tune_chip_opens_model_settings_screen():
+    from napmem.model_params import ModelSpec, spec_for
+    from napmem.cli.tui.settings_screen import ModelSettingsScreen
+
+    class _API:
+        def info(self):
+            from napmem.cli.tui.infobar import InfoFields
+            return InfoFields(provider="deepseek", model="deepseek/deepseek-chat")
+
+        def menu(self, kind, provider=None):
+            raise AssertionError("should not open a menu")
+
+        def on_menu_choice(self, value):
+            pass
+
+        def model_settings(self):
+            spec = ModelSpec(model="deepseek/deepseek-chat", provider="deepseek",
+                             parameters=[spec_for("temperature")], known=True)
+            return spec, {"temperature": 0.1}
+
+        def save_model_settings(self, values):
+            pass
+
+    async def run():
+        app = ChatTUI(run_turn=lambda line: None, should_exit=lambda line: False, api=_API())
+        async with app.run_test(size=(100, 40)) as pilot:
+            await pilot.pause()
+            app.open_model_settings()
+            await pilot.pause()
+            assert isinstance(app.screen, ModelSettingsScreen)
+
+    asyncio.run(run())

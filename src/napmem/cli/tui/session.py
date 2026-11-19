@@ -407,6 +407,49 @@ class _MenuAPI:
     def on_menu_choice(self, value: str) -> None:
         run_menu_choice(self._session, value)
 
+    # -- per-model settings -------------------------------------------------
+
+    def model_settings(self):
+        """(ModelSpec, current_values) for the conversation's current model."""
+        from napmem import model_params
+
+        fields = self.info()
+        provider = getattr(fields, "provider", "") or ""
+        model = getattr(fields, "model", "") or ""
+        spec = model_params.describe(provider, model)
+        return spec, model_params.get_params(provider, model)
+
+    def save_model_settings(self, values: dict) -> None:
+        """Persist and apply the tuned values to the live conversation."""
+        from napmem import model_params
+
+        s = self._session
+        provider, model = self._current_provider_model()
+        model_params.save_params(provider, model, values, home=s.home)
+        _reapply_current_model(s)
+
+    def _current_provider_model(self) -> tuple[str, str]:
+        spec, _ = self.model_settings()
+        provider = spec.provider
+        model = spec.model
+        # spec.model is "provider/id"; strip the prefix for the key helper.
+        if "/" in model:
+            provider, model = model.split("/", 1)
+        return provider, model
+
+
+def _reapply_current_model(session: _Session) -> None:
+    """Rebuild the live LLM from the active profile so new settings take effect."""
+    try:
+        fields = session.info() if session.info is not None else None
+        profile = getattr(fields, "profile", None) if fields is not None else None
+    except Exception:  # noqa: BLE001
+        profile = None
+    if not profile:
+        _write(session, "settings saved; they apply the next time a profile is loaded")
+        return
+    _switch_profile(session, profile)
+
 
 
 def run_tui_session(

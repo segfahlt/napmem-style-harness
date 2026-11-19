@@ -95,6 +95,7 @@ class ChatTUI(CollapsibleNavigationMixin, App):
         ("ctrl+o", "toggle_all", "Expand/collapse all"),
         ("ctrl+a", "toggle_activity", "Activity log"),
         ("ctrl+p", "command_palette", "Commands"),
+        ("ctrl+t", "tune_model", "Tune model"),
         ("ctrl+c", "quit_session", "Quit"),
     ]
 
@@ -138,6 +139,7 @@ class ChatTUI(CollapsibleNavigationMixin, App):
                 yield MenuLaunch("profile", "", id="chip-profile")
                 yield Static("", id="info-ctx", markup=False)
                 yield Static("", classes="spacer")
+                yield MenuLaunch("model-settings", "⚙ tune", id="chip-tune")
                 yield MenuLaunch("commands", "☰ commands", id="chip-commands")
 
     def on_mount(self) -> None:
@@ -190,10 +192,38 @@ class ChatTUI(CollapsibleNavigationMixin, App):
 
     def on_menu_launch_clicked(self, message: "MenuLaunch.Clicked") -> None:
         message.stop()
+        if message.kind == "model-settings":
+            self.open_model_settings()
+            return
         self.open_menu(message.kind)
 
     def action_command_palette(self) -> None:
         self.open_menu("commands")
+
+    def action_tune_model(self) -> None:
+        self.open_model_settings()
+
+    def open_model_settings(self) -> None:
+        """Open the per-model settings screen for the current model."""
+        if self._api is None or not hasattr(self._api, "model_settings"):
+            self._set_status("model settings unavailable in this session")
+            return
+        try:
+            spec, current = self._api.model_settings()
+        except Exception as exc:  # noqa: BLE001
+            self._set_status(f"could not load model settings: {type(exc).__name__}: {exc}")
+            return
+        from napmem.cli.tui.settings_screen import ModelSettingsScreen
+
+        def _saved(values) -> None:
+            try:
+                self._api.save_model_settings(values)
+            except Exception as exc:  # noqa: BLE001
+                self._set_status(f"save failed: {type(exc).__name__}: {exc}")
+                return
+            self.refresh_info()
+
+        self.push_screen(ModelSettingsScreen(spec, current, _saved))
 
     def open_menu(self, kind: str, *, provider: str | None = None) -> None:
         """Open a menu of ``kind`` (commands/provider/model/profile) as a modal."""

@@ -213,6 +213,16 @@ def build_llm(resolved: ResolvedModel) -> Any:
     )
     if resolved.ollama_base_url:
         llm_kwargs["ollama_base_url"] = resolved.ollama_base_url
+    # Per-model tunables (temperature, reasoning effort, token caps, ...) live in
+    # a sidecar keyed by provider/model -- see napmem.model_params. Applying them
+    # here means every build (startup, /profile, the model menu) picks them up,
+    # and tuning a model once carries across every profile that uses it.
+    try:
+        from napmem import model_params
+
+        model_params.apply_to_kwargs(resolved.provider, resolved.model, llm_kwargs)
+    except Exception:  # noqa: BLE001 - a bad sidecar must never break a launch
+        pass
     return LLM(**llm_kwargs)
 
 

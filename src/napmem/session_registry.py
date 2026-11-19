@@ -63,7 +63,12 @@ def _write_sidecar(home: Optional[Path], data: dict) -> None:
 
 
 class SessionResume:
-    """Resume metadata for one napmem session."""
+    """Resume metadata for one napmem session.
+
+    ``model``/``provider``/``profile_name`` record the model the session was
+    last using, so a resume can restore it instead of falling back to the
+    default profile. They are optional (older entries predate them).
+    """
 
     __slots__ = (
         "session_id",
@@ -73,6 +78,9 @@ class SessionResume:
         "created_at",
         "updated_at",
         "archived",
+        "model",
+        "provider",
+        "profile_name",
     )
 
     def __init__(
@@ -84,6 +92,9 @@ class SessionResume:
         created_at: str,
         updated_at: str,
         archived: bool = False,
+        model: str = "",
+        provider: str = "",
+        profile_name: Optional[str] = None,
     ) -> None:
         self.session_id = session_id
         self.openhands_conversation_id = openhands_conversation_id
@@ -92,6 +103,9 @@ class SessionResume:
         self.created_at = created_at
         self.updated_at = updated_at
         self.archived = archived
+        self.model = model
+        self.provider = provider
+        self.profile_name = profile_name
 
 
 def record_session(
@@ -101,6 +115,9 @@ def record_session(
     workspace: str,
     persistence_dir: str,
     archived: bool = False,
+    model: str = "",
+    provider: str = "",
+    profile_name: Optional[str] = None,
     home: Optional[Path] = None,
 ) -> None:
     """Remember the OpenHands identity of ``session_id`` so it can be resumed.
@@ -109,17 +126,23 @@ def record_session(
     re-entered session_id is a programming error upstream, but last-write-wins
     keeps this sidecar trivially idempotent). ``archived`` marks a session the
     auto-resume heuristic should skip (see :func:`mark_archived`).
+    ``model``/``provider``/``profile_name`` record what the session was using so
+    a resume restores it.
     """
     now = datetime.now(timezone.utc).isoformat()
     home = home or napmem_home()
     sidecar = _read_sidecar(home)
+    prior = sidecar["sessions"].get(session_id, {})
     sidecar["sessions"][session_id] = {
         "openhands_conversation_id": openhands_conversation_id,
         "workspace": workspace,
         "persistence_dir": persistence_dir,
         "archived": bool(archived),
-        "created_at": now,
+        "created_at": prior.get("created_at", now),
         "updated_at": now,
+        "model": model,
+        "provider": provider,
+        "profile_name": profile_name,
     }
     _write_sidecar(home, sidecar)
 
@@ -138,6 +161,9 @@ def get_session(session_id: str, home: Optional[Path] = None) -> Optional[Sessio
         created_at=entry.get("created_at", ""),
         updated_at=entry.get("updated_at", ""),
         archived=bool(entry.get("archived", False)),
+        model=entry.get("model", ""),
+        provider=entry.get("provider", ""),
+        profile_name=entry.get("profile_name"),
     )
 
 

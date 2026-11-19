@@ -1276,3 +1276,50 @@ def test_chat_exit_with_no_new_events_skips_extraction(napmem_home: Path, monkey
     assert res.exit_code == 0, res.output
     assert "no new events since the last assembly" in res.output
     assert extraction_ran["n"] == 0
+
+
+def test_resume_restores_the_session_model(napmem_home: Path, monkeypatch, tmp_path: Path) -> None:
+    """Resuming must rebuild the agent with the model the session was using,
+    not the default profile."""
+    import builtins
+    from napmem.session_registry import record_session
+
+    workspace = tmp_path / "ws"; workspace.mkdir()
+    persistence = napmem_home / "state"
+    # A default profile exists (DeepSeek) -- the common case -- so the session
+    # resolves to it first, then must be restored to the recorded SubQ model.
+    from napmem.cli import profiles as _P
+    _P.save_profile("default-model", "deepseek/deepseek-chat", provider="deepseek",
+                    api_key="sk-d", home=napmem_home)
+    _P.use_profile("default-model", home=napmem_home)
+    record_session("resume-me", openhands_conversation_id="11111111-2222-3333-4444-555555555555",
+                   workspace=str(workspace), persistence_dir=str(persistence),
+                   model="subq/subq-savant-1.4", provider="subq", profile_name="subq-savant",
+                   home=napmem_home)
+
+    built = {}
+
+    class FakeSessionContext:
+        def __enter__(self):
+            class _S:
+                session_id = "resume-me"
+                conversation = _FakeConversation()
+                callback = None
+                recorder = None
+            return _S()
+        def __exit__(self, *exc):
+            return False
+
+    def fake_agent(resolved):
+        built["model"] = resolved.model
+        return object()
+
+    monkeypatch.setattr("napmem.adapters.openhands.captured_conversation", lambda **k: FakeSessionContext())
+    monkeypatch.setattr("napmem.cli.main._build_openhands_agent", fake_agent)
+    monkeypatch.setattr("napmem.cli.main.assemble_new_events", lambda *a, **k: (None, 0))
+    monkeypatch.setattr(builtins, "input", lambda prompt="": (_ for _ in ()).throw(EOFError()))
+
+    res = runner.invoke(cli_main.app, ["chat", "--resume", "resume-me"])
+    assert res.exit_code == 0, res.output
+    # The agent was built (at least once) with the restored SubQ model.
+    assert built.get("model") == "subq/subq-savant-1.4"

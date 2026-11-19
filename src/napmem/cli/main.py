@@ -1419,6 +1419,26 @@ def chat(
     from napmem.adapters.openhands import TerminalEchoCallback, captured_conversation
     from napmem.events.envelope import EventType
 
+    # Restore the model the resumed session was using. Without this, resume
+    # rebuilds the agent from the default profile (e.g. DeepSeek), silently
+    # dropping whatever model you had chosen. An explicit --model/--profile-name
+    # still wins; we only restore when you didn't ask for something specific.
+    if (
+        resume_session is not None
+        and getattr(resume_session, "model", "")
+        and profile_name is None
+        and model is None
+    ):
+        try:
+            restored = profiles_mod.resolve_llm(
+                home, model=resume_session.model, provider=resume_session.provider or None
+            )
+            if restored.model != active.model:
+                active = restored
+                agent = _build_openhands_agent(restored)
+        except Exception:  # noqa: BLE001 - a stale recorded model must not block resume
+            pass
+
     activity_enabled = not incognito and (activity_path or "auto") != "off"
     explicit_activity = (
         Path(activity_path).expanduser()
@@ -1524,12 +1544,16 @@ def chat(
 
         if resume_session is not None:
             # Refresh metadata (workspace/persistence now canonicalized) on
-            # resume so a later resume stays consistent.
+            # resume so a later resume stays consistent. Keep the recorded
+            # model so the next resume restores it too.
             record_resumable_session(
                 resume_session.session_id,
                 openhands_conversation_id=resume_session.openhands_conversation_id,
                 workspace=str(workdir),
                 persistence_dir=str(persistence_base),
+                model=active.model,
+                provider=active.provider,
+                profile_name=active.profile_name,
                 home=home,
             )
         else:
@@ -1538,6 +1562,9 @@ def chat(
                 openhands_conversation_id=str(session.conversation.state.id),
                 workspace=str(workdir),
                 persistence_dir=str(persistence_base),
+                model=active.model,
+                provider=active.provider,
+                profile_name=active.profile_name,
                 home=home,
             )
         conversation = session.conversation
@@ -1708,6 +1735,23 @@ def chat(
                     typer.echo(f"turn failed: {type(exc).__name__}: {exc}", err=True)
     
         session_id = session.session_id
+
+    # Capture the model you ended on, so a later resume restores it even if you
+    # switched mid-session (/profile, the model menu). Best-effort.
+    if not incognito:
+        try:
+            record_resumable_session(
+                session_id,
+                openhands_conversation_id=str(conversation.state.id),
+                workspace=str(workdir),
+                persistence_dir=str(persistence_base),
+                model=active.model,
+                provider=active.provider,
+                profile_name=active.profile_name,
+                home=home,
+            )
+        except Exception:  # noqa: BLE001 - bookkeeping must not break exit
+            pass
 
     typer.echo(f"done. workspace={workdir}")
 

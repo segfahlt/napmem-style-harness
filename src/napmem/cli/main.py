@@ -559,6 +559,17 @@ def label_episode_cmd(
     typer.echo(f"labelled episode {episode_id} ({verdict}" + (f", {rate}/5" if rate else "") + ")")
 
 
+@label_app.command("serve")
+def label_serve(
+    port: int = typer.Option(8765, "--port", "-p", help="Port to serve on (localhost only)"),
+    no_browser: bool = typer.Option(False, "--no-browser", help="Don't open a browser"),
+) -> None:
+    """Serve a local web page for labelling episodes/records in bulk."""
+    from napmem.web.label_server import serve
+
+    serve(napmem_home(), port=port, open_browser=not no_browser)
+
+
 @label_app.command("record")
 def label_record_cmd(
     derived_id: str = typer.Argument(...),

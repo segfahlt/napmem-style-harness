@@ -161,3 +161,83 @@ record a version.
 - Backward compat: older events lack the version fields -> empty, never error.
 - Tests: an episode over events from two models lists both; a dataset product
   surfaces them; missing version degrades to empty.
+
+## Spec: post-hoc labelling of captured episodes / records
+
+Goal: after capture, go back over what was derived and grade/correct it -- the
+"eligible, labelled data" prerequisite (item 2 above). Two label targets:
+
+1. **Episodes** (whole-trajectory): good / bad / rate 1-5 / note. Reuses the
+   turn-level feedback events already captured (`user.rating`,
+   `user.correction`) by annotating the episode's representative event or a new
+   `episode.labeled` annotation carrying the episode id.
+2. **Nodes / relationships** (per-record): confirm / correct / reject / retire.
+   A node is a *proposal* (`derivation_method="model"`) -- labelling means
+   accepting it as-is, correcting its content (supersede with a corrected
+   record), or rejecting/retiring it. Mechanism exists: `record_node(...,
+   supersedes=<old id>)` writes a corrected record that supersedes the old;
+   `memory.records.retire_record` retires one; `annotate(kind=...)` records the
+   verdict as an event.
+
+### Where labels land
+As events/records in the same provenance graph -- never by mutating the raw
+events (immutable) or the original derived record (append-only; supersede).
+
+### CLI (`napmem label ...`)
+- `napmem label episodes [--session ID] [--unlabeled]` -- list episodes with a
+  done/pending marker.
+- `napmem label episode <id> --rate 4|--good|--bad [--note T]`
+- `napmem label records [--episode ID] [--type node|relationship] [--pending]`
+- `napmem label record <id> --confirm | --reject | --retire | --correct "<new text>"`
+- Output: counts labelled / remaining, consistent with `napmem status`.
+
+### TUI (`/label` or a chip)
+- Opens a review screen: one episode (or record) at a time, showing its content
+  and source snippet, with keys g/b/1-5/n (episodes) or c/x/r/e (records:
+  confirm/reject/retire/edit), and `n`/`p` to navigate, `q` to quit.
+- Progress indicator ("12 of 40 labelled"); resumes where you left off.
+- Writes the same events/records as the CLI (one implementation, two front-ends).
+
+### Data model
+- `derived/labels.py`: `label_episode(home, episode_id, verdict, note=None,
+  rating=None)`, `label_record(home, derived_id, verdict, corrected_text=None)`
+  -- both thin wrappers over `annotations.annotate` + `recorder.record_node`
+  (for corrections) + `memory.records.retire_record` (for retires).
+- A small `NAPMEM_HOME/labels.json` index (optional) mapping target id -> latest
+  verdict for fast "unlabeled" queries, rebuilt from events if absent.
+
+### Tests
+- Labelling an episode records the right event; a corrected node supersedes the
+  original (old id no longer current, new one carries the text); retire marks it;
+  "unlabeled" filter excludes already-labelled; TUI and CLI produce identical
+  on-disk results.
+
+### External labelling (bulk) -- decided
+
+For doing labelling by oneself in bulk, an external tool (or a spreadsheet/editor)
+beats an in-harness TUI. The core is a tool-agnostic **interchange**, so any tool
+plugs in without re-architecting. Decisions (solo user, so privacy is not a
+concern here):
+
+- **Canonical format: JSONL** -- one record per line, self-describing,
+  streamable, diff-friendly, `jq`-filterable. Field-labelling tools and
+  spreadsheets can both produce/consume it.
+- **No governance gate on export** for now (single trusted user). Each exported
+  record still *includes its classification* so the human can see it, but nothing
+  is blocked.
+- **Tool-agnostic**: no Argilla / Label Studio-specific converter in v1; you label
+  however you like and import the JSONL back.
+- **Import is idempotent** and goes through the same `label_record` /
+  `label_episode` wrappers as the TUI, so external and in-harness labels are
+  indistinguishable on disk.
+
+Commands:
+- `napmem label export --out labels.jsonl [--session ID] [--type episode|node|relationship] [--pending]`
+  -- writes one JSONL object per target: `{id, kind, content, episode, source_snippet,
+  classification, existing_labels}`. `--pending` exports only unlabelled targets.
+- `napmem label import labels.jsonl` -- reads `{id, verdict, corrected_text?, note?,
+  rating?}` lines and applies each via the same wrappers; unknown ids are reported
+  and skipped; already-applied verdicts are no-ops (idempotent).
+
+The `labels.json` index (above) is the join key: export marks what's pending,
+import updates it, so a round-trip is resumable and re-runnable.

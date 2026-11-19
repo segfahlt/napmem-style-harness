@@ -4,6 +4,7 @@ LLM constructor kwargs."""
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 
 import pytest
@@ -57,10 +58,10 @@ def test_sidecar_roundtrip_and_none_clears(tmp_path: Path):
                    {"temperature": 0.4, "reasoning_effort": "high", "stream": None}, home=home)
     got = mp.get_params("deepseek", "deepseek/deepseek-chat", home=home)
     assert got == {"temperature": 0.4, "reasoning_effort": "high"}   # None not stored
-    # file private
+    # file private (POSIX mode bits; Windows access is governed by ACLs)
     import stat
-    mode = stat.S_IMODE(mp.params_file(home).stat().st_mode)
-    assert mode == 0o600
+    if sys.platform != "win32":
+        assert stat.S_IMODE(mp.params_file(home).stat().st_mode) == 0o600
     # clearing a key
     mp.save_params("deepseek", "deepseek/deepseek-chat", {"temperature": None}, home=home)
     assert "temperature" not in mp.get_params("deepseek", "deepseek/deepseek-chat", home=home)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 
 import pytest
@@ -43,8 +44,9 @@ def test_set_and_reload_each_key(home: Path):
     assert s["tui"] is True
     assert s["workspace"] == str(Path("~/proj").expanduser())
     assert s["resume"] == "auto"
-    # file is private
-    assert oct(settings.settings_file(home).stat().st_mode & 0o777) == "0o600"
+    if sys.platform != "win32":
+        # file is private (POSIX mode bits; Windows access is governed by ACLs)
+        assert oct(settings.settings_file(home).stat().st_mode & 0o777) == "0o600"
 
 
 def test_invalid_values_rejected(home: Path):

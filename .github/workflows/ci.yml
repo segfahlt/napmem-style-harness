@@ -21,8 +21,8 @@ jobs:
       OPENHANDS_SUPPRESS_BANNER: "1"
       PYTHONUTF8: "0"   # do NOT mask Windows' real default encoding; napmem must work without it
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python }}
       - name: Install

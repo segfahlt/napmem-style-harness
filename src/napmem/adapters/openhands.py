@@ -171,6 +171,7 @@ class OpenHandsCaptureCallback:
                 "model": self.model,
                 "provider": self.provider,
                 "profile_name": self.profile_name,
+                "sdk_version": _sdk_version(),
             },
             parent_event_id=getattr(event, "parent_id", None),
         )
@@ -379,6 +380,16 @@ def conversation_error_text(event: Any) -> str:
         text += ("  -- check this model's API key: a key saved in the profile overrides "
                  "the <PROVIDER>_API_KEY environment variable")
     return text
+
+
+def _sdk_version() -> str:
+    """The installed openhands-sdk version, for provenance ('' if unknown)."""
+    try:
+        from importlib.metadata import version
+
+        return version("openhands-sdk")
+    except Exception:  # noqa: BLE001 - provenance is best-effort, never fatal
+        return ""
 
 
 def _extract_thought(event: Any) -> str:

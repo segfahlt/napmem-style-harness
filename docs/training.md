@@ -92,6 +92,21 @@ Evaluation report (JSON): `suite`, `kind`, `dataset` (`name@version`), `example_
 4. **Choice of base model**, an open-weight 7B-8B model you are permitted to fine-tune (a license review is yours).
 5. **Phase 5 items**: routing/personal-evaluator models, stronger coding-outcome capture, preference
    optimisation and narrowly scoped RL. They reuse this same dataset -> job -> candidate -> gates path.
+6. **`/train-on` capture prompt in `nsh`** (idea, not built): an in-session toggle (`/train on` / `/train off`)
+   that, when on, prompts for a grade (good / bad / rate / correct) after each turn so valuable feedback is not
+   lost in the flow of work. It would reuse the existing feedback-signal events and storage -- only the *prompting*
+   is new -- feeding item 2 above. Decisions: the prompt is **blocking** (you must grade or explicitly skip before
+   the next turn -- impossible to blow past accidentally); toggle is per-session by default.
+7. **Model/version provenance surfaced on episodes and datasets.** Today the raw event stream records
+   `model`, `provider` and `profile_name` (a `MODEL_REQUEST_METADATA` event at conversation start, and again on
+   each `/profile` or `/model` switch with a `reason`), so *which model was active when* is recoverable -- but an
+   assembled episode stores only `session_ids` in its content, so "what made this episode" requires walking its
+   source events, and there is **no model version at all** (a provider can change the weights behind a name).
+   Needed: (a) roll `model`/`provider`/`derivation_tool` up into the episode record's content from its source
+   events; (b) record a version string (SDK version, and any provider-reported model version) in the metadata
+   event; (c) carry it through to dataset products so a trained model can be tied to the models that generated
+   its data. Matters for reproducibility, dataset attribution, and knowing which model produced a trajectory
+   you train on.
 
 ## Hardware note (checked 2026-11-18)
 
@@ -107,3 +122,42 @@ split; the trainer only ever receiving `train/` files; pause/resume without repe
 changed spec or a dataset that has since been invalidated; a forged-but-consistent dataset refused through the audit
 layer; the fake backend's artifact refused by the registry. 22 mutants of the gates, registry and runner were each
 confirmed to fail a test.
+
+## Spec: `/train on|off` (capture prompt)
+
+Goal: stop losing feedback when you're in the flow -- when on, the harness
+prompts for a grade after each turn.
+
+- Toggle: `/train on` / `/train off` in `nsh` (per-session by default;
+  optionally persisted via `settings.json` key `train_prompt`).
+- After each completed turn (and only after a real model turn, not a slash
+  command), a **blocking** prompt appears: `grade [g]ood [b]ad [1-5] [c]orrect
+  [s]kip` -- one keystroke. It blocks the next prompt until answered or skipped
+  (deliberate: impossible to blow past by accident).
+- The grade is recorded through the existing feedback path (the same events
+  `/good` `/bad` `/rate` `/correct` produce), tied to the turn, so the dataset
+  pipeline picks it up unchanged.
+- TUI: render as a small modal or a status-line prompt; line mode: a normal
+  `input()` line. Empty/`s` = skip. `Ctrl-C` cancels the prompt (not the session).
+- Never prompts during another prompt; if the turn failed, offer `[n]ote` too.
+
+## Spec: model/version provenance
+
+Goal: make "what produced this episode/dataset" answerable at a glance, and
+record a version.
+
+- In the `MODEL_REQUEST_METADATA` event payload, add: `sdk_version`
+  (`openhands-sdk` version) and `model_version` (provider-reported, if any;
+  else empty). Keep `model`/`provider`/`profile_name` as-is.
+- `record_episode` (assembler): roll up from source events -- set content
+  `models: [distinct model strings]`, `providers: [distinct providers]`,
+  `derivation_tool` (the extractor model, already passed). Deduplicate, sorted.
+- Dataset products: carry the episode-level model/provider set into the product
+  manifest so a trained model is tied to the models that generated its data.
+  **Deferred** -- the product compiler keys candidates by event ids and the
+  model set would have to thread through `Example`/product records; the
+  episode-level provenance (above) is already recoverable from a product's
+  source events, so this is a follow-up, not a blocker.
+- Backward compat: older events lack the version fields -> empty, never error.
+- Tests: an episode over events from two models lists both; a dataset product
+  surfaces them; missing version degrades to empty.

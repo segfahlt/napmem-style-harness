@@ -26,6 +26,28 @@ ASSEMBLER_VERSION = "session-1to1-v1"
 SEGMENT_ASSEMBLER_VERSION = "session-segment-v1"
 
 
+def _provenance(events) -> dict:
+    """Distinct models/providers seen in ``events`` (from MODEL_REQUEST_METADATA).
+
+    Reads each event's payload ``model``/``provider`` (the fields the adapter
+    records at conversation start and on every model switch), deduped and
+    sorted, so an episode states what produced it without walking event ids.
+    """
+    models: set[str] = set()
+    providers: set[str] = set()
+    for e in events:
+        payload = getattr(e, "payload", None) or {}
+        if not isinstance(payload, dict):
+            continue
+        m = payload.get("model")
+        p = payload.get("provider")
+        if isinstance(m, str) and m:
+            models.add(m)
+        if isinstance(p, str) and p:
+            providers.add(p)
+    return {"models": sorted(models), "providers": sorted(providers)}
+
+
 def assemble_episode_from_session(
     home: Optional[Path],
     session_id: str,
@@ -54,6 +76,7 @@ def assemble_episode_from_session(
         derivation_method="heuristic",
         derivation_version=ASSEMBLER_VERSION,
         supersedes=supersedes,
+        provenance=_provenance(events),
     )
 
 
@@ -93,6 +116,7 @@ def assemble_new_events(
         derivation_method="heuristic",
         derivation_version=SEGMENT_ASSEMBLER_VERSION,
         note="session segment" if since else "session",
+        provenance=_provenance(events),
     )
     set_cursor(session_id, last_seq_value=events[-1].seq, episode_id=episode.derived_id, home=home)
     return episode, len(events)

@@ -141,6 +141,7 @@ def record_episode(
     note: Optional[str] = None,
     supersedes: Optional[str] = None,
     device_id: Optional[str] = None,
+    provenance: Optional[dict] = None,
 ) -> DerivedRecord:
     """Record a new episode: identity + which raw events it was assembled from.
 
@@ -153,6 +154,10 @@ def record_episode(
     content: dict = {"session_ids": list(session_ids)}
     if note is not None:
         content["note"] = note
+    if provenance:
+        for pkey in ("models", "providers"):
+            if provenance.get(pkey):
+                content[pkey] = list(provenance[pkey])
     return _write(
         home,
         derived_type=DerivedKind.EPISODE,

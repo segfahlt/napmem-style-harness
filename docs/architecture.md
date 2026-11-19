@@ -209,3 +209,17 @@ makes the same choice for the same reason: `napmem.derived.query` scans
   a thin verification-only demo of the capture plumbing, not a full
   interactive coding assistant CLI.
 - Training, evaluation, dataset compilation.
+
+## Wishlist / TODO (ideas, not built)
+
+- **`git` and `gh` (GitHub CLI)** — use via the native `terminal` tool (the model
+  runs `git …` / `gh …` directly); no dedicated tool. A wrapped tool would add
+  schema cost every call for capability `terminal` already provides, and would
+  only cover what we coded. Revisit *only* if a concrete gap appears (e.g.
+  fumbling multi-line commit messages, or wanting a guarded read-only variant) —
+  then build a narrow tool for that one case. `gh` needs the binary installed and
+  authenticated on the box.
+- **Modes** (`/mode plan|code|...`) — see `docs/modes.md`.
+- **`/system-prompt`** — show the effective instruction block (see `docs/modes.md`).
+- **`/train on|off`** — blocking grade prompt after each turn (see `docs/training.md`).
+- **Model/version provenance** on episodes and datasets (see `docs/training.md`).

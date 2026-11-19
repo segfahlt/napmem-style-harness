@@ -111,6 +111,30 @@ conversion on Windows checkouts, is described below):
 - **Unpinned `mcp` extra:** a fresh install pulled `mcp` 2.x, which renamed `FastMCP`,
   breaking `napmem memory serve`. The extra is now `mcp>=1.0,<2`.
 
+## WSL terminal clipboard (environment, not napmem)
+
+Not a napmem defect, but it bites daily use: in WSL the terminal does not honor
+Windows Terminal's / PowerShell's right-click-to-copy highlight, so copying text
+out of (or pasting into) the terminal while inside WSL is awkward.
+
+Workarounds:
+
+- **Select-to-copy:** in Windows Terminal, dragging a selection already copies it
+  to the clipboard on Windows (no right-click needed) -- paste with right-click or
+  `Ctrl+Shift+V`. Right-click-copies only works when the terminal's "Use
+  Ctrl+Shift+C/V as Copy/Paste" / right-click settings are set that way.
+- **`clip.exe`:** pipe to it from WSL -- `cat file | clip.exe`, or after a command
+  `... | clip.exe` -- to put output on the Windows clipboard.
+- **`wl-copy` / `xclip`** can't reach the Windows clipboard from plain WSL; bridge
+  through `clip.exe` (copy) and `powershell.exe Get-Clipboard` (paste) instead:
+  `powershell.exe -Command Get-Clipboard` pastes Windows clipboard text into WSL.
+- **tmux/screen users:** enable mouse selection, or use the terminal's own
+  selection rather than the multiplexer's.
+
+napmem's own multi-line paste handling (`ChatInput`) is unaffected -- that is
+about pasting text *into* the prompt once it reaches the app; this is about the
+WSL terminal layer before it.
+
 ## Line endings: the contract fixtures must stay LF
 
 GitHub's Windows runner checks files out with `core.autocrlf=true`, which turned

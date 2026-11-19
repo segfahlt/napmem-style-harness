@@ -128,3 +128,39 @@ def test_reset_cursor_reprocesses_everything(napmem_home: Path):
     assert cursor.reset_cursor("sess-z", napmem_home) is True
     ep, n_new = assemble_new_events(napmem_home, "sess-z")
     assert ep is not None and n_new == 3          # full re-assembly after reset
+
+
+# -- provenance: model/provider rolled up from events -----------------------
+
+
+def _seed_with_models(napmem_home: Path, session_id: str, models: list[tuple[str, str]]) -> None:
+    from napmem.events.envelope import EventType
+    from napmem.recorder import EventRecorder
+    rec = EventRecorder(source_harness="openhands", session_id=session_id, home=napmem_home)
+    for model, provider in models:
+        rec.record(EventType.MODEL_REQUEST_METADATA, payload={"model": model, "provider": provider})
+        rec.record(EventType.MESSAGE_USER, payload={"text": "hi"})
+
+
+def test_episode_records_distinct_models_and_providers(napmem_home: Path):
+    _seed_with_models(napmem_home, "sess-p", [("deepseek/deepseek-chat", "deepseek"),
+                                               ("subq/subq-savant-1.4", "subq"),
+                                               ("deepseek/deepseek-chat", "deepseek")])  # dup
+    ep = assemble_episode_from_session(napmem_home, "sess-p")
+    assert ep.content["models"] == ["deepseek/deepseek-chat", "subq/subq-savant-1.4"]  # sorted, deduped
+    assert ep.content["providers"] == ["deepseek", "subq"]
+
+
+def test_episode_without_model_events_omits_provenance(napmem_home: Path):
+    _seed_session(napmem_home, "sess-nomodel", n=2)   # only MESSAGE_USER events
+    ep = assemble_episode_from_session(napmem_home, "sess-nomodel")
+    assert "models" not in ep.content and "providers" not in ep.content
+
+
+def test_segment_episode_records_provenance(napmem_home: Path):
+    from napmem.derived.assembler import assemble_new_events
+    _seed_with_models(napmem_home, "sess-seg", [("subq/subq-savant-1.4", "subq")])
+    ep, n = assemble_new_events(napmem_home, "sess-seg")
+    assert ep is not None and n >= 1
+    assert ep.content["models"] == ["subq/subq-savant-1.4"]
+    assert ep.content["providers"] == ["subq"]

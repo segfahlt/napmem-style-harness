@@ -27,11 +27,27 @@ INSTRUCTIONS = (
 )
 
 
-def build_server(home: Optional[Path] = None):
+def _import_fastmcp():
+    """FastMCP across mcp versions.
+
+    mcp 1.x: ``mcp.server.fastmcp.FastMCP``. mcp 2.x: it moved out to the
+    standalone ``fastmcp`` package (``fastmcp.FastMCP``). Try the new home
+    first, then the old, so napmem works on either.
+    """
+    try:
+        from fastmcp import FastMCP
+        return FastMCP
+    except ImportError:
+        pass
     try:
         from mcp.server.fastmcp import FastMCP
+        return FastMCP
     except ImportError as exc:  # pragma: no cover - only without the extra
-        raise RuntimeError("the MCP server needs the mcp package: pip install 'napmem[mcp]'") from exc
+        raise RuntimeError("the MCP server needs the mcp/fastmcp package: pip install 'napmem[mcp]'") from exc
+
+
+def build_server(home: Optional[Path] = None):
+    FastMCP = _import_fastmcp()
 
     root = home or napmem_home()
     server = FastMCP("napmem-memory", instructions=INSTRUCTIONS)

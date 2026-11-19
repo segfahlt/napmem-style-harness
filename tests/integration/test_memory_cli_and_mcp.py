@@ -65,7 +65,9 @@ def test_mcp_server_lists_exactly_the_read_only_tools_without_sensitive_switch(n
     }
     assert "report_memory_problem" not in names and "remember" not in names     # the server never writes
     for t in tools:
-        assert "include_sensitive" not in json.dumps(t.inputSchema) and "home" not in t.inputSchema.get("properties", {})
+        # fastmcp 4.x exposes the schema as input_schema (snake_case).
+        schema = getattr(t, "input_schema", None) or getattr(t, "inputSchema", {})
+        assert "include_sensitive" not in json.dumps(schema) and "home" not in schema.get("properties", {})
 
 
 def test_mcp_tool_calls_return_results_and_hide_sensitive(napmem_home):
@@ -75,8 +77,13 @@ def test_mcp_tool_calls_return_results_and_hide_sensitive(napmem_home):
     server = build_server(napmem_home)
 
     def call(name, args):
-        content, structured = asyncio.run(server.call_tool(name, args))
-        return structured if structured is not None else json.loads(content[0].text)
+        result = asyncio.run(server.call_tool(name, args))
+        # fastmcp 4.x: call_tool returns a ToolResult (content + structured_content),
+        # not a (content, structured) tuple.
+        structured = getattr(result, "structured_content", None)
+        if structured is not None:
+            return structured
+        return json.loads(result.content[0].text)
 
     hit = call("search_evidence", {"query": "idempotent"})
     assert hit["hits"][0]["event_id"] == e1.event_id
@@ -107,5 +114,5 @@ def test_mcp_server_speaks_stdio_end_to_end(napmem_home):
 
     names, result = asyncio.run(asyncio.wait_for(go(), timeout=60))
     assert "search_evidence" in names
-    payload = result.structuredContent or json.loads(result.content[0].text)
+    payload = result.structured_content or json.loads(result.content[0].text)
     assert payload["hits"][0]["event_id"] == e1.event_id

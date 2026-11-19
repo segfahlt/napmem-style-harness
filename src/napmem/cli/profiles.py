@@ -61,11 +61,48 @@ class ResolvedModel:
     ollama_base_url: Optional[str]
     profile_name: Optional[str] = None
     system_prompt: Optional[str] = None
+    base_url: Optional[str] = None     # OpenAI-compatible endpoint (e.g. SubQ)
 
 
 def derive_provider(model: str) -> str:
     """Best-effort provider label from a litellm-style ``provider/model`` string."""
     return model.split("/", 1)[0] if "/" in model else "unknown"
+
+
+def _provider_base_url(provider_name: str) -> Optional[str]:
+    """The custom base URL a known provider needs (e.g. SubQ), else None.
+
+    Lazily imported so the base profiles module stays free of the onboarding
+    registry at import time (and importable without the openhands extra).
+    """
+    try:
+        from napmem.cli.onboarding import provider_for
+
+        p = provider_for(provider_name)
+        return p.base_url if p is not None else None
+    except Exception:  # noqa: BLE001 - never break resolution over a lookup
+        return None
+
+
+def _litellm_model(provider_name: str, model: str) -> str:
+    """Translate napmem's canonical ``provider/id`` to litellm's prefix form.
+
+    Most providers are addressed as ``provider/id`` directly; a few (SubQ) are
+    OpenAI-compatible and must reach litellm as ``openai/id`` *with* a base_url.
+    Preserves any other model string untouched (free-form names, etc.).
+    """
+    try:
+        from napmem.cli.onboarding import provider_for
+
+        p = provider_for(provider_name)
+    except Exception:  # noqa: BLE001
+        return model
+    if p is None or p.api_prefix is None:
+        return model
+    canonical_prefix = f"{p.name}/"
+    if model.startswith(canonical_prefix):
+        return f"{p.api_prefix}/{model[len(canonical_prefix):]}"
+    return model
 
 
 def _profile_store(base_dir: Optional[Path] = None) -> Any:
@@ -144,6 +181,7 @@ def _resolved_from_profile(
         ollama_base_url=llm.ollama_base_url,
         profile_name=name,
         system_prompt=_system_prompt_for_profile(name, sidecar),
+        base_url=getattr(llm, "base_url", None),
     )
 
 
@@ -174,11 +212,13 @@ def resolve_llm(
     if profile_name:
         resolved = _resolved_from_profile(profile_name, home, profile_store_dir)
     elif model:
+        provider_label = provider or derive_provider(model)
         resolved = ResolvedModel(
             model=model,
-            provider=provider or derive_provider(model),
+            provider=provider_label,
             api_key=api_key,
             ollama_base_url=ollama_base_url,
+            base_url=_provider_base_url(provider_label),
         )
     else:
         default_name = _read_sidecar(home).get("default")
@@ -207,12 +247,16 @@ def build_llm(resolved: ResolvedModel) -> Any:
     resolved_api_key = resolved.api_key or os.environ.get(f"{resolved.provider.upper()}_API_KEY", "")
     llm_kwargs: dict = dict(
         usage_id="agent",
-        model=resolved.model,
+        model=_litellm_model(resolved.provider, resolved.model),
         api_key=SecretStr(resolved_api_key),
         reasoning_effort="none",
     )
     if resolved.ollama_base_url:
         llm_kwargs["ollama_base_url"] = resolved.ollama_base_url
+    if resolved.base_url:
+        # An OpenAI-compatible endpoint (e.g. SubQ): litellm routes via the
+        # openai/ client with this base_url.
+        llm_kwargs["base_url"] = resolved.base_url
     # Per-model tunables (temperature, reasoning effort, token caps, ...) live in
     # a sidecar keyed by provider/model -- see napmem.model_params. Applying them
     # here means every build (startup, /profile, the model menu) picks them up,
@@ -252,9 +296,16 @@ def save_profile(
 
     resolved_provider = provider or derive_provider(model)
     resolved = ResolvedModel(
-        model=model, provider=resolved_provider, api_key=api_key, ollama_base_url=ollama_base_url
+        model=model, provider=resolved_provider, api_key=api_key, ollama_base_url=ollama_base_url,
+        base_url=_provider_base_url(resolved_provider),
     )
     llm = build_llm(resolved)
+    # Store the *canonical* napmem model name (provider/id), not the litellm
+    # form build_llm produced (e.g. SubQ builds as openai/id). Every runtime use
+    # rebuilds via build_llm, so the stored copy is for display/reload only --
+    # and keeping canonical preserves provider identity across reloads.
+    if llm.model != model:
+        llm = llm.model_copy(update={"model": model})
 
     store = _profile_store(profile_store_dir)
     store.save(name, llm, include_secrets=True)

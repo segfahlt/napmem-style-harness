@@ -190,17 +190,17 @@ def test_choose_model_by_exact_name_ambiguous_match_and_unlisted_name():
 
 def test_ollama_needs_no_key_and_uses_the_given_url(napmem_home: Path, store: Path):
     calls: list = []
-    name, s = run(napmem_home, store, ["7", "http://gpu-box:11434", "1"], {}, fake_fetch({"models": [{"name": "qwen2.5:7b"}]}, calls))
+    name, s = run(napmem_home, store, ["8", "http://gpu-box:11434", "1"], {}, fake_fetch({"models": [{"name": "qwen2.5:7b"}]}, calls))
     assert s.secrets_asked == [] and calls[0][0] == "http://gpu-box:11434/api/tags"
     r = P.resolve_llm(napmem_home, profile_store_dir=store)
     assert r.model == "ollama/qwen2.5:7b" and r.ollama_base_url == "http://gpu-box:11434"
 
 
 def test_something_else_accepts_a_litellm_name(napmem_home: Path, store: Path):
-    name, s = run(napmem_home, store, ["8", "togetherai/meta-llama-3", "tk"], {})
+    name, s = run(napmem_home, store, ["9", "togetherai/meta-llama-3", "tk"], {})
     assert name == "togetherai" and P.resolve_llm(napmem_home, profile_store_dir=store).model == "togetherai/meta-llama-3"
     with pytest.raises(O.SetupCancelled):
-        run(napmem_home, store, ["8", "no-slash"], {})
+        run(napmem_home, store, ["9", "no-slash"], {})
 
 
 def test_existing_profiles_are_never_overwritten(napmem_home: Path, store: Path):
@@ -349,3 +349,42 @@ def test_ensure_key_prints_help_when_key_missing_then_accepts_entered(napmem_hom
     out = O.ensure_key(resolved, napmem_home, sc.io(), env={})
     assert any("No deepseek API key" in s for s in sc.said)
     assert out.api_key == "sk-entered"
+
+
+# ── SubQ (OpenAI-compatible provider with a custom base URL) ──────────────
+
+
+def test_subq_is_registered_as_openai_compatible_with_base_url():
+    p = O.provider_for("subq")
+    assert p is not None
+    assert p.label.startswith("SubQ")
+    assert p.env_var == "SUBQ_API_KEY"
+    assert p.api_prefix == "openai"                      # routed via litellm's openai/ client
+    assert p.base_url == "https://api.subq.ai/v1"
+    assert p.litellm_prefix == "openai"
+    # canonical (napmem) model name keeps the subq identity; prefix translation
+    # happens at build time, not here.
+    assert O.litellm_name(p, "subq-savant-1.4") == "subq/subq-savant-1.4"
+
+
+def test_subq_list_models_hits_its_endpoint_and_filters_snap():
+    calls: list = []
+    ids = O.list_models(O.provider_for("subq"), "KEY",
+                        fetch=fake_fetch(openai_style("subq-savant-1.4", "subq-snap-1.2"), calls))
+    assert calls[0][0] == "https://api.subq.ai/v1/models"
+    assert calls[0][1]["Authorization"] == "Bearer KEY"
+    assert ids == ["subq-savant-1.4"]                    # Snap (decisions model) filtered out
+
+
+def test_subq_profile_resolves_and_builds_with_base_url(napmem_home: Path, store: Path):
+    pytest.importorskip("openhands.sdk")
+    name = O.litellm_name(O.provider_for("subq"), "subq-savant-1.4")
+    P.save_profile("subq-savant", name, provider="subq", api_key="sk-x",
+                   home=napmem_home, profile_store_dir=store)
+    r = P.resolve_llm(napmem_home, profile_name="subq-savant", profile_store_dir=store)
+    assert r.provider == "subq"
+    assert r.model == "subq/subq-savant-1.4"            # canonical, kept on reload
+    assert r.base_url == "https://api.subq.ai/v1"
+    llm = P.build_llm(r)
+    assert llm.model == "openai/subq-savant-1.4"        # litellm form
+    assert llm.base_url == "https://api.subq.ai/v1"

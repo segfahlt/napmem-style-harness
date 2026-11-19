@@ -41,12 +41,19 @@ class ModelListError(Exception):
 
 @dataclass(frozen=True)
 class Provider:
-    name: str                 # also the litellm prefix and the profile name
+    name: str                 # also the profile name and the napmem provider label
     label: str
     env_var: Optional[str]    # None: no key needed (local)
     models_url: Optional[str]
     anthropic_headers: bool = False
     skip_words: tuple[str, ...] = ()   # list entries that are clearly not chat models
+    api_prefix: Optional[str] = None   # litellm prefix for the model string (defaults to name)
+    base_url: Optional[str] = None     # custom OpenAI-compatible base URL, if any
+
+    @property
+    def litellm_prefix(self) -> str:
+        """The prefix that goes in front of a bare model id for litellm."""
+        return self.api_prefix or self.name
 
 
 PROVIDERS: tuple[Provider, ...] = (
@@ -58,9 +65,20 @@ PROVIDERS: tuple[Provider, ...] = (
     Provider("openrouter", "OpenRouter", "OPENROUTER_API_KEY", "https://openrouter.ai/api/v1/models"),
     Provider("groq", "Groq", "GROQ_API_KEY", "https://api.groq.com/openai/v1/models"),
     Provider("mistral", "Mistral", "MISTRAL_API_KEY", "https://api.mistral.ai/v1/models"),
+    # SubQ (Subquadratic) is OpenAI-compatible: route it through litellm's
+    # `openai/` provider with a custom base URL, keeping "subq" as the napmem
+    # provider identity (used for the info bar, sidecars, model_params keys).
+    Provider("subq", "SubQ (Subquadratic)", "SUBQ_API_KEY", "https://api.subq.ai/v1/models",
+             api_prefix="openai", base_url="https://api.subq.ai/v1",
+             skip_words=("snap",)),   # Snap is a decisions model, not chat completions
     Provider("ollama", "Ollama (local, no key)", None, None),
 )
 _BY_NAME = {p.name: p for p in PROVIDERS}
+
+
+def provider_for(name: str) -> Optional[Provider]:
+    return _BY_NAME.get(name)
+
 
 Fetch = Callable[[str, Mapping[str, str]], Any]
 
@@ -149,6 +167,12 @@ def list_models(provider: Provider, api_key: Optional[str], base_url: Optional[s
 
 
 def litellm_name(provider: Provider, model_id: str) -> str:
+    """Canonical ``provider/id`` name used for storage, display and identity.
+
+    Note this is *napmem's* canonical name; :func:`napmem.cli.profiles.build_llm`
+    translates it to the litellm form (e.g. ``openai/id`` + base URL) when a
+    provider needs a different prefix at call time.
+    """
     return f"{provider.name}/{model_id}"
 
 

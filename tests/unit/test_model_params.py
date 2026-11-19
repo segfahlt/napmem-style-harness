@@ -112,3 +112,52 @@ def test_build_llm_applies_sidecar_params(tmp_path: Path, monkeypatch):
     llm = profiles.build_llm(resolved)
     assert abs(float(llm.temperature) - 0.15) < 1e-9
     assert llm.reasoning_effort == "medium"
+
+
+# -- curated/known models (SubQ) --------------------------------------------
+
+
+def test_describe_uses_curated_subq_spec():
+    from napmem import model_params as mp2
+    spec = mp2.describe("subq", "subq/subq-savant-1.4")
+    assert spec.known is True and "curated" in spec.note.lower()
+    by_key = {p.key: p for p in spec.parameters}
+    # temperature fixed at 1
+    assert by_key["temperature"].minimum == 1.0 == by_key["temperature"].maximum
+    # reasoning: low/high/max only (not the SDK's none/medium/xhigh)
+    assert by_key["reasoning_effort"].choices == ("low", "high", "max")
+    # 4M context advertised
+    assert spec.capabilities.get("max_input_tokens") == 4_000_000
+
+
+def test_apply_subq_defaults_then_user_override(tmp_path):
+    from napmem import model_params as mp2
+    kw = {}
+    mp2.apply_to_kwargs("subq", "subq/subq-savant-1.4", kw, home=tmp_path)
+    assert kw["temperature"] == 1.0
+    assert kw["reasoning_effort"] == "high"          # provider default
+    assert kw["max_input_tokens"] == 4_000_000
+    assert kw["input_cost_per_token"] == 1.0e-7      # $0.10 / 1M
+    assert kw["output_cost_per_token"] == 5.0e-7     # $0.50 / 1M
+
+    # A user override wins over the curated default.
+    mp2.save_params("subq", "subq/subq-savant-1.4", {"reasoning_effort": "max"}, home=tmp_path)
+    kw2 = {}
+    mp2.apply_to_kwargs("subq", "subq/subq-savant-1.4", kw2, home=tmp_path)
+    assert kw2["reasoning_effort"] == "max"
+
+
+def test_build_llm_applies_subq_curated_settings(tmp_path, monkeypatch):
+    pytest.importorskip("openhands.sdk")
+    from napmem.cli import profiles
+    monkeypatch.setenv("NAPMEM_HOME", str(tmp_path))
+    resolved = profiles.ResolvedModel(model="subq/subq-savant-1.4", provider="subq",
+                                      api_key="sk-x", ollama_base_url=None,
+                                      base_url="https://api.subq.ai/v1")
+    llm = profiles.build_llm(resolved)
+    assert llm.model == "openai/subq-savant-1.4"
+    assert llm.base_url == "https://api.subq.ai/v1"
+    assert llm.temperature == 1.0
+    assert llm.reasoning_effort == "high"
+    assert llm.max_input_tokens == 4_000_000
+    assert llm.output_cost_per_token == 5.0e-7

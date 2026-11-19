@@ -49,6 +49,7 @@ class Provider:
     skip_words: tuple[str, ...] = ()   # list entries that are clearly not chat models
     api_prefix: Optional[str] = None   # litellm prefix for the model string (defaults to name)
     base_url: Optional[str] = None     # custom OpenAI-compatible base URL, if any
+    fallback_models: tuple[str, ...] = ()   # known ids to offer if listing fails
 
     @property
     def litellm_prefix(self) -> str:
@@ -70,7 +71,8 @@ PROVIDERS: tuple[Provider, ...] = (
     # provider identity (used for the info bar, sidecars, model_params keys).
     Provider("subq", "SubQ (Subquadratic)", "SUBQ_API_KEY", "https://api.subq.ai/v1/models",
              api_prefix="openai", base_url="https://api.subq.ai/v1",
-             skip_words=("snap",)),   # Snap is a decisions model, not chat completions
+             skip_words=("snap",),   # Snap is a decisions model, not chat completions
+             fallback_models=("subq-savant-1.4", "subq-savant-latest")),
     Provider("ollama", "Ollama (local, no key)", None, None),
 )
 _BY_NAME = {p.name: p for p in PROVIDERS}

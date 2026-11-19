@@ -95,6 +95,78 @@ def spec_for(key: str) -> Optional[ParamSpec]:
     return _BY_KEY.get(key)
 
 
+# -- hand-known models --------------------------------------------------------
+# For models litellm has no metadata for (like SubQ), a small curated spec beats
+# guessing: it tells the tune screen exactly what is accepted, fixes what the
+# provider fixes, records the default, and lets build_llm set costs/context.
+# Keyed by napmem's canonical ``provider/model`` name.
+
+
+@dataclass
+class ModelKnowledge:
+    parameters: list[ParamSpec] = field(default_factory=list)
+    capabilities: dict[str, Any] = field(default_factory=dict)
+    # LLM-kwarg defaults applied when the user hasn't tuned them (overrides the
+    # SDK/hardcoded defaults in build_llm).
+    llm_defaults: dict[str, Any] = field(default_factory=dict)
+
+
+# A ParamSpec whose value is fixed by the provider (min == max, single choice).
+def _fixed_float(key: str, llm_field: str, label: str, value: float, help_text: str) -> ParamSpec:
+    return ParamSpec(key, llm_field, label, "float", None, help=help_text,
+                     minimum=value, maximum=value)
+
+
+KNOWN_MODELS: dict[str, ModelKnowledge] = {
+    # SubQ Savant 1.4 (https://docs.subq.ai): OpenAI-compatible, huge context.
+    # Temperature is fixed at 1; reasoning is low|high|max (default high).
+    "subq/subq-savant-1.4": ModelKnowledge(
+        parameters=[
+            _fixed_float("temperature", "temperature", "Temperature", 1.0,
+                         "fixed at 1 by the provider"),
+            ParamSpec("reasoning_effort", "reasoning_effort", "Reasoning effort", "enum", None,
+                      help="how hard it thinks (provider default: high)",
+                      choices=("low", "high", "max")),
+            ParamSpec("max_output_tokens", "max_output_tokens", "Max output tokens", "int",
+                      None, help="cap on generated tokens per reply", minimum=1),
+        ],
+        capabilities={
+            "reasoning": True,
+            "function_calling": True,
+            "max_input_tokens": 4_000_000,
+        },
+        llm_defaults={
+            "temperature": 1.0,
+            "reasoning_effort": "high",
+            "max_input_tokens": 4_000_000,
+            # $0.10 / 1M input, $0.01 / 1M cached input, $0.50 / 1M output.
+            "input_cost_per_token": 1.0e-7,
+            "output_cost_per_token": 5.0e-7,
+        },
+    ),
+    # Any other Savant tag SubQ lists resolves to the same family defaults.
+    "subq/subq-savant-latest": ModelKnowledge(
+        parameters=[
+            _fixed_float("temperature", "temperature", "Temperature", 1.0,
+                         "fixed at 1 by the provider"),
+            ParamSpec("reasoning_effort", "reasoning_effort", "Reasoning effort", "enum", None,
+                      help="how hard it thinks (provider default: high)",
+                      choices=("low", "high", "max")),
+            ParamSpec("max_output_tokens", "max_output_tokens", "Max output tokens", "int",
+                      None, help="cap on generated tokens per reply", minimum=1),
+        ],
+        capabilities={"reasoning": True, "function_calling": True, "max_input_tokens": 4_000_000},
+        llm_defaults={
+            "temperature": 1.0,
+            "reasoning_effort": "high",
+            "max_input_tokens": 4_000_000,
+            "input_cost_per_token": 1.0e-7,
+            "output_cost_per_token": 5.0e-7,
+        },
+    ),
+}
+
+
 # -- discovery ---------------------------------------------------------------
 
 
@@ -146,6 +218,13 @@ def describe(provider: str, model: str, *, supported: Optional[set[str]] = None)
     list may not be exact.
     """
     full = model if "/" in model else f"{provider}/{model}"
+    # A hand-known model (e.g. SubQ) takes precedence over litellm heuristics.
+    curated = KNOWN_MODELS.get(full)
+    if curated is not None:
+        return ModelSpec(model=full, provider=provider, parameters=list(curated.parameters),
+                         capabilities=dict(curated.capabilities), known=True,
+                         note="curated spec for this model")
+
     supported = _supported_params(full) if supported is None else supported
     # litellm is inconsistent for unknown models: sometimes it raises, sometimes
     # it returns an empty list. Both mean "we don't really know" -- fall back to
@@ -234,12 +313,19 @@ def clear_params(provider: str, model: str, home: Optional[Path] = None) -> None
 
 def apply_to_kwargs(provider: str, model: str, kwargs: dict[str, Any],
                     home: Optional[Path] = None) -> dict[str, Any]:
-    """Fold the stored tunables for ``provider/model`` into ``LLM(**kwargs)``.
+    """Fold per-model settings into ``LLM(**kwargs)``.
 
-    Returns the (possibly new) kwargs dict. Values already present in
-    ``kwargs`` win only if the sidecar has nothing for that field -- the sidecar
-    is the user's explicit choice, so it overrides the built-in defaults.
+    Order, lowest precedence first: (1) the model's curated ``llm_defaults``
+    (e.g. SubQ fixes temperature=1, reasoning defaults to high, sets costs and
+    context), then (2) the user's stored overrides from the sidecar. So a
+    hand-known model gets correct provider defaults, and whatever the user tunes
+    on top wins.
     """
+    full = model if "/" in model else f"{provider}/{model}"
+    curated = KNOWN_MODELS.get(full) or KNOWN_MODELS.get(model)
+    if curated is not None:
+        kwargs.update(curated.llm_defaults)
+
     stored = get_params(provider, model, home)
     for key, value in stored.items():
         spec = _BY_KEY.get(key)

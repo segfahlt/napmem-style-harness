@@ -29,13 +29,25 @@ def format_tokens(n: Optional[int]) -> Optional[str]:
 
 
 def model_context_window(model: str) -> Optional[int]:
-    """Best-effort context-window size for ``model`` via litellm's model table.
+    """Best-effort context-window size for ``model``.
 
-    Returns ``None`` when litellm isn't importable or doesn't know the model
-    (e.g. a local Ollama tag) -- callers then just omit the context field.
+    Checks napmem's curated/hand-known model specs first (e.g. SubQ, which is
+    OpenAI-compatible and unknown to litellm), then litellm's model table.
+    Returns ``None`` when nothing knows the model (callers omit the field).
     """
     if not model:
         return None
+    # Curated knowledge wins (it's exact for the models we've verified).
+    try:
+        from napmem import model_params
+
+        curated = model_params.KNOWN_MODELS.get(model)
+        if curated is not None:
+            w = curated.capabilities.get("max_input_tokens")
+            if w:
+                return int(w)
+    except Exception:  # noqa: BLE001
+        pass
     try:
         import litellm
 

@@ -269,13 +269,19 @@ def model_menu_items(session: _Session, provider_name: Optional[str] = None) -> 
         key = None
     try:
         ids = list_models(provider, key, None)
-    except Exception as exc:  # noqa: BLE001 - network/key problems degrade to a note
-        return [MenuItem("could not list models", None, note=str(exc))]
+        note = ""
+    except Exception as exc:  # noqa: BLE001 - fall back to known ids on any failure
+        if not provider.fallback_models:
+            reason = "set its API key" if not key else str(exc)
+            return [MenuItem("could not list models", None, note=reason)]
+        ids = list(provider.fallback_models)
+        note = f"live list failed ({type(exc).__name__}); showing known models"
     items = []
     current_id = model.split("/", 1)[1] if model and "/" in model else None
     for mid in ids:
         mark = " ●" if mid == current_id else ""
-        items.append(MenuItem(mid + mark, value=f"model:{provider.name}:{mid}"))
+        items.append(MenuItem(mid + mark, value=f"model:{provider.name}:{mid}",
+                              note=note if mid == ids[0] else ""))
     return items or [MenuItem("provider returned no models", None)]
 
 

@@ -640,3 +640,31 @@ def test_tune_chip_opens_model_settings_screen():
             assert isinstance(app.screen, ModelSettingsScreen)
 
     asyncio.run(run())
+
+
+def test_model_menu_falls_back_to_known_models_when_listing_fails(monkeypatch):
+    """If the provider's live model list can't be fetched (bad/absent key, network),
+    a provider with fallback models still offers them instead of a dead end."""
+    from napmem.cli.tui import session as S
+    from napmem.cli.tui.infobar import InfoFields
+    from napmem.cli import onboarding as O
+
+    def boom(*a, **k):
+        raise O.ModelListError("nope")
+
+    monkeypatch.setattr(O, "list_models", boom)
+
+    class _Sess:
+        home = None
+        def info(self):
+            return InfoFields(provider="subq", model="subq/subq-savant-1.4")
+
+    items = S.model_menu_items(_Sess(), "subq")
+    values = [i.value for i in items if i.value]
+    assert "model:subq:subq-savant-1.4" in values
+    assert "model:subq:subq-savant-latest" in values
+
+
+def test_context_window_uses_curated_subq_spec():
+    from napmem.cli.tui.infobar import model_context_window
+    assert model_context_window("subq/subq-savant-1.4") == 4_000_000

@@ -97,7 +97,9 @@ class _Session:
                  activity: Optional["ActivityLog"] = None,
                  run_conversation: Optional[Any] = None,
                  info: Optional[Any] = None,
-                 on_model_change: Optional[Any] = None):
+                 on_model_change: Optional[Any] = None,
+                 apply_mode: Optional[Any] = None,
+                 current_mode: Optional[Any] = None):
         self.conversation = conversation
         self.home = home
         self.workdir = workdir
@@ -115,6 +117,10 @@ class _Session:
         # Called with the new ResolvedModel after an in-session /profile switch so
         # the caller's notion of the active model (and its info bar) stays in sync.
         self.on_model_change = on_model_change
+        # Mode switching lives in the caller (it owns the agent prompt); the TUI
+        # only asks it to apply a mode and to report the current one.
+        self.apply_mode = apply_mode
+        self.current_mode = current_mode or (lambda: "default")
         self.app: ChatTUI | None = None
 
 
@@ -309,7 +315,19 @@ def _handle_line(session: _Session, line: str) -> None:
         from napmem.adapters.openhands import system_prompt_report
         agent = session.conversation.agent
         tools = getattr(agent, "tools", None)
-        _write(session, system_prompt_report(agent, tool_count=len(tools) if tools else None))
+        _write(session, system_prompt_report(agent, mode=session.current_mode(),
+                                             tool_count=len(tools) if tools else None))
+        return
+    if stripped == "/mode" or stripped.startswith("/mode "):
+        from napmem import modes as _modes
+        arg = stripped[len("/mode"):].strip()
+        if not arg:
+            cur = session.current_mode()
+            for m in _modes.list_modes():
+                mark = " (current)" if m.name == cur else ""
+                _write(session, f"  {m.name:<10} {m.label}{mark}")
+        elif session.apply_mode is not None:
+            session.apply_mode(arg)
         return
     if stripped == "/settings" or stripped.startswith("/settings "):
         from napmem import settings as settings_mod
@@ -380,6 +398,7 @@ _MENU_TITLES = {
     "models": ("Model", "pick a model (● = current)"),
     "profile": ("Profile", "switch to a saved profile (● = current)"),
     "cost": ("Session cost", "cost per model this session, then the total"),
+    "mode": ("Mode", "pick a stance -- switches the agent's instructions (● = current)"),
 }
 
 
@@ -402,6 +421,13 @@ class _MenuAPI:
             return InfoFields()
         return self._info()
 
+    def mode_name(self) -> str:
+        """The current mode's name (for the info bar chip)."""
+        try:
+            return self._session.current_mode()
+        except Exception:  # noqa: BLE001
+            return "default"
+
     def menu(self, kind: str, *, provider: Optional[str] = None):
         title, hint = _MENU_TITLES.get(kind, (kind.title(), ""))
         s = self._session
@@ -418,7 +444,26 @@ class _MenuAPI:
             return f"Model · {label or 'current'}", model_menu_items(s, provider), hint
         if kind == "cost":
             return self._cost_menu()
+        if kind == "mode":
+            return self._mode_menu()
         return title, [], hint
+
+    def _mode_menu(self):
+        from napmem import modes as _modes
+        from napmem.cli.tui.menu import MenuItem
+
+        cur = self.mode_name()
+        items = []
+        for m in _modes.list_modes():
+            mark = " ●" if m.name == cur else ""
+            note = (m.prompt_delta.split(".")[0] + ".") if m.prompt_delta else "base instructions"
+            items.append(MenuItem(m.name + mark, value=f"mode:{m.name}", note=note[:80]))
+        return "Mode", items, "pick a stance -- switches the agent's instructions"
+
+    def choose_mode(self, name: str) -> None:
+        """Apply a mode from the UI (the caller owns the actual switch)."""
+        if self._session.apply_mode is not None:
+            self._session.apply_mode(name)
 
     def _cost_menu(self):
         from napmem.cli.tui.infobar import cost_breakdown_rows, session_costs
@@ -502,6 +547,8 @@ def run_tui_session(
     run_conversation: Optional[Any] = None,
     info: Optional[Any] = None,
     on_model_change: Optional[Any] = None,
+    apply_mode: Optional[Any] = None,
+    current_mode: Optional[Any] = None,
 ) -> None:
     """Drive an interactive TUI session until the user exits.
 
@@ -523,6 +570,8 @@ def run_tui_session(
         run_conversation=run_conversation,
         info=info,
         on_model_change=on_model_change,
+        apply_mode=apply_mode,
+        current_mode=current_mode,
     )
     session.conversation_session_id = session_id
 

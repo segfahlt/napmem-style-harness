@@ -1519,6 +1519,38 @@ def chat(
         # /profile switch (which the session performs, so it updates this holder).
         _active_holder: dict[str, Any] = {"resolved": active}
 
+        from napmem import modes as _modes
+
+        # Current mode + the model's own prompt *without* any mode delta, so
+        # switching modes re-layers cleanly instead of stacking deltas.
+        _mode_holder: dict[str, Any] = {
+            "name": "default",
+            "base_prompt": active.system_prompt,
+        }
+
+        def _apply_mode(name: str, *, announce: bool = True) -> None:
+            """Switch mode: rebuild the agent's system prompt from base + delta,
+            record the switch, and (in a live session) inject a transition line
+            so the model's re-read of the history is visible, not silent."""
+            mode = _modes.get_mode(name)
+            new_agent, _ = _modes.apply_mode_to_agent(conversation.agent, _mode_holder["base_prompt"], mode.name)
+            conversation.agent = new_agent
+            prev = _mode_holder["name"]
+            _mode_holder["name"] = mode.name
+            try:
+                session.recorder.record(
+                    EventType.MODE_SWITCH,
+                    payload={"mode": mode.name, "previous": prev},
+                )
+            except Exception:  # noqa: BLE001 - recording must not block the switch
+                pass
+            if announce and mode.name != prev:
+                # A visible bridge: the whole history is re-read under the new
+                # prompt, so tell the model (and you) the switch happened.
+                conversation.send_message(f"[mode switch: now in {mode.label} mode]")
+                typer.echo(f"mode: {mode.label}")
+
+
         def _context_window(model: str) -> Optional[int]:
             if model not in _window_cache:
                 _window_cache[model] = _infobar.model_context_window(model)
@@ -1579,8 +1611,14 @@ def chat(
             """
             nonlocal active
             new_llm = profiles_mod.build_llm(new_resolved)
+            # The new model's own prompt becomes the base; re-layer the current
+            # mode on top so a switch doesn't silently drop the mode delta.
+            _mode_holder["base_prompt"] = new_resolved.system_prompt
+            layered_prompt = _modes.effective_system_prompt(
+                new_resolved.system_prompt, _modes.get_mode(_mode_holder["name"])
+            )
             conversation.agent = conversation.agent.model_copy(
-                update={"llm": new_llm, "system_prompt": new_resolved.system_prompt}
+                update={"llm": new_llm, "system_prompt": layered_prompt}
             )
             session.recorder.record(
                 EventType.MODEL_REQUEST_METADATA,
@@ -1624,6 +1662,8 @@ def chat(
                 run_conversation=_run_conversation,
                 info=_info,
                 on_model_change=_on_tui_model_change,
+                apply_mode=_apply_mode,
+                current_mode=lambda: _mode_holder["name"],
             )
         else:
             prompt = chat_input.stamped_prompt(color=color_enabled)
@@ -1650,7 +1690,18 @@ def chat(
                     from napmem.adapters.openhands import system_prompt_report
                     _tools = getattr(conversation.agent, "tools", None)
                     typer.echo(system_prompt_report(conversation.agent,
+                                                    mode=_mode_holder["name"],
                                                     tool_count=len(_tools) if _tools else None))
+                    continue
+                if stripped == "/mode" or stripped.startswith("/mode "):
+                    arg = stripped[len("/mode"):].strip()
+                    if not arg:
+                        cur = _mode_holder["name"]
+                        for m in _modes.list_modes():
+                            mark = " (current)" if m.name == cur else ""
+                            typer.echo(f"  {m.name:<10} {m.label}{mark}")
+                    else:
+                        _apply_mode(arg)
                     continue
                 if stripped == "/settings" or stripped.startswith("/settings "):
                     settings_mod.handle_command(stripped[len("/settings"):].strip(), home, typer.echo)

@@ -161,6 +161,7 @@ class ChatTUI(CollapsibleNavigationMixin, App):
                 yield MenuLaunch("provider", "", id="chip-provider")
                 yield MenuLaunch("model", "", id="chip-model")
                 yield MenuLaunch("profile", "", id="chip-profile")
+                yield MenuLaunch("mode", "", id="chip-mode")
                 yield Static("", id="info-ctx", markup=False)
                 yield MenuLaunch("cost", "", id="chip-cost")
                 yield Static("", classes="spacer")
@@ -202,6 +203,11 @@ class ChatTUI(CollapsibleNavigationMixin, App):
             self.query_one("#chip-profile", MenuLaunch).update(
                 f"profile: {fields.profile}" if fields.profile else "profile: —"
             )
+            try:
+                mode_name = self._api.mode_name()
+            except Exception:  # noqa: BLE001
+                mode_name = "default"
+            self.query_one("#chip-mode", MenuLaunch).update(f"mode: {mode_name}")
             ctx = fields.context or ""
             self.query_one("#info-ctx", Static).update(f"ctx {ctx}".rstrip() if ctx else "")
             # Cost is its own clickable chip (opens the per-model breakdown).
@@ -277,6 +283,10 @@ class ChatTUI(CollapsibleNavigationMixin, App):
             # Picking a provider lists that provider's models next. The option
             # value here is the bare provider name.
             self.open_menu("models", provider=value)
+        elif kind == "mode":
+            # value is "mode:<name>"
+            self._api.choose_mode(value.split(":", 1)[1])
+            self.refresh_info()
         else:
             # model / models: the option value is already a "model:prov:id" key.
             self._run_choice(value)

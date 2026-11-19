@@ -860,3 +860,43 @@ def test_chat_input_paste_keeps_all_lines():
             assert prompt.value == "line one line two line three"
 
     asyncio.run(run())
+
+
+def test_mode_menu_switches_and_chip_updates():
+    from napmem.cli.tui.menu import MenuScreen
+
+    current = {"mode": "default"}
+    applied = []
+
+    class _API:
+        def info(self):
+            from napmem.cli.tui.infobar import InfoFields
+            return InfoFields(provider="p", model="m")
+        def mode_name(self):
+            return current["mode"]
+        def choose_mode(self, name):
+            applied.append(name)
+            current["mode"] = name
+        def menu(self, kind, provider=None):
+            from napmem.cli.tui.menu import MenuItem
+            if kind == "mode":
+                return ("Mode", [MenuItem("plan", value="mode:plan"),
+                                 MenuItem("code", value="mode:code")], "pick")
+            return ("t", [], "")
+        def on_menu_choice(self, value):
+            pass
+
+    async def run():
+        app = ChatTUI(run_turn=lambda line: None, should_exit=lambda line: False, api=_API())
+        async with app.run_test(size=(100, 30)) as pilot:
+            await pilot.pause()
+            assert "mode: default" in str(app.query_one("#chip-mode").render())
+            app.open_menu("mode")
+            await pilot.pause()
+            assert isinstance(app.screen, MenuScreen)
+            app.screen.dismiss("mode:plan")
+            await pilot.pause()
+            assert applied == ["plan"]
+            assert "mode: plan" in str(app.query_one("#chip-mode").render())
+
+    asyncio.run(run())

@@ -41,6 +41,7 @@ class EventType(str, Enum):
     MESSAGE_ASSISTANT = "message.assistant"
     SYSTEM_PROMPT_REFERENCE = "system_prompt.reference"
     MODEL_REQUEST_METADATA = "model.request_metadata"
+    MODE_SWITCH = "mode.switch"
     TOOL_ADVERTISED = "tool.advertised"
     TOOL_INVOKED = "tool.invoked"
     TOOL_COMPLETED = "tool.completed"

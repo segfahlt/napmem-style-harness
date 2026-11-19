@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import time
 from pathlib import Path
 from typing import Iterator, Optional
 
@@ -60,12 +61,27 @@ class LocalObjectStore:
                 publish_create_only(tmp, target)  # atomic, never overwrites
             except FileExistsError:
                 return self._same_or_conflict(key, target, digest)
+            except PermissionError:
+                # Windows: a concurrent writer holds the target during its own
+                # rename, so ours can't complete and existence briefly checks
+                # false. That is still "someone else won the race" -- resolve it
+                # as a conflict rather than letting the worker die.
+                return self._same_or_conflict(key, target, digest)
             return "created"
         finally:
             unlink_quiet(tmp)
 
     def _same_or_conflict(self, key: str, target: Path, digest: str) -> PutResult:
-        if hashlib.sha256(target.read_bytes()).hexdigest() == digest:
+        # The winner may still be flushing the target when we read it (Windows
+        # sharing violations), so retry the read briefly before deciding.
+        content = None
+        for attempt in range(5):
+            try:
+                content = target.read_bytes()
+                break
+            except PermissionError:
+                time.sleep(0.05)
+        if content is not None and hashlib.sha256(content).hexdigest() == digest:
             return "exists"
         raise ObjectConflictError(f"object {key!r} already exists with different content")
 

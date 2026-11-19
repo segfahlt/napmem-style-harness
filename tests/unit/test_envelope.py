@@ -95,6 +95,7 @@ def test_event_type_values_cover_phase1_subset():
         "message.assistant",
         "system_prompt.reference",
         "model.request_metadata",
+        "mode.switch",
         "tool.advertised",
         "tool.invoked",
         "tool.completed",

@@ -17,11 +17,13 @@ from pathlib import Path
 from typing import Optional
 
 from napmem.config import napmem_home
+from napmem.derived.cursor import last_seq, set_cursor
 from napmem.derived.record import DerivedRecord
 from napmem.derived.recorder import record_episode
 from napmem.query import iter_all_events
 
 ASSEMBLER_VERSION = "session-1to1-v1"
+SEGMENT_ASSEMBLER_VERSION = "session-segment-v1"
 
 
 def assemble_episode_from_session(
@@ -53,3 +55,44 @@ def assemble_episode_from_session(
         derivation_version=ASSEMBLER_VERSION,
         supersedes=supersedes,
     )
+
+
+def assemble_new_events(
+    home: Optional[Path],
+    session_id: str,
+) -> tuple[Optional[DerivedRecord], int]:
+    """Assemble only the session events not yet processed; advance the cursor.
+
+    Returns ``(episode, n_new_events)``:
+
+    - ``(None, 0)`` -- nothing new since the last assembly (a resumed session
+      that exited without adding events: no rework, no re-extraction).
+    - ``(episode, n)`` -- a **segment** episode over the ``n`` raw events added
+      since ``last_seq``, with the cursor advanced so the next exit starts after
+      them.
+
+    Unlike :func:`assemble_episode_from_session` (which always covers the whole
+    session -- the explicit ``napmem episodes assemble`` action), this is the
+    incremental path ``chat`` uses on exit so continuing a session only does
+    work for the new turns.
+    """
+    home = home or napmem_home()
+    since = last_seq(session_id, home)
+    events = sorted(
+        (e for e in iter_all_events(home) if e.session_id == session_id and e.seq > since),
+        key=lambda e: e.seq,
+    )
+    if not events:
+        return None, 0
+
+    member_event_ids = [e.event_id for e in events]
+    episode = record_episode(
+        home,
+        session_ids=[session_id],
+        member_event_ids=member_event_ids,
+        derivation_method="heuristic",
+        derivation_version=SEGMENT_ASSEMBLER_VERSION,
+        note="session segment" if since else "session",
+    )
+    set_cursor(session_id, last_seq_value=events[-1].seq, episode_id=episode.derived_id, home=home)
+    return episode, len(events)

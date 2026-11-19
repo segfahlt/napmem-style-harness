@@ -41,7 +41,7 @@ from napmem.artifacts.store import ArtifactStore
 from napmem.cli import profiles as profiles_mod
 from napmem.cli.profiles import ProfileNotFoundError, ProfileResolutionError
 from napmem.config import artifacts_root, events_root, napmem_home, seq_root
-from napmem.derived.assembler import assemble_episode_from_session
+from napmem.derived.assembler import assemble_episode_from_session, assemble_new_events
 from napmem import mcp as mcp_mod
 from napmem.derived.extract import (
     ExtractionParseError,
@@ -1701,8 +1701,11 @@ def chat(
                     continue
     
                 conversation.send_message(line)
-                with _thinking_indicator("Thinking"):
-                    _run_conversation()
+                try:
+                    with _thinking_indicator("Thinking"):
+                        _run_conversation()
+                except Exception as exc:  # noqa: BLE001 - one failed turn must not end the session
+                    typer.echo(f"turn failed: {type(exc).__name__}: {exc}", err=True)
     
         session_id = session.session_id
 
@@ -1712,11 +1715,16 @@ def chat(
         return
 
     try:
-        episode = assemble_episode_from_session(home, session_id)
+        episode, n_new = assemble_new_events(home, session_id)
     except ValueError as exc:
         typer.echo(f"could not assemble episode: {exc}", err=True)
         return
-    typer.echo(f"assembled episode {episode.derived_id} from {len(episode.source_event_ids)} event(s)")
+    if episode is None or n_new == 0:
+        # A resumed session that exited without adding turns: nothing new to
+        # assemble or extract, so skip the rework entirely.
+        typer.echo("no new events since the last assembly -- nothing to extract")
+        return
+    typer.echo(f"assembled episode {episode.derived_id} from {n_new} new event(s)")
 
     if no_extract:
         return

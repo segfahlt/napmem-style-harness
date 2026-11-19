@@ -369,10 +369,18 @@ class ChatTUI(CollapsibleNavigationMixin, App):
     def _run_and_finish(self, line: str) -> None:
         try:
             self._run_turn(line)
-        except Exception as exc:  # noqa: BLE001 - a bad turn must not kill the app
-            self.call_from_thread(self._set_status, f"turn failed: {type(exc).__name__}: {exc}")
-        finally:
             self.call_from_thread(self._finish_turn)
+        except Exception as exc:  # noqa: BLE001 - a bad turn must not kill the app
+            # A failed turn must be visible, not a flashed-then-cleared status:
+            # write the error into the transcript and leave it on the status line
+            # (the turn is over, so nothing will overwrite it until the next one).
+            detail = f"turn failed: {type(exc).__name__}: {exc}"
+            self.call_from_thread(self._fail_turn, detail)
+
+    def _fail_turn(self, detail: str) -> None:
+        self._busy = False
+        self.write_line(f"✗ {detail}")
+        self._set_status(detail)
 
     def _finish_turn(self) -> None:
         self._busy = False

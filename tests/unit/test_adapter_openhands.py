@@ -458,7 +458,7 @@ def test_chat_resume_reuses_stored_identity(napmem_home: Path, monkeypatch) -> N
     monkeypatch.setattr("napmem.cli.main._build_openhands_agent", lambda resolved: object())
     # Don't actually assemble/extract at the end.
     monkeypatch.setattr(
-        "napmem.cli.main.assemble_episode_from_session", lambda *a, **k: (_ for _ in ()).throw(ValueError("boom"))
+        "napmem.cli.main.assemble_new_events", lambda *a, **k: (_ for _ in ()).throw(ValueError("boom"))
     )
 
     # Provide a model so resolution doesn't need a default profile.
@@ -538,7 +538,7 @@ def _drive_chat_loop(napmem_home: Path, monkeypatch, scripted_inputs: list[str])
     monkeypatch.setattr("napmem.cli.main._build_openhands_agent", lambda resolved: object())
     monkeypatch.setattr("napmem.adapters.openhands.captured_conversation", FakeSessionContext)
     monkeypatch.setattr(
-        "napmem.cli.main.assemble_episode_from_session", lambda *a, **k: (_ for _ in ()).throw(ValueError("boom"))
+        "napmem.cli.main.assemble_new_events", lambda *a, **k: (_ for _ in ()).throw(ValueError("boom"))
     )
     return runner.invoke(
         cli_main.app,
@@ -677,7 +677,7 @@ def _drive_chat_with_capture(napmem_home: Path, monkeypatch, scripted_inputs: li
 
     monkeypatch.setattr("napmem.cli.main._build_openhands_agent", lambda resolved: object())
     monkeypatch.setattr("napmem.adapters.openhands.captured_conversation", FakeSessionContext)
-    monkeypatch.setattr("napmem.cli.main.assemble_episode_from_session", lambda *a, **k: (_ for _ in ()).throw(ValueError("boom")))
+    monkeypatch.setattr("napmem.cli.main.assemble_new_events", lambda *a, **k: (_ for _ in ()).throw(ValueError("boom")))
     return runner.invoke(cli_main.app, ["chat", "--no-extract", "--model", "deepseek/deepseek-chat"])
 
 
@@ -808,7 +808,7 @@ def _onboarding_chat(napmem_home: Path, monkeypatch, tmp_path: Path, *, interact
 
     monkeypatch.setattr("napmem.cli.main._build_openhands_agent", fake_agent)
     monkeypatch.setattr("napmem.adapters.openhands.captured_conversation", Ctx)
-    monkeypatch.setattr("napmem.cli.main.assemble_episode_from_session", lambda *a, **k: (_ for _ in ()).throw(ValueError("boom")))
+    monkeypatch.setattr("napmem.cli.main.assemble_new_events", lambda *a, **k: (_ for _ in ()).throw(ValueError("boom")))
     res = runner.invoke(cli_main.app, ["chat", "--incognito", "--no-extract", "--new", "--workspace", str(tmp_path / "ws")])
     return res, built, P, store_dir
 
@@ -912,7 +912,7 @@ def _switch_chat(napmem_home: Path, monkeypatch, tmp_path: Path, answers: list[s
 
     monkeypatch.setattr("napmem.cli.main._build_openhands_agent", fake_agent)
     monkeypatch.setattr("napmem.adapters.openhands.captured_conversation", Ctx)
-    monkeypatch.setattr("napmem.cli.main.assemble_episode_from_session", lambda *a, **k: (_ for _ in ()).throw(ValueError("boom")))
+    monkeypatch.setattr("napmem.cli.main.assemble_new_events", lambda *a, **k: (_ for _ in ()).throw(ValueError("boom")))
     res = runner.invoke(cli_main.app, ["chat", "--no-extract", "--new", "--workspace", str(tmp_path / "ws")])
     return res, seen, P
 
@@ -1000,8 +1000,8 @@ def test_chat_extraction_failure_after_exit_is_one_line_not_a_traceback(napmem_h
 
     res, seen, P = _switch_chat(napmem_home, monkeypatch, tmp_path, ["exit"])
     # _switch_chat made assemble raise; now let assemble succeed and extraction fail
-    monkeypatch.setattr("napmem.cli.main.assemble_episode_from_session",
-                        lambda *a, **k: types.SimpleNamespace(derived_id="EP1", source_event_ids=["e1", "e2"]))
+    monkeypatch.setattr("napmem.cli.main.assemble_new_events",
+                        lambda *a, **k: (types.SimpleNamespace(derived_id="EP1", source_event_ids=["e1", "e2"]), 2))
     monkeypatch.setattr("napmem.cli.main.run_extraction", boom)
     import builtins
     monkeypatch.setattr(builtins, "input", lambda prompt="": "exit")
@@ -1050,7 +1050,7 @@ def test_chat_routes_tool_traffic_to_default_activity_file(napmem_home: Path, mo
     monkeypatch.setattr(builtins, "input", typed)
     monkeypatch.setattr("napmem.cli.main._build_openhands_agent", lambda resolved: object())
     monkeypatch.setattr(
-        "napmem.cli.main.assemble_episode_from_session",
+        "napmem.cli.main.assemble_new_events",
         lambda *a, **k: (_ for _ in ()).throw(ValueError("boom")),
     )
 
@@ -1135,7 +1135,7 @@ def test_chat_activity_off_creates_no_file(napmem_home: Path, monkeypatch, tmp_p
             raise EOFError from None
     monkeypatch.setattr(builtins, "input", typed)
     monkeypatch.setattr("napmem.cli.main._build_openhands_agent", lambda resolved: object())
-    monkeypatch.setattr("napmem.cli.main.assemble_episode_from_session",
+    monkeypatch.setattr("napmem.cli.main.assemble_new_events",
                         lambda *a, **k: (_ for _ in ()).throw(ValueError("boom")))
 
     class _Conv:
@@ -1179,7 +1179,7 @@ def test_chat_first_turn_mcp_banner_is_diverted_to_activity_log(
             raise EOFError from None
     monkeypatch.setattr(builtins, "input", typed)
     monkeypatch.setattr("napmem.cli.main._build_openhands_agent", lambda resolved: object())
-    monkeypatch.setattr("napmem.cli.main.assemble_episode_from_session",
+    monkeypatch.setattr("napmem.cli.main.assemble_new_events",
                         lambda *a, **k: (_ for _ in ()).throw(ValueError("boom")))
 
     turns = {"n": 0}
@@ -1245,3 +1245,34 @@ def test_nsh_enables_tui_when_no_setting_saved_and_honors_explicit_off(napmem_ho
     monkeypatch.setattr("sys.argv", ["nsh"])
     nsh.main()
     assert "--tui" in seen["argv"]
+
+
+def test_chat_exit_with_no_new_events_skips_extraction(napmem_home: Path, monkeypatch, tmp_path: Path) -> None:
+    """When the cursor says there's nothing new, chat's exit must skip extraction
+    entirely (no rework) and say so."""
+    extraction_ran = {"n": 0}
+
+    class FakeSessionContext:
+        def __enter__(self):
+            class _S:
+                session_id = "sess-done"
+                conversation = _FakeConversation()
+                callback = None
+                recorder = None
+            return _S()
+        def __exit__(self, *exc):
+            return False
+
+    monkeypatch.setattr("napmem.adapters.openhands.captured_conversation", lambda **k: FakeSessionContext())
+    monkeypatch.setattr("napmem.cli.main._build_openhands_agent", lambda resolved: object())
+    # Nothing new to assemble:
+    monkeypatch.setattr("napmem.cli.main.assemble_new_events", lambda *a, **k: (None, 0))
+    monkeypatch.setattr("napmem.cli.main.run_extraction",
+                        lambda *a, **k: extraction_ran.__setitem__("n", extraction_ran["n"] + 1))
+    import builtins
+    monkeypatch.setattr(builtins, "input", lambda prompt="": (_ for _ in ()).throw(EOFError()))
+
+    res = runner.invoke(cli_main.app, ["chat", "--new", "--model", "deepseek/deepseek-chat", "--workspace", str(tmp_path / "ws")])
+    assert res.exit_code == 0, res.output
+    assert "no new events since the last assembly" in res.output
+    assert extraction_ran["n"] == 0

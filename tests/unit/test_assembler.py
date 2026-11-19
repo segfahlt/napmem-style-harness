@@ -62,3 +62,69 @@ def test_supersedes_is_threaded_through(napmem_home: Path):
     second = assemble_episode_from_session(napmem_home, "sess-3", supersedes=first.derived_id)
     assert second.supersedes == first.derived_id
     assert first.verify_integrity()  # untouched
+
+
+# -- per-session cursor: resumed sessions only process new events -----------
+
+
+def test_assemble_new_events_first_run_covers_whole_session(napmem_home: Path):
+    from napmem.derived.assembler import assemble_new_events
+
+    ids = _seed_session(napmem_home, "sess-r", n=3)
+    episode, n_new = assemble_new_events(napmem_home, "sess-r")
+    assert episode is not None and n_new == 3
+    assert sorted(episode.source_event_ids) == sorted(ids)
+
+
+def test_assemble_new_events_skips_when_nothing_new(napmem_home: Path):
+    from napmem.derived.assembler import assemble_new_events
+
+    _seed_session(napmem_home, "sess-r", n=2)
+    ep1, n1 = assemble_new_events(napmem_home, "sess-r")
+    assert ep1 is not None and n1 == 2
+    # Nothing added since: no rework.
+    ep2, n2 = assemble_new_events(napmem_home, "sess-r")
+    assert ep2 is None and n2 == 0
+
+
+def test_assemble_new_events_only_processes_the_delta(napmem_home: Path):
+    from napmem.derived.assembler import assemble_new_events
+    from napmem.recorder import EventRecorder
+    from napmem.events.envelope import EventType
+
+    first = _seed_session(napmem_home, "sess-r", n=2)
+    assemble_new_events(napmem_home, "sess-r")          # cursor after 2 events
+    # Resume: append two more events to the SAME session.
+    rec = EventRecorder(source_harness="openhands", session_id="sess-r", home=napmem_home)
+    added = [rec.record(EventType.MESSAGE_USER, payload={"text": "more"}).event_id for _ in range(2)]
+
+    episode, n_new = assemble_new_events(napmem_home, "sess-r")
+    assert episode is not None and n_new == 2
+    # The new segment references ONLY the newly added events, not the first two.
+    assert sorted(episode.source_event_ids) == sorted(added)
+    assert not (set(episode.source_event_ids) & set(first))
+
+
+def test_cursor_records_episode_history(napmem_home: Path):
+    from napmem.derived.assembler import assemble_new_events
+    from napmem.derived import cursor
+
+    _seed_session(napmem_home, "sess-h", n=1)
+    ep1, _ = assemble_new_events(napmem_home, "sess-h")
+    _seed_session(napmem_home, "sess-h", n=1)  # different recorder; appends
+    ep2, _ = assemble_new_events(napmem_home, "sess-h")
+    assert ep1 is not None and ep2 is not None and ep1.derived_id != ep2.derived_id
+    cur = cursor.get_cursor("sess-h", napmem_home)
+    assert ep1.derived_id in cur["episode_ids"] and ep2.derived_id in cur["episode_ids"]
+    assert cur["last_seq"] >= 2
+
+
+def test_reset_cursor_reprocesses_everything(napmem_home: Path):
+    from napmem.derived.assembler import assemble_new_events
+    from napmem.derived import cursor
+
+    _seed_session(napmem_home, "sess-z", n=3)
+    assemble_new_events(napmem_home, "sess-z")
+    assert cursor.reset_cursor("sess-z", napmem_home) is True
+    ep, n_new = assemble_new_events(napmem_home, "sess-z")
+    assert ep is not None and n_new == 3          # full re-assembly after reset

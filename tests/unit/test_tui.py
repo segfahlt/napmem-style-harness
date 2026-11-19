@@ -785,3 +785,26 @@ def test_context_follows_a_model_switch():
                        cache_write_tokens=0, context_window=4_000_000, response_id="s")
     u2m[sid] = sq
     assert ctx() == "505k/4M (13%)"            # the new model's own measured fill
+
+
+def test_failed_turn_is_visible_not_silently_cleared():
+    """A turn that raises must leave a visible error, not flash and vanish."""
+    def boom(line: str) -> None:
+        raise RuntimeError("provider rejected the request")
+
+    async def run():
+        app = ChatTUI(run_turn=boom, should_exit=lambda line: False)
+        async with app.run_test(size=(100, 30)) as pilot:
+            await pilot.pause()
+            app.query_one("#prompt").value = "go"
+            await pilot.press("enter")
+            for _ in range(200):
+                await pilot.pause(0.02)
+                if not app._busy:
+                    break
+            # The failure is on the status line (not cleared) and in the transcript.
+            assert "provider rejected the request" in str(app.query_one("#status").render())
+            log_text = " ".join(str(w.render()) for w in app.query_one("#log").query(Static))
+            assert "turn failed" in log_text and "provider rejected the request" in log_text
+
+    asyncio.run(run())

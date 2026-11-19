@@ -41,6 +41,8 @@ CHAT_COMMANDS: tuple[ChatCommand, ...] = (
     ChatCommand("/workspaces", "", "list every workspace chat sessions have run in"),
     ChatCommand("/activity", "", "show the file the agent's tool calls / output / reasoning are logged to"),
     ChatCommand("/system-prompt", "", "show the effective system prompt (instructions, guardrails, tools)"),
+    ChatCommand("/mode", "[name]", "switch stance (plan/code/learn/chat); changes the agent's instructions"),
+    ChatCommand("/train", "on|off", "when on, grade each answer after it (captures feedback you'd otherwise forget)"),
     ChatCommand("/archive", "", "park this session so auto-resume stops offering it (undo: napmem sessions archive <id> --unarchive)"),
     ChatCommand("/settings", "[key] [value]", "view/change saved defaults (tui on|off, resume ask|auto|never, workspace <path>)"),
     ChatCommand("/help", "", "show this text"),

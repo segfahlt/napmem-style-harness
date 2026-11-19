@@ -1528,6 +1528,10 @@ def chat(
             "base_prompt": active.system_prompt,
         }
 
+        # /train on|off: when on, grade the answer after each turn (blocking), so
+        # feedback isn't lost in the flow. Off by default; per-session.
+        _train_holder: dict[str, bool] = {"on": False}
+
         def _apply_mode(name: str, *, announce: bool = True) -> None:
             """Switch mode: rebuild the agent's system prompt from base + delta,
             record the switch, and (in a live session) inject a transition line
@@ -1703,6 +1707,14 @@ def chat(
                     else:
                         _apply_mode(arg)
                     continue
+                if stripped == "/train" or stripped.startswith("/train "):
+                    arg = stripped[len("/train"):].strip().lower()
+                    if arg in ("on", "off"):
+                        _train_holder["on"] = arg == "on"
+                        typer.echo(f"training-capture {'on -- I will ask you to grade each answer' if arg == 'on' else 'off'}")
+                    else:
+                        typer.echo(f"training-capture is {'on' if _train_holder['on'] else 'off'} (use /train on|off)")
+                    continue
                 if stripped == "/settings" or stripped.startswith("/settings "):
                     settings_mod.handle_command(stripped[len("/settings"):].strip(), home, typer.echo)
                     continue
@@ -1790,6 +1802,11 @@ def chat(
                         _run_conversation()
                 except Exception as exc:  # noqa: BLE001 - one failed turn must not end the session
                     typer.echo(f"turn failed: {type(exc).__name__}: {exc}", err=True)
+                else:
+                    if _train_holder["on"]:
+                        # Blocking grade prompt (the /train-on capture): one
+                        # keystroke, can't be blown past by accident.
+                        chat_signals_cmd.prompt_grade(home, session.session_id, read_line)
     
         session_id = session.session_id
 

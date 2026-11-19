@@ -420,6 +420,25 @@ class ChatTUI(CollapsibleNavigationMixin, App):
         self._set_status("")
         if self._activity_visible:
             self._poll_activity()
+        # /train on: after each turn, ask for a grade (a modal over the prompt --
+        # "blocking" in that you must grade or skip before your next message).
+        if self._api is not None and getattr(self._api, "train_on", lambda: False)():
+            self._open_grade_menu()
+
+    def _open_grade_menu(self) -> None:
+        from napmem.cli.tui.menu import MenuItem, MenuScreen
+
+        items = [
+            MenuItem("good", value="good", note="5/5"),
+            MenuItem("bad", value="bad", note="1/5"),
+            MenuItem("1", value="1"), MenuItem("2", value="2"), MenuItem("3", value="3"),
+            MenuItem("4", value="4"), MenuItem("5", value="5"),
+            MenuItem("skip", value="skip"),
+        ]
+        self.push_screen(
+            MenuScreen("Grade the last answer", items, hint="training-capture is on (/train off to stop)"),
+            lambda value: self._api.grade(value) if value and value != "skip" else None,
+        )
 
     def _set_status(self, text: str) -> None:
         self.query_one("#status", Static).update(text)

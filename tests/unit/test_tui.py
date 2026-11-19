@@ -900,3 +900,65 @@ def test_mode_menu_switches_and_chip_updates():
             assert "mode: plan" in str(app.query_one("#chip-mode").render())
 
     asyncio.run(run())
+
+
+def test_train_toggle_and_grade_menu_after_turn():
+    """`/train on` makes the app ask for a grade after each turn; the grade is recorded."""
+    grades = []
+
+    class _API:
+        train = {"on": False}
+        def info(self):
+            from napmem.cli.tui.infobar import InfoFields
+            return InfoFields(provider="p", model="m")
+        def mode_name(self):
+            return "default"
+        def menu(self, kind, provider=None):
+            return ("t", [], "")
+        def on_menu_choice(self, value):
+            pass
+        def train_on(self):
+            return self.train["on"]
+        def grade(self, choice):
+            grades.append(choice)
+
+    async def run():
+        app = ChatTUI(run_turn=lambda line: None, should_exit=lambda line: False, api=_API())
+        async with app.run_test(size=(100, 30)) as pilot:
+            await pilot.pause()
+            app._api.train["on"] = True
+            app._finish_turn()             # emulate a completed turn
+            await pilot.pause()
+            from napmem.cli.tui.menu import MenuScreen
+            assert isinstance(app.screen, MenuScreen)   # grade prompt shown
+            app.screen.dismiss("good")
+            await pilot.pause()
+            assert grades == ["good"]
+
+    asyncio.run(run())
+
+
+def test_train_off_does_not_prompt():
+    class _API:
+        def info(self):
+            from napmem.cli.tui.infobar import InfoFields
+            return InfoFields(provider="p", model="m")
+        def mode_name(self):
+            return "default"
+        def menu(self, kind, provider=None):
+            return ("t", [], "")
+        def on_menu_choice(self, value):
+            pass
+        def train_on(self):
+            return False
+
+    async def run():
+        app = ChatTUI(run_turn=lambda line: None, should_exit=lambda line: False, api=_API())
+        async with app.run_test(size=(100, 30)) as pilot:
+            await pilot.pause()
+            before = app.screen
+            app._finish_turn()
+            await pilot.pause()
+            assert app.screen is before     # no grade menu when train is off
+
+    asyncio.run(run())

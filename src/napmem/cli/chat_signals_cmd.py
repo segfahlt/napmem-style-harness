@@ -66,3 +66,33 @@ def handle(stripped: str, home: Path, session_id: str, incognito: bool, reader: 
     else:  # pragma: no cover - guarded by SIGNAL_COMMANDS
         return
     typer.echo(out.message, err=not out.ok)
+
+
+def prompt_grade(home: Path, session_id: str, reader: Callable[..., str]) -> None:
+    """After a turn, ask for a grade and record it (the /train-on capture prompt).
+
+    Blocking by design: one keystroke, and you can't blow past it by accident --
+    which is the whole point (feedback is easy to forget in the flow). ``s``/empty
+    skips, ``g``/``b`` are 5/1, ``1``-``5`` a rating, ``c`` opens a corrected-answer
+    block. Ctrl-C / Ctrl-D cancel the prompt (never the session).
+    """
+    try:
+        ans = reader("grade [g]ood [b]ad [1-5] [c]orrect [s]kip > ").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        typer.echo("")
+        return
+    if ans in ("", "s", "skip"):
+        return
+    if ans in ("g", "good"):
+        out = C.rate_last(home, session_id, 5)
+    elif ans in ("b", "bad"):
+        out = C.rate_last(home, session_id, 1)
+    elif ans.isdigit() and 1 <= int(ans) <= 5:
+        out = C.rate_last(home, session_id, int(ans))
+    elif ans in ("c", "correct"):
+        text = _read_block(reader, "the corrected answer")
+        out = C.correct_last(home, session_id, text) if text else C.Outcome(False, "cancelled: no text given")
+    else:
+        typer.echo("not a grade; skipping")
+        return
+    typer.echo(out.message, err=not out.ok)

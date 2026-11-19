@@ -80,6 +80,8 @@ _HELP_TUI = (
     "  /workspaces      list known workspaces\n"
     "  /activity        show where the agent's working traffic is logged\n"
     "  /system-prompt   show the effective system prompt (instructions, tools)\n"
+    "  /mode [name]     switch stance (plan/code/learn/chat)\n"
+    "  /train on|off    grade each answer after it (captures feedback you'd forget)\n"
     "  /archive         park this session (auto-resume skips it)\n"
     "  /settings        view/change saved defaults (tui, resume, workspace)\n"
     "  exit / quit / Ctrl-C   end the session\n"
@@ -121,6 +123,10 @@ class _Session:
         # only asks it to apply a mode and to report the current one.
         self.apply_mode = apply_mode
         self.current_mode = current_mode or (lambda: "default")
+        # /train on|off capture prompt (per-session): when on, the app asks for a
+        # grade after each turn. Kept here so both /train and the post-turn prompt
+        # read the same flag.
+        self.train_on: dict = {"on": False}
         self.app: ChatTUI | None = None
 
 
@@ -329,6 +335,15 @@ def _handle_line(session: _Session, line: str) -> None:
         elif session.apply_mode is not None:
             session.apply_mode(arg)
         return
+    if stripped == "/train" or stripped.startswith("/train "):
+        arg = stripped[len("/train"):].strip().lower()
+        if arg in ("on", "off"):
+            session.train_on["on"] = arg == "on"
+            _write(session, "training-capture " + ("on -- I'll ask you to grade each answer"
+                                                   if arg == "on" else "off"))
+        else:
+            _write(session, f"training-capture is {'on' if session.train_on['on'] else 'off'} (use /train on|off)")
+        return
     if stripped == "/settings" or stripped.startswith("/settings "):
         from napmem import settings as settings_mod
         settings_mod.handle_command(stripped[len("/settings"):].strip(), session.home,
@@ -464,6 +479,25 @@ class _MenuAPI:
         """Apply a mode from the UI (the caller owns the actual switch)."""
         if self._session.apply_mode is not None:
             self._session.apply_mode(name)
+
+    def train_on(self) -> bool:
+        return bool(getattr(self._session, "train_on", {}).get("on"))
+
+    def grade(self, choice: str) -> None:
+        """Record a grade for the last answer (from the post-turn prompt)."""
+        from napmem import chat_signals as C
+
+        s = self._session
+        sid = getattr(s, "conversation_session_id", "")
+        if choice in ("good", "g"):
+            out = C.rate_last(s.home, sid, 5)
+        elif choice in ("bad", "b"):
+            out = C.rate_last(s.home, sid, 1)
+        elif choice.isdigit() and 1 <= int(choice) <= 5:
+            out = C.rate_last(s.home, sid, int(choice))
+        else:
+            return
+        _write(s, out.message)
 
     def _cost_menu(self):
         from napmem.cli.tui.infobar import cost_breakdown_rows, session_costs

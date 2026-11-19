@@ -1439,6 +1439,22 @@ def chat(
         except Exception:  # noqa: BLE001 - a stale recorded model must not block resume
             pass
 
+    # A resumed session gets a short recap of the last few turns so you have
+    # visual context that you're continuing, not starting fresh. Built from the
+    # session's captured events (best-effort; None if nothing to show).
+    resume_recap_text: Optional[str] = None
+    if resume_session is not None:
+        try:
+            from napmem.recap import render_recap
+
+            resume_recap_text = render_recap(resume_session.session_id, home=home,
+                                             model=active.model)
+        except Exception:  # noqa: BLE001 - a recap is a nicety, never fatal
+            resume_recap_text = None
+        if resume_recap_text and not tui:
+            typer.echo(resume_recap_text)
+            typer.echo("")
+
     activity_enabled = not incognito and (activity_path or "auto") != "off"
     explicit_activity = (
         Path(activity_path).expanduser()
@@ -1651,6 +1667,8 @@ def chat(
             from napmem.cli.tui.session import run_tui_session
             banner = (f"workspace={workdir}  model={active.model}"
                       "  (TUI: 'exit'/Ctrl-C to end, /help for commands, Ctrl-A for agent activity)")
+            if resume_recap_text:
+                banner = resume_recap_text + "\n" + banner
             run_tui_session(
                 conversation=conversation,
                 visualizer=tui_visualizer,

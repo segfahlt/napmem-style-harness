@@ -1,0 +1,88 @@
+"""A short recap of a session's last exchanges, shown when you resume it.
+
+Resuming drops you back into a conversation you may not remember the shape of.
+This reconstructs the last few user/assistant snippets from the session's own
+captured events -- so you get visual context ("here's where we were") without
+replaying the whole history.
+
+Message text is stored as an artifact (not inline), so this reads the artifact
+store the same way extraction does. Everything is best-effort: a missing
+artifact or an unreadable event is skipped, never fatal.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Optional
+
+from napmem.artifacts.render import normalize_content_type, render_artifact_text
+from napmem.artifacts.store import ArtifactStore
+from napmem.config import artifacts_root, napmem_home
+from napmem.events.envelope import EventType
+from napmem.query import iter_all_events
+
+_SNIPPET_CHARS = 160
+
+
+def _message_text(event, store: ArtifactStore) -> str:
+    """The text of a message event: inline payload if present, else its artifact."""
+    payload = getattr(event, "payload", None) or {}
+    inline = payload.get("text") if isinstance(payload, dict) else None
+    if isinstance(inline, str) and inline.strip():
+        return inline.strip()
+    ref = getattr(event, "artifact_ref", None)
+    if ref is None:
+        return ""
+    try:
+        body = store.get(ref.sha256)
+        text = render_artifact_text(normalize_content_type(ref.content_type), body)
+        return (text or "").strip()
+    except Exception:  # noqa: BLE001 - a missing artifact just means no snippet
+        return ""
+
+
+def _snippet(text: str, limit: int = _SNIPPET_CHARS) -> str:
+    flat = " ".join(text.split())
+    return flat if len(flat) <= limit else flat[: limit - 1] + "…"
+
+
+def last_exchanges(session_id: str, home: Optional[Path] = None,
+                   limit: int = 4) -> list[tuple[str, str]]:
+    """``[(role, snippet), ...]`` for the last ``limit`` messages of a session.
+
+    ``role`` is ``"you"`` or ``"assistant"``. Oldest first, so it reads in order.
+    """
+    home = home or napmem_home()
+    store = ArtifactStore(artifacts_root(home))
+    msgs: list[tuple[str, str]] = []
+    for e in iter_all_events(home):
+        if getattr(e, "session_id", None) != session_id:
+            continue
+        if e.event_type == EventType.MESSAGE_USER:
+            role = "you"
+        elif e.event_type == EventType.MESSAGE_ASSISTANT:
+            role = "assistant"
+        else:
+            continue
+        text = _message_text(e, store)
+        if text:
+            msgs.append((role, _snippet(text)))
+    return msgs[-limit:]
+
+
+def render_recap(session_id: str, home: Optional[Path] = None,
+                 limit: int = 4, model: str = "") -> Optional[str]:
+    """A small multi-line recap banner, or ``None`` if there's nothing to show."""
+    exchanges = last_exchanges(session_id, home=home, limit=limit)
+    if not exchanges:
+        return None
+    head = f"── resuming session {session_id[:8]}"
+    if model:
+        head += f"  ·  {model}"
+    head += " ──"
+    lines = [head]
+    for role, snippet in exchanges:
+        label = "you     " if role == "you" else "agent   "
+        lines.append(f"  {label}│ {snippet}")
+    lines.append("  (full history is intact — this is just the last few turns)")
+    return "\n".join(lines)

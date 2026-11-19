@@ -2291,8 +2291,8 @@ dev = [
 requires-dist = [
     { name = "boto3", marker = "extra == 's3'", specifier = ">=1.44.4" },
     { name = "mcp", marker = "extra == 'mcp'", specifier = ">=1.0,<2" },
-    { name = "openhands-sdk", marker = "extra == 'openhands'" },
-    { name = "openhands-tools", marker = "extra == 'openhands'" },
+    { name = "openhands-sdk", marker = "extra == 'openhands'", specifier = ">=1.41" },
+    { name = "openhands-tools", marker = "extra == 'openhands'", specifier = ">=1.41" },
     { name = "prompt-toolkit", marker = "extra == 'openhands'", specifier = ">=3" },
     { name = "pydantic", specifier = ">=2.7" },
     { name = "python-ulid", specifier = ">=2.2" },
@@ -2305,8 +2305,8 @@ provides-extras = ["openhands", "s3", "mcp", "tui"]
 [package.metadata.requires-dev]
 dev = [
     { name = "moto", specifier = ">=5.2.5" },
-    { name = "openhands-sdk" },
-    { name = "openhands-tools" },
+    { name = "openhands-sdk", specifier = ">=1.41" },
+    { name = "openhands-tools", specifier = ">=1.41" },
     { name = "prompt-toolkit", specifier = ">=3" },
     { name = "pytest", specifier = ">=8.0" },
     { name = "pytest-cov", specifier = ">=5.0" },

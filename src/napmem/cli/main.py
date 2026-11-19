@@ -1890,7 +1890,7 @@ def status(as_json: bool = typer.Option(False, "--json", help="Machine-readable 
 
 
 @app.command()
-def doctor() -> None:
+def doctor(offline: bool = typer.Option(False, "--offline", help="Skip the SDK update check (no network)")) -> None:
     from napmem import osutil
 
     home = napmem_home()
@@ -1926,6 +1926,19 @@ def doctor() -> None:
         )
     else:
         typer.echo("no orphaned derived segments found")
+
+    # OpenHands SDK versions + update check. Alerts only -- this project does not
+    # auto-upgrade (a past mcp 2.x bump broke memory serve), so we report and
+    # point at the upgrade command.
+    from napmem import versions
+
+    updates = versions.check_for_updates(online=not offline)
+    any_update = False
+    for u in updates:
+        typer.echo(f"{u.package}: {u.status}")
+        any_update = any_update or u.has_update
+    if any_update:
+        typer.echo(f"  {versions.upgrade_hint()}", err=True)
 
 
 if __name__ == "__main__":

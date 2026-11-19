@@ -14,8 +14,8 @@ dependencies = [
 
 [project.optional-dependencies]
 openhands = [
-    "openhands-sdk",
-    "openhands-tools",
+    "openhands-sdk>=1.41",
+    "openhands-tools>=1.41",
     "prompt-toolkit>=3",
 ]
 s3 = [
@@ -37,8 +37,8 @@ dev = [
     # The daily driver (chat/TUI) needs the OpenHands SDK. It stays an optional
     # extra for end users (`napmem[openhands]`), but including it here makes
     # plain `uv run napmem chat --tui` work without `--extra` flags locally.
-    "openhands-sdk",
-    "openhands-tools",
+    "openhands-sdk>=1.41",
+    "openhands-tools>=1.41",
     "prompt-toolkit>=3",
 ]
 

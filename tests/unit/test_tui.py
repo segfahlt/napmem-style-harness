@@ -707,7 +707,7 @@ def test_session_costs_breaks_down_per_model_and_sums():
     from napmem.cli.tui.infobar import cost_breakdown_rows, session_costs
     sc = session_costs(_fake_state_two_models())
     assert sc.multi_model is True
-    assert round(sc.total, 4) == round(0.053, 4)             # summed across models
+    assert round(sc.total, 4) == round(0.033, 4)             # summed across models
     rows = cost_breakdown_rows(sc)
     labels = [r[0] for r in rows]
     assert "openai/subq-savant-1.4" in labels and "deepseek/deepseek-chat" in labels
@@ -718,7 +718,7 @@ def test_session_costs_breaks_down_per_model_and_sums():
 
 def test_context_usage_cost_is_the_session_total():
     from napmem.cli.tui.infobar import context_usage
-    assert round(context_usage(_fake_state_two_models()).cost, 4) == round(0.053, 4)
+    assert round(context_usage(_fake_state_two_models()).cost, 4) == round(0.033, 4)
 
 
 def test_cost_chip_opens_session_cost_menu():
@@ -962,3 +962,49 @@ def test_train_off_does_not_prompt():
             assert app.screen is before     # no grade menu when train is off
 
     asyncio.run(run())
+
+
+def test_recompute_cost_prices_cache_hits_at_cached_rate():
+    """The SDK prices cache hits at the full input rate (no cached-cost field),
+    over-counting heavily-cached sessions. For a known model we recompute from
+    per-turn usage with the cached rate."""
+    from openhands.sdk.llm.utils.metrics import Metrics
+    from napmem.cli.tui.infobar import recompute_cost
+
+    m = Metrics(model_name="openai/subq-savant-1.4")
+    # two turns: 1M prompt each, 900k cached, 100k output
+    for i in range(2):
+        m.add_token_usage(prompt_tokens=1_000_000, completion_tokens=100_000,
+                          cache_read_tokens=900_000, cache_write_tokens=0,
+                          context_window=4_000_000, response_id=f"r{i}")
+        m.add_cost(1_000_000 * 1e-7 + 100_000 * 5e-7)   # SDK: all input at full rate
+
+    sdk_total = m.accumulated_cost
+    fixed = recompute_cost(m, "openai/subq-savant-1.4")
+    # expected: per turn (100k*1e-7 + 900k*1e-8 + 100k*5e-7) * 2 = 0.138
+    assert fixed == pytest.approx(0.138, rel=1e-6)
+    assert fixed < sdk_total                      # cache-aware is cheaper
+    # unknown model -> None (caller falls back to the SDK total)
+    assert recompute_cost(m, "some/unknown-model") is None
+
+
+def test_session_costs_uses_recomputed_cost_for_known_model():
+    from openhands.sdk.llm.utils.metrics import Metrics
+    from napmem.cli.tui.infobar import session_costs
+
+    m = Metrics(model_name="openai/subq-savant-1.4")
+    m.add_token_usage(prompt_tokens=1_000_000, completion_tokens=0, cache_read_tokens=1_000_000,
+                      cache_write_tokens=0, context_window=4_000_000, response_id="r")
+    m.add_cost(1_000_000 * 1e-7)  # SDK charged 0.10 for fully-cached input
+
+    class _Stats:
+        usage_to_metrics = {"model:subq-subq-savant-1.4": m}
+        def get_combined_metrics(self):
+            return m
+
+    class _State:
+        stats = _Stats()
+
+    sc = session_costs(_State())
+    # fully cached 1M input at $0.01/1M = 0.01, not the SDK's 0.10
+    assert sc.total == pytest.approx(0.01, rel=1e-6)

@@ -109,6 +109,12 @@ class ModelKnowledge:
     # LLM-kwarg defaults applied when the user hasn't tuned them (overrides the
     # SDK/hardcoded defaults in build_llm).
     llm_defaults: dict[str, Any] = field(default_factory=dict)
+    # Per-token prices used to *recompute* an accurate cost from recorded usage
+    # (the SDK's own accumulation prices cache hits at the full input rate,
+    # because the LLM has no cached-input cost field). None = unknown.
+    input_cost_per_token: Optional[float] = None
+    cached_input_cost_per_token: Optional[float] = None
+    output_cost_per_token: Optional[float] = None
 
 
 # A ParamSpec whose value is fixed by the provider (min == max, single choice).
@@ -143,6 +149,9 @@ KNOWN_MODELS: dict[str, ModelKnowledge] = {
             "input_cost_per_token": 1.0e-7,
             "output_cost_per_token": 5.0e-7,
         },
+        input_cost_per_token=1.0e-7,
+        cached_input_cost_per_token=1.0e-8,
+        output_cost_per_token=5.0e-7,
     ),
     # Any other Savant tag SubQ lists resolves to the same family defaults.
     "subq/subq-savant-latest": ModelKnowledge(
@@ -163,6 +172,9 @@ KNOWN_MODELS: dict[str, ModelKnowledge] = {
             "input_cost_per_token": 1.0e-7,
             "output_cost_per_token": 5.0e-7,
         },
+        input_cost_per_token=1.0e-7,
+        cached_input_cost_per_token=1.0e-8,
+        output_cost_per_token=5.0e-7,
     ),
 }
 

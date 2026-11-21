@@ -106,6 +106,49 @@ def _friendly_model(model: str) -> str:
     return model or "?"
 
 
+def recompute_cost(metrics: Any, model: str) -> Optional[float]:
+    """Recompute a model's cost correctly from recorded usage, if prices are known.
+
+    The SDK's ``accumulated_cost`` prices *every* prompt token at the input rate
+    -- including cache hits -- because ``LLM`` has no cached-input cost field. So
+    a session heavy on prompt caching is badly over-counted (e.g. SubQ showing
+    ~$17 when the provider bills ~$3). When we know the model's per-token prices
+    (:data:`napmem.model_params.KNOWN_MODELS`), recompute from the per-turn
+    ``TokenUsage`` (which keeps ``cache_read_tokens``):
+
+        (prompt - cached) * input + cached * cached_input + completion * output
+
+    Returns ``None`` when the model's prices aren't known, so the caller falls
+    back to the SDK's own ``accumulated_cost``.
+    """
+    try:
+        from napmem.model_params import KNOWN_MODELS
+
+        kn = KNOWN_MODELS.get(model)
+        if kn is None:
+            # metrics.model_name is the litellm form (e.g. openai/subq-savant-1.4)
+            # while KNOWN_MODELS is keyed by the canonical provider/id -- match by
+            # the trailing model id so the lookup still finds it.
+            tail = model.split("/", 1)[-1]
+            kn = next((v for k, v in KNOWN_MODELS.items() if k.split("/", 1)[-1] == tail), None)
+        if kn is None or kn.input_cost_per_token is None or kn.output_cost_per_token is None:
+            return None
+        cached_rate = kn.cached_input_cost_per_token if kn.cached_input_cost_per_token is not None else kn.input_cost_per_token
+        total = 0.0
+        usages = getattr(metrics, "token_usages", None) or []
+        for u in usages:
+            pt = int(getattr(u, "prompt_tokens", 0) or 0)
+            ct = int(getattr(u, "completion_tokens", 0) or 0)
+            cr = int(getattr(u, "cache_read_tokens", 0) or 0)
+            cr = min(cr, pt)                      # never price more cached than was sent
+            total += (pt - cr) * kn.input_cost_per_token
+            total += cr * cached_rate
+            total += ct * kn.output_cost_per_token
+        return total if usages else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def session_costs(state: Any) -> SessionCost:
     """Per-model cost/token breakdown from the conversation's usage metrics.
 
@@ -113,6 +156,8 @@ def session_costs(state: Any) -> SessionCost:
     SDK keeps a separate ``Metrics`` per model in ``stats.usage_to_metrics``.
     We read them all and assemble one entry per model, plus (via ``.total``) the
     summed session cost -- which stays correct across a mid-session model switch.
+    Cost is recomputed from usage when the model's prices are known (so cache
+    hits are priced correctly), else the SDK's ``accumulated_cost``.
     Blanket try: a metrics shape change must degrade to "unknown", not crash.
     """
     per_model: list[ModelCost] = []
@@ -125,9 +170,12 @@ def session_costs(state: Any) -> SessionCost:
             try:
                 model = getattr(metrics, "model_name", "") or "?"
                 acc = getattr(metrics, "accumulated_token_usage", None)
+                cost = recompute_cost(metrics, model)
+                if cost is None:
+                    cost = float(getattr(metrics, "accumulated_cost", 0.0) or 0.0)
                 per_model.append(ModelCost(
                     model=_friendly_model(model),
-                    cost=float(getattr(metrics, "accumulated_cost", 0.0) or 0.0),
+                    cost=cost,
                     prompt_tokens=int(getattr(acc, "prompt_tokens", 0) or 0) if acc else 0,
                     completion_tokens=int(getattr(acc, "completion_tokens", 0) or 0) if acc else 0,
                     cache_read_tokens=int(getattr(acc, "cache_read_tokens", 0) or 0) if acc else 0,

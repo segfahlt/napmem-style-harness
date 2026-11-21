@@ -55,3 +55,23 @@ def test_snippet_truncates_long_text(napmem_home: Path):
     _seed(napmem_home, "s2", [("you", long)])
     got = last_exchanges("s2", home=napmem_home)
     assert len(got[0][1]) <= 160 and got[0][1].endswith("…")
+
+
+def test_render_recap_text_is_styled_and_wrapped(napmem_home: Path):
+    from napmem.recap import render_recap_text
+    _seed(napmem_home, "s10", [("you", "a short question"),
+                               ("assistant", "a very long answer " * 20)])
+    t = render_recap_text("s10", home=napmem_home, model="p/m", width=50)
+    assert t is not None
+    assert t.spans                                     # styled, not plain
+    styles = {str(s.style) for s in t.spans}
+    assert any("#ffe165" in s for s in styles)          # you = gold
+    assert any("#5cc8ff" in s for s in styles)          # agent = blue
+    # long answer wraps: no physical line exceeds the requested width
+    for line in t.plain.splitlines():
+        assert len(line) <= 52                          # width + small slack
+
+
+def test_render_recap_text_none_when_empty(napmem_home: Path):
+    from napmem.recap import render_recap_text
+    assert render_recap_text("nothing-here", home=napmem_home) is None

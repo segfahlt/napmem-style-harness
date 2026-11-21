@@ -613,6 +613,7 @@ def run_tui_session(
     on_model_change: Optional[Any] = None,
     apply_mode: Optional[Any] = None,
     current_mode: Optional[Any] = None,
+    recap: Optional[Any] = None,
 ) -> None:
     """Drive an interactive TUI session until the user exits.
 
@@ -680,6 +681,7 @@ def run_tui_session(
         visualizer=visualizer,
         activity_path=getattr(activity, "path", None) if activity is not None and activity.enabled else None,
         api=api,
+        recap=recap,
     )
     session.app = app
     app.run()

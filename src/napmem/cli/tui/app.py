@@ -95,6 +95,7 @@ class ChatTUI(CollapsibleNavigationMixin, App):
     CSS = """
     Screen { layout: vertical; }
     #log { height: 1fr; padding: 0 1; }
+    .recap { background: $boost; border-left: thick $accent; padding: 0 1; margin: 0 0 1 0; }
     #activity {
         height: 40%;
         padding: 0 1;
@@ -134,6 +135,7 @@ class ChatTUI(CollapsibleNavigationMixin, App):
         activity_path: Optional[Path] = None,
         info_text: Any | None = None,
         api: Any | None = None,
+        recap: Any | None = None,
     ) -> None:
         super().__init__()
         self._run_turn = run_turn
@@ -144,6 +146,7 @@ class ChatTUI(CollapsibleNavigationMixin, App):
         self._activity_path = activity_path
         self._info_text = info_text
         self._api = api
+        self._recap = recap
         self._activity_visible = False
         self._activity_pos = 0          # bytes of the file already shown
         self._activity_timer = None
@@ -171,6 +174,10 @@ class ChatTUI(CollapsibleNavigationMixin, App):
     def on_mount(self) -> None:
         self._ui_thread_id = threading.get_ident()
         log = self.query_one("#log", VerticalScroll)
+        if self._recap is not None:
+            # Its own widget so it wraps to the log width and keeps its styles,
+            # rather than being flattened into the plain banner string.
+            log.mount(Static(self._recap, markup=False, classes="recap"))
         if self._banner:
             log.mount(Static(self._banner, markup=False))
         if self._visualizer is not None:

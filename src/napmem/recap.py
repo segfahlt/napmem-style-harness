@@ -86,3 +86,45 @@ def render_recap(session_id: str, home: Optional[Path] = None,
         lines.append(f"  {label}│ {snippet}")
     lines.append("  (full history is intact — this is just the last few turns)")
     return "\n".join(lines)
+
+
+def render_recap_text(session_id: str, home: Optional[Path] = None,
+                      limit: int = 4, model: str = "", width: int = 80):
+    """The recap as a styled ``rich.text.Text`` for the TUI (colored, wrapped).
+
+    Role labels are colored (you = gold, agent = blue, matching the transcript)
+    and each snippet is wrapped to ``width`` with a hanging indent so a long
+    line stays readable instead of running off. Returns ``None`` when empty.
+    """
+    from rich.text import Text
+
+    exchanges = last_exchanges(session_id, home=home, limit=limit)
+    if not exchanges:
+        return None
+
+    t = Text()
+    head = f" resuming session {session_id[:8]}"
+    if model:
+        head += f"  ·  {model} "
+    head_line = head.ljust(max(len(head), width - 1), "─")
+    t.append(head_line[: max(len(head), width - 1)], style="bold #5f87af")
+    t.append("\n")
+    for role, snippet in exchanges:
+        label = "you  " if role == "you" else "agent"
+        color = "#ffe165" if role == "you" else "#5cc8ff"
+        t.append(f" {label} ", style=f"bold {color}")
+        t.append("│ ", style="#727987")
+        # wrap the snippet with a hanging indent aligned under the text column
+        indent = " " * 8
+        remaining = snippet
+        avail = max(20, width - 8)
+        first = True
+        while remaining:
+            chunk, remaining = remaining[:avail], remaining[avail:]
+            if not first:
+                t.append(indent)
+            t.append(chunk, style="#c9d1d9")
+            t.append("\n")
+            first = False
+    t.append(" (history is intact; this is the last few turns)\n", style="#727987")
+    return t

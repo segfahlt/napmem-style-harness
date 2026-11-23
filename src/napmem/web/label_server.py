@@ -197,9 +197,10 @@ def serve(home: Optional[Path] = None, host: str = "127.0.0.1", port: int = 8765
     print(f"labelling page at {url}  (Ctrl-C to stop)")
     if open_browser:
         try:
-            import webbrowser
+            from napmem.osutil import open_url
 
-            threading.Timer(0.4, lambda: webbrowser.open(url)).start()
+            # Delay a touch so the server is listening before the browser hits it.
+            threading.Timer(0.4, lambda: open_url(url)).start()
         except Exception:  # noqa: BLE001
             pass
     try:

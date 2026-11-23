@@ -122,6 +122,59 @@ def describe_platform() -> str:
     return f"{flavor}, Python {platform.python_version()}"
 
 
+def open_url(url: str) -> bool:
+    """Open ``url`` in the user's default browser. Returns True if a launch ran.
+
+    ``webbrowser.open`` often can't reach a browser from WSL or a headless
+    server, so this prefers the platform's real opener: WSL hands off to Windows
+    (``wslview`` / ``cmd.exe start`` / ``explorer.exe``), macOS uses ``open``,
+    Linux ``xdg-open``. Best-effort: returns False if nothing worked (the caller
+    still prints the URL for the user to click).
+    """
+    import shutil
+    import subprocess
+
+    def _run(argv: list[str]) -> bool:
+        try:
+            subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return True
+        except Exception:  # noqa: BLE001
+            return False
+
+    if IS_WINDOWS:
+        try:
+            os.startfile(url)  # type: ignore[attr-defined]  # the native Windows way
+            return True
+        except Exception:  # noqa: BLE001
+            return False
+    if is_wsl():
+        # Prefer wslview (wslu) if installed; else hand the URL to Windows.
+        if shutil.which("wslview"):
+            return _run(["wslview", url])
+        if shutil.which("cmd.exe"):
+            # `start "" URL` -- the empty title arg keeps start from treating
+            # the URL as a window title. cwd must be a Windows path.
+            try:
+                subprocess.Popen(["cmd.exe", "/c", "start", "", url],
+                                 cwd="/mnt/c/", stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL)
+                return True
+            except Exception:  # noqa: BLE001
+                pass
+        if shutil.which("explorer.exe"):
+            return _run(["explorer.exe", url])
+        return False
+    opener = "open" if sys.platform == "darwin" else "xdg-open"
+    if shutil.which(opener):
+        return _run([opener, url])
+    try:
+        import webbrowser
+
+        return webbrowser.open(url)
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def home_boundary_warning(home: Path, *, wsl: bool | None = None, windows: bool | None = None) -> str | None:
     """A warning if ``home`` sits across the Windows/WSL boundary, else None.
 

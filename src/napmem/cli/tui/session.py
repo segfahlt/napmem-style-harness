@@ -83,6 +83,7 @@ _HELP_TUI = (
     "  /system-prompt   show the effective system prompt (instructions, tools)\n"
     "  /mode [name]     switch stance (plan/code/learn/chat)\n"
     "  /train on|off    grade each answer after it (captures feedback you'd forget)\n"
+    "  /label-web       open the labelling page in your browser\n"
     "  /archive         park this session (auto-resume skips it)\n"
     "  /settings        view/change saved defaults (tui, resume, workspace)\n"
     "  exit / quit / Ctrl-C   end the session\n"
@@ -344,6 +345,10 @@ def _handle_line(session: _Session, line: str) -> None:
                                                    if arg == "on" else "off"))
         else:
             _write(session, f"training-capture is {'on' if session.train_on['on'] else 'off'} (use /train on|off)")
+        return
+    if stripped == "/label-web":
+        from napmem.web.label_server import open_label_web
+        open_label_web(session.home, say=lambda t: _write(session, t))
         return
     if stripped == "/settings" or stripped.startswith("/settings "):
         from napmem import settings as settings_mod

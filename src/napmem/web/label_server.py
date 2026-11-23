@@ -209,3 +209,61 @@ def serve(home: Optional[Path] = None, host: str = "127.0.0.1", port: int = 8765
         print("\nstopped")
     finally:
         server.server_close()
+
+
+def start_background(home: Optional[Path] = None, host: str = "127.0.0.1",
+                     port: int = 8765, open_browser: bool = True):
+    """Start the labelling server on a daemon thread and return ``(server, url)``.
+
+    For opening the page from inside a running session (``/label-web``) without
+    blocking it. Raises ``OSError`` if the port is already in use -- the caller
+    can then just open the URL (a server is presumably already running there).
+    Stop it with ``server.shutdown()``; the daemon thread dies with the process.
+    """
+    server = make_server(home, host, port)
+    addr, actual_port = server.server_address[:2]
+    url = f"http://{addr}:{actual_port}/"
+    thread = threading.Thread(target=server.serve_forever, daemon=True,
+                              name="napmem-label-web")
+    thread.start()
+    if open_browser:
+        try:
+            from napmem.osutil import open_url
+
+            threading.Timer(0.4, lambda: open_url(url)).start()
+        except Exception:  # noqa: BLE001
+            pass
+    return server, url
+
+
+# One background server per process, so /label-web twice doesn't fight for the port.
+_running: dict = {}
+
+
+def open_label_web(home: Optional[Path] = None, port: int = 8765,
+                   say=print) -> str:
+    """Start (once) the labelling page in the background and open it. Returns the URL.
+
+    Safe to call repeatedly: reuses the server already started in this process,
+    and if the port is taken by another process it just opens the URL. ``say``
+    is the front-end's output sink (echo / transcript writer).
+    """
+    from napmem.osutil import open_url
+
+    if "server" in _running:
+        url = _running["url"]
+        open_url(url)
+        say(f"labelling page (already running): {url}")
+        return url
+    try:
+        server, url = start_background(home, port=port, open_browser=True)
+        _running["server"] = server
+        _running["url"] = url
+        say(f"labelling page started at {url}  (close this session to stop it)")
+        return url
+    except OSError:
+        # Port already served by something else -- just open it.
+        url = f"http://127.0.0.1:{port}/"
+        open_url(url)
+        say(f"labelling page already served at {url} -- opened it")
+        return url

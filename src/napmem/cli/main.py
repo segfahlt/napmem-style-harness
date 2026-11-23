@@ -1837,6 +1837,10 @@ def chat(
                     else:
                         typer.echo(f"training-capture is {'on' if _train_holder['on'] else 'off'} (use /train on|off)")
                     continue
+                if stripped == "/label-web":
+                    from napmem.web.label_server import open_label_web
+                    open_label_web(home, say=typer.echo)
+                    continue
                 if stripped == "/settings" or stripped.startswith("/settings "):
                     settings_mod.handle_command(stripped[len("/settings"):].strip(), home, typer.echo)
                     continue

@@ -1,11 +1,11 @@
-# Memory model: how AGENTS.md maps onto the code
+# Memory model: how Agents.md maps onto the code
 
-AGENTS.md specifies four tiers (raw evidence, atomic records, topic tracks, scoped
+Agents.md specifies four tiers (raw evidence, atomic records, topic tracks, scoped
 profiles), reconciliation rules, and read-only agent tools. All three are now
 implemented on top of the immutable derived layer. This page maps them and says what is
 and is not covered (checked 2026-11-18).
 
-| AGENTS.md tier | Implemented as | Where |
+| Agents.md tier | Implemented as | Where |
 |---|---|---|
 | Raw evidence | `EventEnvelope` in `events/v1`, artifacts in `artifacts/v1` | built; immutable; synced |
 | Atomic memory records (facts, events, instructions, preferences, decisions, goals, constraints) | `DerivedRecord` nodes with `node_type` in those seven values, a **scope**, a statement kind (`explicit` / `inferred`), optional `key`, `topic` and validity window, and provenance (`source_event_ids`, required and checked to exist) | `napmem.memory.records`; `napmem memory remember` |
@@ -23,7 +23,7 @@ Nothing is edited or deleted. "Update", "merge", "supersede" and "retire" each w
 record whose `supersedes` points at the old one; the **current** set is the records nothing
 supersedes. Old records stay on disk, byte for byte (tested).
 
-| AGENTS.md operation | Behaviour |
+| Agents.md operation | Behaviour |
 |---|---|
 | Store | No similar current record in the same scope and type: a new record |
 | Skip duplicate | Same words (case/punctuation-insensitive), no new evidence: nothing written |
@@ -44,7 +44,7 @@ Temporal validity: `valid_from` / `valid_until`; expired records are hidden unle
 All read-only, bounded, scrubbed, and they hide `sensitive`/`excluded` data (records inherit
 classification from their source events).
 
-| AGENTS.md tool | Implemented as |
+| Agents.md tool | Implemented as |
 |---|---|
 | `search_evidence` / `get_evidence` | same names |
 | `search_records` / `get_records` | same names (derived records, including memory records) |
@@ -57,7 +57,10 @@ classification from their source events).
 
 ## Gaps that remain
 
-1. **Manually marked episode boundaries.** An episode is still one whole session.
+1. **Manually marked episode boundaries.** Episodes are either a whole session
+   (`episodes assemble`) or the events since the last assembly (written when `chat`
+   exits cleanly); you cannot
+   mark a boundary yourself.
 2. **Automatic reconciliation from extraction.** Records come from `remember` / `propose_record`,
    not yet automatically from `episodes extract`.
 3. **Semantic matching.** Duplicate and near-duplicate detection is lexical (normalised words,

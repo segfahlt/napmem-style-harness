@@ -3,10 +3,10 @@
 > **Status (2026-11-18): the training *pipeline around* a trainer exists; the trainer
 > itself does not.** There is no QLoRA/PEFT code in this repository, nothing has been
 > trained, and nothing here fakes a result. `napmem train run` with the default backend
-> says so and exits. What is built and tested is everything AGENTS.md requires *around*
+> says so and exits. What is built and tested is everything Agents.md requires *around*
 > training, so that when a real backend is added, nothing unsafe can happen.
 
-AGENTS.md "Training Strategy": do not train until capture, synchronization, dataset
+Agents.md "Training Strategy": do not train until capture, synchronization, dataset
 validation and a permanent evaluation suite work; start with small specialised models or
 parameter-efficient adapters (memory navigation, context compilation, routing, personal
 evaluation, style); prefer supervised fine-tuning and preference optimisation before RL;
@@ -52,7 +52,7 @@ registrations, evaluations, shadow runs, rejections, promotions and rollbacks. A
 active for a purpose only through `napmem models promote <id> --confirm`, which **re-checks every
 gate** and then requires a human `--confirm`. There is no automatic promotion path.
 
-| Gate (AGENTS.md "Promotion flow") | Rule |
+| Gate (Agents.md "Promotion flow") | Rule |
 |---|---|
 | Held-out evaluation | Required suite kinds (`permanent` always; default also `regression`, `safety`) |
 | No contamination | An evaluation records the example ids it ran on. They must all be in the `eval/` split of the named dataset, and none may be an example the candidate was trained on (in the dataset it was trained on). Contaminated, malformed or tainted-dataset evaluations are **refused at record time** |
@@ -92,12 +92,15 @@ Evaluation report (JSON): `suite`, `kind`, `dataset` (`name@version`), `example_
 4. **Choice of base model**, an open-weight 7B-8B model you are permitted to fine-tune (a license review is yours).
 5. **Phase 5 items**: routing/personal-evaluator models, stronger coding-outcome capture, preference
    optimisation and narrowly scoped RL. They reuse this same dataset -> job -> candidate -> gates path.
-6. **`/train-on` capture prompt in `nsh`** (idea, not built): an in-session toggle (`/train on` / `/train off`)
+6. **`/train-on` capture prompt** (**built**: `/train on|off`; see the spec below for what differs): an in-session toggle (`/train on` / `/train off`)
    that, when on, prompts for a grade (good / bad / rate / correct) after each turn so valuable feedback is not
    lost in the flow of work. It would reuse the existing feedback-signal events and storage -- only the *prompting*
    is new -- feeding item 2 above. Decisions: the prompt is **blocking** (you must grade or explicitly skip before
    the next turn -- impossible to blow past accidentally); toggle is per-session by default.
-7. **Model/version provenance surfaced on episodes and datasets.** Today the raw event stream records
+7. **Model/version provenance surfaced on episodes and datasets.** (*Partly built since this was written*:
+   episodes now roll up `models`/`providers`, and the metadata event carries `sdk_version`; still missing are a
+   provider-reported `model_version` and carrying provenance into dataset products. See the spec below.)
+   Originally: the raw event stream records
    `model`, `provider` and `profile_name` (a `MODEL_REQUEST_METADATA` event at conversation start, and again on
    each `/profile` or `/model` switch with a `reason`), so *which model was active when* is recoverable -- but an
    assembled episode stores only `session_ids` in its content, so "what made this episode" requires walking its
@@ -116,7 +119,7 @@ reported "not ready". Check `napmem train preflight` before planning a run; trai
 
 ## Safety properties (and how they are tested)
 
-`tests/unit/test_models_training.py` (56 tests): every gate in both directions; tamper detection of the registry
+`tests/unit/test_models_training.py` (58 tests): every gate in both directions; tamper detection of the registry
 chain; contamination refusal including the realistic case of an identical conversation appearing in a later eval
 split; the trainer only ever receiving `train/` files; pause/resume without repeating steps; resume refusing a
 changed spec or a dataset that has since been invalidated; a forged-but-consistent dataset refused through the audit
@@ -127,6 +130,11 @@ confirmed to fail a test.
 
 Goal: stop losing feedback when you're in the flow -- when on, the harness
 prompts for a grade after each turn.
+
+**Status: built**, in line mode and the TUI, with these differences from the
+spec: there is no persisted `train_prompt` setting (the toggle is per-session
+only), no `[n]ote` option after a failed turn, and the TUI grade menu has no
+"correct" choice.
 
 - Toggle: `/train on` / `/train off` in `nsh` (per-session by default;
   optionally persisted via `settings.json` key `train_prompt`).
@@ -163,6 +171,15 @@ record a version.
   surfaces them; missing version degrades to empty.
 
 ## Spec: post-hoc labelling of captured episodes / records
+
+**Superseded by what was built; see `docs/labelling.md` for the real commands.**
+The CLI below was implemented as `napmem labels ...` (`export`, `import`,
+`episode`, `record`, `serve`), not `napmem label ...` (`napmem label` is a
+different command: the ground-truth label for a `decision.made` event). There is
+no `labels.json` index; labels are rebuilt from the derived records (record labels)
+and annotation events (episode verdicts). Record labels are derived data, so they are
+not synced. The rest of this
+section is the original design.
 
 Goal: after capture, go back over what was derived and grade/correct it -- the
 "eligible, labelled data" prerequisite (item 2 above). Two label targets:

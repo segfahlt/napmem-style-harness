@@ -15,15 +15,16 @@ follow when you use more than one environment on the same machine.
 | **GitHub Actions**, `windows-latest` (native Windows) | 3.12 and 3.14 | 468 passed, 22 skipped on both; `napmem doctor` reports `locking: ok` and FTS5 available |
 | **GitHub Actions**, `ubuntu-latest` | 3.12 and 3.14 | 470 passed, 20 skipped on both |
 | Native Windows, the installed `napmem.exe` itself | 3.14.7 | `doctor`, `memory search` (text and `--json`), and a full two-home `sync` push/pull under a path with spaces and accents all exit 0 |
+| **Native Windows, fresh clone, 2026-12-08** (commit 48b1155) | 3.14.7 | uv route: `uv sync --extra openhands --extra tui` from the lock, `uv run napmem doctor` exit 0, TUI imports; `uv tool install --editable ".[openhands,tui]"` gives working `napmem.exe`/`nsh.exe`. pip route: `pip install -e ".[openhands,mcp,s3]"` + `doctor` exit 0, full suite **854 passed, 25 skipped** |
 
 "Native Linux" (not under WSL) is the same code path as WSL: both are Linux kernels
 using the POSIX branch. The CI workflow (`.github/workflows/ci.yml`) runs Linux and
 Windows on GitHub for every push (first fully green run: 2026-11-17). macOS is not
 tested; it uses the POSIX branch and is expected to work.
 
-**Not verified:** a live agent session (a real LLM driving OpenHands tools) on Windows.
-The OpenHands SDK installs and imports there, and the capture adapter is covered by the
-tests, but I did not drive a full model-backed session on native Windows.
+**Not verified by automated runs:** a live agent session (a real LLM driving OpenHands
+tools) on native Windows. The OpenHands SDK installs and imports there, and the capture
+adapter is covered by the tests; the owner has run real sessions on Windows by hand.
 
 ## How the OS differences are handled
 
@@ -61,32 +62,29 @@ and could interleave writes.
 
 ## Install
 
-**Linux / WSL** (see `setup.md` for uv):
+Full walkthrough: `setup.md`. The short version is the same on every OS:
 
-```bash
-uv sync --extra openhands --extra mcp --extra s3
+```powershell
+uv sync --extra openhands --extra tui     # add --extra mcp / --extra s3 as needed
 uv run napmem doctor
 ```
 
-**Windows (PowerShell)**, as verified here with the standard library's venv and pip:
-
-```powershell
-py -3.12 -m venv .venv          # any Python >= 3.12; use py -3.14 etc. as you prefer
-.venv\Scripts\python -m pip install -e ".[openhands,mcp,s3]"
-.venv\Scripts\napmem doctor
-```
-
-`uv` also supports Windows (see its installation docs); I verified the pip route above,
-not uv on Windows. Install the extras together as shown: installing OpenHands and the
-`mcp` extra separately can leave incompatible `fastmcp`/`mcp` versions (the extra pins
-`mcp<2`, because `mcp` 2.x renamed the API the MCP server uses).
+This installs from `uv.lock`, the dependency set CI tests on Windows and Linux. Both uv
+and plain `pip` (`py -m venv .venv` then `.venv\Scripts\python -m pip install -e
+".[openhands,tui,mcp,s3]"`) work on native Windows (verified 2026-12-08; the pip run
+used `.[openhands,mcp,s3]`, see the table above); pip resolves
+fresh rather than from the lock, so it can pick up newer, untested versions. Install the
+extras in one command rather than one at a time, so the resolver sees them together.
 
 ## Running the tests on Windows
 
 ```powershell
-.venv\Scripts\python -m pip install pytest moto
-.venv\Scripts\python -m pytest -q
+uv sync --extra openhands --extra mcp --extra s3 --extra tui
+uv run pytest -q
 ```
+
+(With the pip route: `.venv\Scripts\python -m pip install pytest moto`, then
+`.venv\Scripts\python -m pytest -q`.)
 
 Tests that assert POSIX mode bits skip themselves on Windows. The cross-platform
 guarantees (locks surviving a hard-killed process, live-versus-dead recorder detection,
@@ -109,7 +107,9 @@ conversion on Windows checkouts, is described below):
   minted their own `device_id` and the last write won, splitting one installation's
   events across devices. First-run identity creation is now create-only.
 - **Unpinned `mcp` extra:** a fresh install pulled `mcp` 2.x, which renamed `FastMCP`,
-  breaking `napmem memory serve`. The extra is now `mcp>=1.0,<2`.
+  breaking `napmem memory serve`. The extra was pinned to `mcp<2` at the time; on
+  2026-11-19 the code moved to `mcp>=2` (the server now imports `fastmcp` first and
+  falls back to `mcp`).
 
 ## WSL terminal clipboard (environment, not napmem)
 

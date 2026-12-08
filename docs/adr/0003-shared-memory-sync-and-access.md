@@ -6,7 +6,7 @@
 ## Context
 
 Memory should be usable from several harnesses and plugins and from more than
-one machine. AGENTS.md already fixes the storage shape (local-first, immutable
+one machine. Agents.md already fixes the storage shape (local-first, immutable
 segments, content-addressed artifacts, union by `event_id`). Open questions were
 the object-store provider, what may leave the machine, how other harnesses read
 memory, whether to use embeddings, and what to do about Hindsight.

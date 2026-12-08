@@ -1,6 +1,6 @@
 # Evaluation
 
-AGENTS.md makes an evaluation gate the thing that decides whether anything gets
+Agents.md makes an evaluation gate the thing that decides whether anything gets
 promoted (a decision model, a retrieval method, later a trained model). This
 page records what is measurable **today**. Everything here is read-only: it
 scores recorded evidence and never writes to raw or derived stores.
@@ -58,13 +58,13 @@ extracts*. Until there is, treat `derivation_method="model"` records as proposal
 evaluation data, assigned once and recorded in a hash-chained ledger; evaluation
 examples are written to `eval/` and are excluded from `train/`, including copies of
 their content (`docs/dataset-contract.md`). `napmem datasets audit` proves no overlap.
-This is the data side of the AGENTS.md "permanent and project-specific held-out
+This is the data side of the Agents.md "permanent and project-specific held-out
 evaluations". The promotion registry and gates now exist (`docs/training.md`): they record
 evaluations, refuse contaminated ones, and require beating every baseline plus regression/safety
 checks and shadow runs; the evaluation *tasks* themselves still have to be written against `eval/`.
 
 ## Not built
 
-Held-out task suites and regression/safety/cost suites (AGENTS.md Phases 4-5) do not exist as
+Held-out task suites and regression/safety/cost suites (Agents.md Phases 4-5) do not exist as
 runnable evaluations; the promotion registry that would consume their results does (`docs/training.md`).
 The two evals above are the only ones that run today; nothing is trained yet.

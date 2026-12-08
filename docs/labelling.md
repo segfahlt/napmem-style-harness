@@ -34,12 +34,15 @@ JSON), `GET /api/summary` (`{labelled, pending}`), `POST /api/label` with
 
 ## 2. The TUI review screen — `/label` in `nsh`
 
-Inside a `nsh` session, type `/label` to step through pending targets one at a
-time with one keystrokes:
+Inside a `nsh` session (the full-screen TUI), type `/label` to step through
+pending targets one at a time with one keystroke each. `/label` exists only in
+the TUI: in line mode (`napmem chat`) it is not a command and would be sent to
+the model as an ordinary message.
 
 - `n` / `p` — next / previous
 - episodes: `g` good, `b` bad, `1`-`5` rate
-- records: `c` confirm, `x` reject (wrong), `r` retire (outdated)
+- records: `c` confirm, `x` reject (wrong), `r` retire (outdated), `e` edit
+  (type the corrected text)
 - `q` — quit
 
 ## 3. The CLI (one target at a time)

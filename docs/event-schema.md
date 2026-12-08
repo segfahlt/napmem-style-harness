@@ -48,26 +48,38 @@ segments lean and greppable, and gets free deduplication -- e.g. an
 identical system-prompt string across many sessions collapses to one
 artifact on disk.
 
-## Event types (Phase 1 subset)
+## Event types
+
+The authoritative list is `EventType` in `src/napmem/events/envelope.py`.
 
 ```
 session.started              tool.advertised          patch.rejected
 session.ended                tool.invoked             patch.reverted
 message.user                 tool.completed           command.outcome
-message.assistant             tool.denied              user.correction
-system_prompt.reference       tool.failed              user.rating
-model.request_metadata        patch.proposed
-                               patch.accepted
-                               patch.edited
+message.assistant            tool.denied              user.correction
+system_prompt.reference      tool.failed              user.rating
+model.request_metadata       patch.proposed           mode.switch
+                             patch.accepted
+                             patch.edited
 ```
+
+Plus the decision and memory events (`decision.made`, `decision.labeled`,
+`memory.recalled`, `memory.retained`, below) and the data-governance events
+(`data.invalidated`, `data.eligibility_set`, `data.revoked`, `eval.pinned`,
+further below).
+
+`mode.switch` is recorded when `/mode` changes the chat's stance
+(`docs/modes.md`); payload `{"mode": <new>, "previous": <old>}`.
 
 `command.outcome` carries `payload.category` in `{"command", "build",
 "test", "lint"}`, assigned by a simple substring heuristic
 (`napmem.adapters.base.classify_command_category`) shared across adapters.
 
-Later phases add dataset-inclusion/memory-record concepts, but as of
-`docs/episode-architecture.md` these live in the separate `DerivedRecord`
-schema, not as new `EventType` values here -- raw capture stays untouched.
+Episodes, nodes, relationships and memory records live in the separate
+`DerivedRecord` schema (`docs/episode-architecture.md`), not as `EventType`
+values here. Dataset governance, by contrast, *is* recorded as raw annotation
+events (the data-governance types below), so it syncs along with the raw
+events (derived data is never synced; ADR 0003).
 
 ## Data-governance events
 
@@ -254,7 +266,7 @@ never read, let alone rewrite, an existing event's bytes. Each call appends
 a brand-new envelope whose `references` list is `[target_event_id]`, with
 `event_type` one of `patch.accepted`, `patch.rejected`, `patch.edited`,
 `user.correction`, `user.rating`, or (for decisions) `decision.labeled`. This is the direct implementation of
-AGENTS.md's "corrections are new events referencing earlier events, never
+Agents.md's "corrections are new events referencing earlier events, never
 in-place mutation."
 
 Each annotation call mints its own fresh, one-shot `session_id` -- an
@@ -268,6 +280,6 @@ relationship if ever needed).
 `schema_version` is currently `1`. Backward-incompatible changes to the
 envelope shape bump this field; nothing in napmem is permitted to silently
 reinterpret an old-version event under a new schema's assumptions (per
-AGENTS.md's "use migrations; never silently reinterpret old events").
+Agents.md's "use migrations; never silently reinterpret old events").
 Phase 1 has no migration tooling yet since there is only ever one schema
 version so far -- this section will grow when that changes.

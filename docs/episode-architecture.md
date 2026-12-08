@@ -113,7 +113,7 @@ fields `NapMemCaptureRedesign.md` requires of every derived artifact:
 | `device_id`, `seq`, `produced_at`, `source_harness` | Same identity/ordering discipline as raw events, but in the derived tree's own namespace (see below). `source_harness` is `"napmem-cli"` for CLI-driven entries. |
 | `source_event_ids` | Raw provenance: which `EventEnvelope.event_id`s this record is grounded in. |
 | `source_derived_ids` | Derived provenance: which other `DerivedRecord`s this one cites (e.g. a `relationship` pointing at two `node`s). |
-| `derivation_method` | `"manual"` \| `"heuristic"` \| `"model"`. Phase 1 of this layer only exercises `manual` (CLI-driven) and `heuristic` (the default assembler); `"model"` is reserved for a future automated-extraction step, not implemented yet. |
+| `derivation_method` | `"manual"` \| `"heuristic"` \| `"model"`. `manual` = CLI-driven, `heuristic` = the assembler, `model` = `napmem episodes extract` (see "Model-based extraction" below). |
 | `derivation_version`, `derivation_tool` | Which heuristic/model produced this, and what version -- so regenerating derived data is traceable. |
 | `content` | Small structured payload. For `node`: `{"node_type": ..., ...}`. For `relationship`: `{"relationship_type": ..., "from_id": ..., "from_kind": ..., "to_id": ..., "to_kind": ..., "reason": ...}`. For `episode`: `{"session_ids": [...], "note": ...}`. |
 | `artifact_ref` | Large content, same content-addressed store as raw events (rare for derived records). |
@@ -179,10 +179,13 @@ through a different function, never a migration.
 
 ## What's implemented now vs. deferred
 
-Implemented (this pass):
+Implemented:
 
 - The full `DerivedRecord` schema, storage, and provenance machinery.
-- The default one-session-to-one-episode assembly heuristic.
+- The default one-session-to-one-episode assembly heuristic, plus the
+  incremental "events since the last assembly" episodes that `chat` writes
+  on exit (below).
+- Model-based extraction (`napmem episodes extract`, below).
 - CLI commands (`episodes assemble/show`, `nodes add`, `relate`) to
   **explicitly** record a node or relationship -- a working write path today
   for a human, or later, an automated enrichment step.
@@ -191,15 +194,14 @@ Implemented (this pass):
 Explicitly deferred, consistent with the redesign doc's own "more advanced
 automated semantic extraction can be deferred if needed":
 
-- **Automated model-based extraction** of objectives/constraints/alternatives
-  from raw events. `derivation_method="model"` exists in the schema so this
-  can be added later without another migration, but no extraction pipeline
-  is implemented now.
-- **Multi-machine sync** of the derived tree -- rides on Phase 2's existing
-  sync plan for raw events (same key-layout philosophy), no new design
-  needed.
-- **A local index / SQLite / graph store** for faster relationship queries
-  -- revisit only if direct scanning proves too slow in practice.
+- **Multi-machine sync** of the derived tree -- deliberately not done:
+  `napmem sync` moves only raw events and artifacts (ADR 0003). Episodes and
+  extractions can be regenerated on another machine; human-written derived
+  records (memory records, record labels, manual nodes/relations) cannot and
+  stay on the machine where they were made.
+- **A graph store / relationship index** for faster relationship queries --
+  revisit only if direct scanning proves too slow. (The memory-search FTS
+  index does cover derived records for keyword search; `docs/memory-model.md`.)
 - **Counterfactual generation** itself -- the redesign doc is explicit that
   the capture system must not aggressively invent counterfactuals; this
   layer only preserves the structure (corrected assumptions, accepted vs.
@@ -321,7 +323,9 @@ Source: `src/napmem/adapters/openhands.py` (`TerminalEchoCallback`,
 deliberately single-turn and verification-only; `chat` is the actual
 daily-driver -- a loop of `send_message`/`run()` (confirmed
 synchronous/blocking against the installed `openhands-sdk`), with a
-`TerminalEchoCallback` printing assistant messages and tool activity live,
+`TerminalEchoCallback` printing assistant answers live (tool calls, output and
+reasoning go to the per-session activity log, `NAPMEM_HOME/activity/`, unless
+`--activity off`),
 appended alongside the existing capture callback via a purely additive
 `extra_callbacks` parameter (so `demo-openhands`, which passes none, is
 unaffected). Terminal-printing bugs are swallowed (logged at debug level),
@@ -347,8 +351,12 @@ recorded at session start, so the raw stream reflects it. `/profiles` lists
 saved profiles; `/help` lists in-session commands.
 
 **Automatic assemble + extract on exit.** Unless `--incognito`, `chat`
-always assembles the session into an episode when it ends (free, local, no
-reason to gate it) and -- unless `--no-extract` -- immediately runs
+assembles an episode when it ends (free, local, no reason to gate it). It
+covers only the events added since the last assembly (a per-session cursor
+in `NAPMEM_HOME/derived_assembly.json`), so each run of a resumed session
+gets its own episode, and a run that added nothing skips assembly and
+extraction. `napmem episodes assemble <session_id>` still builds one episode
+over the whole session. Unless `--no-extract`, it then immediately runs
 extraction against the last-active model/provider (tracked across any
 `/profile` switches), writing directly rather than dry-run. If the episode
 turns out `SENSITIVE`/`EXCLUDED`, the `SensitiveEpisodeError` is caught and

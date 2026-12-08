@@ -1,9 +1,13 @@
-# Modes (design notes)
+# Modes
 
 A *mode* is a named stance the harness adopts for a stretch of a session -- what
 kind of work you're doing -- so the prompt, tools, permissions, and possibly the
-model change together. These are notes from an ongoing design conversation, not
-a built feature.
+model change together.
+
+**Status:** spec v1 below is built (`src/napmem/modes.py`, `/mode` and
+`/system-prompt` in chat, the `mode.switch` event, the TUI mode chip), except
+the two items marked *not built*: restoring the mode on resume, and
+`/system-prompt --raw`. The earlier sections are the design notes it came from.
 
 ## What a mode is (the levers)
 
@@ -75,7 +79,7 @@ stateless) and is not duplicated in history; only the history grows. Tool
 descriptions are part of it, so it shifts slightly when tools materialize or a
 mode changes -- the display should reflect the current mode/tools truthfully.
 
-## Spec v1 (to build)
+## Spec v1 (built)
 
 Scope: a working mode switch in the TUI + line mode, prompt-delta only (tool
 gating deferred -- see below). Goal is the mechanism, then tune prompts.
@@ -92,9 +96,8 @@ gating deferred -- see below). Goal is the mechanism, then tune prompts.
 - Current mode is per-session, held alongside the active model (a
   `_active_holder`-style dict in `chat`, updated on switch). Defaults to
   `default`.
-- Persisted per session in the session registry (`session_registry` entry gains
-  an optional `mode` field) so resume restores it -- same mechanism as the model
-  restore added earlier.
+- *Not built:* persisting the mode in the session registry so resume restores
+  it. Today every `chat` start (including a resume) begins in `default`.
 
 ### Switching
 - `/mode` (no arg) lists modes; `/mode <name>` switches.
@@ -108,7 +111,7 @@ gating deferred -- see below). Goal is the mechanism, then tune prompts.
 ### /system-prompt
 - `/system-prompt` prints the effective instruction block: the agent's current
   `system_prompt` (base + override + mode delta), with a header line naming the
-  mode and tool count. `--raw` prints the literal string. Read-only, works in
+  mode and tool count. (*Not built:* a `--raw` option.) Read-only, works in
   both interfaces. (Tool descriptions are part of it; note that it reflects the
   *current* mode/tools.)
 
@@ -116,10 +119,10 @@ gating deferred -- see below). Goal is the mechanism, then tune prompts.
 - Tool gating per mode (enforced levers) -- needs the tool-set plumbing.
 - Model-per-mode -- needs the model override to compose with the explicit chip.
 - Auto-detection -- deliberately not doing it (see "Switching" above).
+- Restoring the mode on resume, and `/system-prompt --raw` (see above).
 
 ### Tests
 - `get_mode`/`list_modes`; unknown mode falls back.
 - Switching updates the active prompt + records the event + injects the
   transition line; `/system-prompt` reflects it.
-- Resume restores the session's mode.
 - TUI: mode chip opens the menu; choosing a mode applies it.

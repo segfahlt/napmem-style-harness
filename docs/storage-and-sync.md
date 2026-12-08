@@ -1,10 +1,8 @@
 # Storage and sync
 
-Phase 1 ships storage only -- everything below lives under a local root
-directory (no network I/O anywhere in this codebase yet). It is,
-deliberately, laid out exactly as AGENTS.md's Phase 2 object-store key
-layout, rooted locally, so that Phase 2 sync becomes "read these
-directories and upload them," not a rewrite.
+Everything napmem stores lives under one local root directory, laid out
+exactly as the object-store key layout in `Agents.md`, so that sync (further
+below) is "read these directories and upload them", not a translation.
 
 ## Root directory
 
@@ -18,17 +16,37 @@ directories and upload them," not a rewrite.
   events/v1/{device_id}/{yyyy}/{mm}/{dd}/{segment_id}.jsonl.part    # active segment
   events/v1/{device_id}/{yyyy}/{mm}/{dd}/{segment_id}.jsonl.zst     # closed, immutable
   events/v1/{device_id}/.write.lock
+  events/v1/{device_id}/.active, .active.lock                       # live-recorder marker + liveness lock
   seq/{device_id}.state
   artifacts/v1/{sha256[:2]}/{sha256}
   capture.errors.log
+
+  # derived data (never synced). Episodes/extractions can be regenerated from raw
+  # events, but memory records, record labels and manual nodes/relations exist ONLY
+  # here: back this directory up, never treat it as disposable.
+  derived/v1/...                    seq/derived/...      derived_assembly.json
+  index/v1/memory.sqlite            # memory-search FTS index (napmem memory index)
+
+  # chat / config sidecars
+  profiles.json  settings.json  mcp.json  sessions.json
+  activity/{session_id}.log         # agent tool calls / output / reasoning
+  openhands_state/                  # OpenHands' own conversation persistence (resume)
+
+  # sync, datasets, training
+  sync_policy.json  sync_remotes.json  sync/{remote}.json
+  dataset_policy.json  datasets/v1/...
+  models/v1/...  training/v1/jobs/...  training/v1/PAUSE
 ```
+
+Model profiles themselves (including API keys) are **not** here: they live in
+OpenHands' store, `~/.openhands/profiles/<name>.json` (see `setup.md`).
 
 ## Device identity (`device.json`)
 
 Created on first run: `0700` directory, `0600` file, atomic tmp-then-rename
 write. `device_id` is a plain random `uuid4()` -- deliberately **not**
 derived from hostname, username, MAC address, or any other
-sensitive/mutable machine attribute, per AGENTS.md. No ordering guarantees
+sensitive/mutable machine attribute, per Agents.md. No ordering guarantees
 are needed from it; that's what `seq` is for.
 
 ## Per-device sequence (`seq/{device_id}.state`)
@@ -50,7 +68,8 @@ duplicate sequence numbers for already-recorded events).
 
 ## Write locking (`events/v1/{device_id}/.write.lock`)
 
-A single `flock`-based advisory lock per device, held for exactly
+A single OS-level advisory lock per device (`fcntl.flock` on Linux,
+`msvcrt.locking` on Windows; `src/napmem/locking.py`), held for exactly
 "allocate the next sequence number and append the resulting line to the
 active segment" as one critical section -- the same pattern OpenHands's
 own `EventLog` uses (confirmed in the PoC this plan is based on).
@@ -67,7 +86,7 @@ own `EventLog` uses (confirmed in the PoC this plan is based on).
 - **Finalization**: compress the `.part` with zstandard into
   `{segment_id}.jsonl.zst.tmp`, fsync, atomically rename to
   `{segment_id}.jsonl.zst`, then remove the `.part`. Once a segment is
-  `.zst`, it is never touched again -- immutable, matching AGENTS.md's "no
+  `.zst`, it is never touched again -- immutable, matching Agents.md's "no
   overwrite of an object with different bytes."
 - **Crash recovery on open**: if a resumed `.part` has a truncated
   trailing line (a partial write from an unclean shutdown), that line is
@@ -89,13 +108,13 @@ directory, bucketed by the UTC date of the batch's first event. There is no
 keep their original `(device_id, seq)`, and the local sequence counter is
 untouched. Because a foreign device directory only ever contains finalized
 segments, `recover_orphaned_segments` has nothing to sweep and an import can
-never race a live recorder. This is the same layout Phase 2 sync will use for
-segments pulled from object storage.
+never race a live recorder. `napmem sync pull` stores segments pulled from
+object storage the same way.
 
 ## Artifact store (`artifacts/v1/{sha256[:2]}/{sha256}`)
 
 Content-addressed, sha256-sharded (2-char prefix directory, matching
-AGENTS.md's Phase 2 layout). `put(data, content_type) -> ArtifactRef` is
+Agents.md's Phase 2 layout). `put(data, content_type) -> ArtifactRef` is
 idempotent: if the target path already exists, the write is a no-op (the
 content is provably identical, by construction of the path); otherwise
 it's written to a temp file and atomically renamed into place, so a reader
@@ -187,9 +206,9 @@ Cloudflare R2 on 2026-11-17 (not AWS S3; see "Live R2 tests" below); artifacts a
 finalizes a quiet device's stale `.part` before each push (a segment a live
 recorder owns is left alone).
 
-## Original Phase 2 requirements (AGENTS.md)
+## Original Phase 2 requirements (`Agents.md`)
 
-Per AGENTS.md's "Immutable synchronization" requirements: each device
+Per `Agents.md`'s "Immutable synchronization" requirements: each device
 periodically uploads its closed `.zst` segments and referenced artifacts to
 an S3-compatible object store behind a narrow storage-abstraction
 interface; idempotent upload; content hashes verified before events are
@@ -197,8 +216,8 @@ marked durable; safe retry after interruption; no overwrite of an object
 with different bytes; local retention until remote durability is
 confirmed; deterministic union/dedup by `event_id` and content hash;
 observable sync state/errors; and the ability to rebuild indexes/datasets
-from durable raw objects alone. The pieces above cover all of these except the
-live-bucket verification.
+from durable raw objects alone. The pieces above cover all of these; the live
+bucket verification was done against Cloudflare R2 (not AWS S3).
 
 ### Live R2 tests (opt-in)
 

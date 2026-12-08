@@ -1,51 +1,49 @@
 # napmem
 
 Local-first, append-only capture of coding-agent interaction, tool-use, and
-outcome data. Phase 1 of the napmem-style-harness project: a **capture-only
-daily driver** -- no training, no sync, no dataset compilation yet (those
-are later phases; see `Agents.md` and `docs/adr/0001-harness-selection.md`).
+outcome data. You work with a coding agent (OpenHands) in your terminal; napmem
+records the session, turns it into episodes, lets you rate and correct the
+agent's work, and compiles that into training datasets you can audit. It also
+provides memory search (CLI and MCP) and sync between machines through S3/R2.
+**Nothing is trained yet**: the training and model-promotion scaffolding exists,
+but no real trainer does (`docs/training.md`). The full plan is in `Agents.md`
+and `docs/adr/0001-harness-selection.md`.
 
 napmem itself is harness-agnostic: a thin per-harness *adapter* maps native
-events onto one canonical event schema (`docs/event-schema.md`). Phase 1
-ships the OpenHands adapter only; OpenClaw (Phase 3), CFPairAgent and DSH
-plug into the same recorder/store/CLI without rewriting it.
+events onto one canonical event schema (`docs/event-schema.md`). Today
+napmem ships the OpenHands adapter, plus `napmem import` for events captured
+by other runtimes (e.g. CFPairAgent); further harnesses plug into the same
+recorder/store/CLI without rewriting it.
 
 ## Install
 
-Requires Python >= 3.12. Runs on **native Windows, native Linux and WSL** (see
-`docs/platforms.md` for what was verified and for Windows install commands). With
+**New here? Follow `setup.md`**: prerequisites, install, API key and first chat, with
+commands for Windows (PowerShell) and Linux/WSL. In short, with Python >= 3.12 and
 [uv](https://docs.astral.sh/uv/):
 
 ```bash
-uv sync
+git clone https://github.com/segfahlt/napmem-style-harness.git   # private repo: you need access
+cd napmem-style-harness
+uv sync --extra openhands --extra tui
+uv run napmem chat
 ```
 
-Core napmem (config, recorder, segment store, artifact store, CLI) has no
-dependency on any coding-agent harness. To actually run a captured OpenHands
-conversation, install the optional extra:
+Runs on **native Windows, native Linux and WSL** (`docs/platforms.md`). Core napmem
+(recorder, stores, CLI) has no dependency on any coding-agent harness; the `openhands`
+extra is what lets you chat, and `tui` adds the full-screen interface.
 
-```bash
-uv sync --extra openhands
-```
-
-Every command below is shown as `uv run napmem ...`, which activates the
-project's virtualenv for that one command. If you'd rather not type `uv run`
-every time, activate it once per shell instead and drop the prefix:
-
-```bash
-source .venv/bin/activate
-napmem sessions list   # etc.
-```
+Every command below is shown as `uv run napmem ...`, which runs it in the project's
+virtualenv. To drop the prefix, activate the environment once per shell
+(`.venv\Scripts\Activate.ps1` in PowerShell, `source .venv/bin/activate` in bash), or
+install the `napmem`/`nsh` commands globally (`setup.md`, step 6).
 
 ## Quickstart
 
-All runtime data (device identity, event segments, artifacts, error log)
-lives under `~/.napmem` by default. Override with `NAPMEM_HOME` -- useful
-for isolated tests/demos (only lasts for that one shell session):
-
-```bash
-export NAPMEM_HOME=$(mktemp -d)
-```
+napmem's runtime data (device identity, captured events, artifacts, episodes,
+settings) lives under `~/.napmem` (`C:\Users\<you>\.napmem` on Windows). Saved model
+profiles, **including API keys**, live in OpenHands' store, `~/.openhands/profiles/`.
+`NAPMEM_HOME` and `OH_PERSISTENCE_DIR` move them, e.g. for a throwaway test (see
+`setup.md`, "Where things live").
 
 **One-time setup** happens inside the console: the first time you run `napmem chat`
 with no model configured, it asks which provider you use (providers whose API key is
@@ -64,15 +62,18 @@ uv run napmem profile use mine
 
 ### API keys come from the environment
 
-napmem reads a provider's key **only** from `<PROVIDER>_API_KEY` (e.g. `DEEPSEEK_API_KEY`),
-or from a key you saved into a profile. Set the env var in the shell you launch from:
+napmem reads a provider's key from `<PROVIDER>_API_KEY` (e.g. `DEEPSEEK_API_KEY`), from a
+key you saved into a profile, or from `--api-key` on the command line. Set the env var in
+the shell you launch from:
 
 ```bash
 # Linux / WSL (bash/zsh) -- put this in ~/.bashrc to persist
 export DEEPSEEK_API_KEY=sk-...
 
-# Windows PowerShell
+# Windows PowerShell (this terminal only)
 $env:DEEPSEEK_API_KEY = "sk-..."
+# Windows PowerShell (permanently for your user; open a new terminal afterwards)
+[Environment]::SetEnvironmentVariable("DEEPSEEK_API_KEY", "sk-...", "User")
 
 # Windows cmd.exe
 set DEEPSEEK_API_KEY=sk-...
@@ -86,13 +87,21 @@ exact instructions instead of failing opaquely.
 ### The short daily command: `nsh`
 
 `nsh` is `napmem chat` with the full-screen TUI on by default, so day-to-day use is one
-short command (install it once with `uv tool install --editable . ...`, see `setup.md`):
+short command (install it once with `uv tool install --force --editable ".[openhands,tui]"`,
+see `setup.md`):
 
 ```bash
 nsh
 ```
 
-Interface and other defaults are remembered in `~/.napmem/settings.json` and editable
+**The TUI does not take the feedback commands** (`/good`, `/bad`, `/rate`, `/correct`,
+`/accept`, `/reject`, `/edit`, `/signals`), `/model` or `!command`: those work only in
+line mode (`napmem chat --no-tui`, `nsh --no-tui`, or `/settings tui off`; plain
+`napmem chat` is line mode unless you saved `/settings tui on`). The TUI switches
+models through the provider/model chips under the prompt. Full comparison: `setup.md`,
+"TUI or line mode?".
+
+Interface and other defaults are remembered in `NAPMEM_HOME/settings.json` and editable
 from inside a session (they apply to the *next* start):
 
 ```text
@@ -131,8 +140,9 @@ Server initialized: ...` banner no longer pop into the chat window when you send
 first message. The first-turn connection's banner is routed to the activity log too.
 
 In the TUI, a one-line **info bar under the prompt** always shows what you're talking
-to and how full its context is -- e.g. `provider deepseek · model deepseek-chat ·
-profile work · ctx 12k/131k (9%)` -- refreshed after every turn and on `/profile`
+to, how full its context is and what the session has cost so far -- e.g. `provider
+deepseek · model deepseek-chat · profile work · ctx 12k/131k (9%) · cost ...` --
+refreshed after every turn and on `/profile`
 switches (the context ceiling comes from litellm; the live fill from the SDK's own
 token metrics). In line mode the `date >` prompt is highlighted (gold) so it stands out;
 `/settings color off` disables all of this colouring.
@@ -178,15 +188,22 @@ In-session commands let you inspect things without leaving the session:
   agent action).
 - `/archive` -- park this session so auto-resume stops offering it (undo:
   `napmem sessions archive <id> --unarchive`)
+- `/mode [default|plan|code|learn|chat]` -- switch the agent's stance (`docs/modes.md`);
+  `/system-prompt` shows the effective instructions
+- `/train on|off` -- when on, asks you to grade each answer right after it
+- `/workspaces`, `/activity`, `/settings` -- workspaces used so far, the activity-log
+  path, saved defaults
+- `/label-web` -- open the local labelling page (`docs/labelling.md`); the TUI also
+  has `/label`, a review screen
 - `/help` -- full list
 
-Typing `/` in an interactive terminal opens a menu of these commands (arguments
+In line mode, typing `/` in an interactive terminal opens a menu of these commands (arguments
 such as profile names complete too). It needs `prompt-toolkit` (installed with the
 `openhands` extra); anywhere it cannot run (piped input, odd terminals) chat falls
 back to a plain prompt. The menu's history is kept in memory only, never on disk.
 
-**Give feedback as you work.** This is the training signal; unrated answers become
-no training data (see "Datasets" below). Each acts on the *last* answer or the
+**Give feedback as you work** (line mode). This is the training signal; unrated answers
+become no training data (see "Datasets" below). Each acts on the *last* answer or the
 *last proposed file change* of this session and is recorded as an annotation event:
 
 - `/good` / `/bad` / `/rate <1-5> [note]` -- rate the last answer (4-5 good, 1-2 bad)
@@ -225,7 +242,10 @@ persists its own event tree under `NAPMEM_HOME/openhands_state`, separately
 from napmem's raw capture). That means a dropped mid-session thread can be
 picked right back up -- same working directory, same file state, same
 conversation history for the model -- and capture keeps appending to the
-*same* napmem session, so final assembly is one episode.
+*same* napmem session. On a clean exit each run assembles an episode of the
+events added since the last assembly (a run that crashed is folded into the
+next one's); `napmem episodes assemble <session_id>` builds one episode
+over the whole session.
 
 **Auto-resume.** Running `napmem chat` (no `--resume`) in a workspace that
 already has a most-recent, non-archived session *offers* to continue it:
@@ -335,9 +355,10 @@ any problem rejects it and nothing is written. Re-importing is a no-op:
 uv run napmem import bundle.jsonl
 ```
 
-Run a private session with **zero durable capture** (device identity is
-still written -- see `docs/privacy.md` for why -- but nothing under
-`events/` or `artifacts/` is touched):
+Run a private session with **no napmem capture**: nothing under `events/` or
+`artifacts/` is touched, and no activity log or episode is written (device
+identity is still written). Caveat: OpenHands' own conversation state and the
+resume entry are still saved; see `docs/privacy.md`:
 
 ```bash
 uv run napmem chat --incognito
@@ -360,9 +381,8 @@ uv run napmem doctor
 
 ## Documentation
 
-- `setup.md` -- standing napmem up on a machine (Linux box or laptop): clone,
-  install, model profile + API key, MCP, and what travels via git vs. what stays
-  machine-local.
+- `setup.md` -- **start here**: install on Windows or Linux/WSL, API key, first
+  chat, TUI vs. line mode, where files live, development and troubleshooting.
 - `docs/architecture.md` -- system boundaries and data flow.
 - `docs/event-schema.md` -- event types, fields, versioning, and the
   integrity-hash recipe.
@@ -376,15 +396,23 @@ uv run napmem doctor
   memory, evaluation, and what was verified on which OS.
 - `docs/privacy.md` -- capture exclusions, redaction, incognito mode, and
   training eligibility.
-- `docs/adr/0001-harness-selection.md` -- why OpenHands, and the phased
-  multi-harness plan.
+- `docs/labelling.md` -- labelling episodes and records (web page, TUI, CLI, JSONL).
+- `docs/modes.md` -- `/mode` and `/system-prompt`.
+- `docs/adr/` -- decision records: 0001 harness selection (why OpenHands), 0002 the
+  decision/memory event contract, 0003 shared-memory sync and access, 0004 datasets,
+  memory records and training scaffolding.
+- `NAPMEM_MEMORY.md` -- working notes for coding agents in this repo;
+  `NapMemCaptureRedesign.md` -- the design brief behind the episode layer.
 
 ## Development
 
 ```bash
-uv sync --extra openhands
-uv run pytest
+uv sync --extra openhands --extra mcp --extra s3 --extra tui   # what CI installs
+uv run pytest -q
 ```
+
+See `setup.md`, "Development", for running `napmem` by hand without touching your
+real home.
 
 ## Datasets (training data you can trust)
 
@@ -413,7 +441,7 @@ uv run napmem eval memory cases.jsonl --k 5     # score search against labelled 
 ```
 
 Let another harness or plugin read it over MCP (stdio; read-only; sensitive data
-stays hidden). Needs `uv sync --extra mcp`:
+stays hidden). Needs the `mcp` extra (`uv sync --extra openhands --extra tui --extra mcp`):
 
 ```bash
 uv run napmem memory serve

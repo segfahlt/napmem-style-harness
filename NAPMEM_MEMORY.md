@@ -28,6 +28,8 @@ Repo root (dev machine): `/home/segfahlt/development/napmem-style-harness`
   LLM configs stored by OpenHands `LLMProfileStore` under `~/.openhands/profiles/`.
 - `mcp.json` — MCP server config (`napmem.mcp`): `napmem mcp add/list/remove`.
   Attached to every agent as `mcp_config`; reconnected on resume.
+- `settings.json` — saved `/settings` defaults (`napmem.settings`: tui, workspace, resume,
+  activity, color).
 - `sessions.json` — resume registry (`napmem.session_registry`): napmem session_id ->
   {openhands_conversation_id, workspace, persistence_dir}. Written by `chat` on session
   open; `chat --resume <session_id>` reopens it (`sessions list` marks resumable ones).
@@ -39,10 +41,15 @@ Repo root (dev machine): `/home/segfahlt/development/napmem-style-harness`
 - Test seam: `pytest.importorskip("openhands.sdk")`, then
   `from openhands.sdk.mcp.config import MCPServer`.
 
-## chat in-session commands (src/napmem/cli/main.py chat loop)
-- `/profile <name>` / `/profiles` / `/mcp` / `/help` — napmem-handled, never sent to
-  the agent.
-- `!<command>` — host-shell escape (run in `workdir`), uses the user's `$SHELL` via
+## chat in-session commands
+- The full list (names + help text + completion menu) is `COMMANDS` in
+  `src/napmem/cli/chat_input.py`. Line mode handles them in the `chat` loop in
+  `src/napmem/cli/main.py`; the TUI (`nsh` / `--tui`) has its own handler,
+  `_handle_line` in `src/napmem/cli/tui/session.py`, which refuses the feedback
+  commands, `/model` and `!` (line-mode only) and adds TUI-only `/label`.
+- All are napmem-handled and never sent to the agent.
+- `!<command>` — host-shell escape (run in `workdir`), uses the user's `$SHELL` (POSIX)
+  or `cmd.exe` (Windows) via
   `subprocess.Popen(shell=True)`. Output is streamed line-by-line back into the session
   (two reader threads drain stdout/stderr concurrently, so a mixed stdio burst can't
   deadlock the chat loop) rather than buffered until exit — keeps `!tail -f`/`!watch`

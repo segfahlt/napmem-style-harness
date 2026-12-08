@@ -1,14 +1,14 @@
 # Privacy and secret handling
 
-AGENTS.md treats capture as a security-sensitive subsystem: it observes
+`Agents.md` treats capture as a security-sensitive subsystem: it observes
 repositories, terminals, prompts, and possibly sensitive information. This
-document covers what Phase 1 actually implements today, and is explicit
-about what it does not yet do.
+document covers what is implemented today, and is explicit about what is
+not.
 
 ## Incognito mode
 
-`EventRecorder(incognito=True)` (wired up via `napmem demo-openhands
---incognito`, and any future daily-driver wrapper) is a visible,
+`EventRecorder(incognito=True)` (wired up via `napmem chat --incognito`,
+`nsh --incognito` and `napmem demo-openhands --incognito`) is a visible,
 easy-to-invoke mode that performs **no durable capture at all**:
 
 - `SegmentStore`, `DeviceSequence`, and `ArtifactStore` are never even
@@ -19,6 +19,18 @@ easy-to-invoke mode that performs **no durable capture at all**:
   entire `NAPMEM_HOME` directory tree (path -> bytes) before and after an
   incognito session that calls `record()` several times with realistic
   payloads, and asserts the snapshots are byte-for-byte identical.
+- An incognito `chat` also writes no activity log and assembles/extracts
+  no episode.
+- **Caveat (not yet fixed):** an incognito `chat` still hands OpenHands its
+  normal persistence directory (`NAPMEM_HOME/openhands_state`,
+  `cli/main.py`) and still records a resume entry in `sessions.json`. So
+  napmem's capture stores stay untouched, but OpenHands' own copy of the
+  conversation can still be written to disk, and a later normal `chat` in
+  the same workspace can offer to resume (or, with `/settings resume auto`,
+  silently resume) the incognito conversation. Also, `/train on` grading does
+  not check incognito, so grading in an incognito session that resumed a
+  captured one writes a rating event. Treat incognito as "not captured for
+  napmem", not as "nothing written".
 
 **One deliberate exception**: `device.json` (the persistent `device_id`)
 *is* still written on a cold `NAPMEM_HOME` even in incognito mode. This is
@@ -29,13 +41,13 @@ during a session (`events/`, `artifacts/`) stays untouched.
 
 ## Basic secret scrubbing (`src/napmem/events/scrubber.py`)
 
-**Decided scope for Phase 1**: a lightweight, regex-based scrubber, applied
+**Scope**: a lightweight, regex-based scrubber, applied
 to every string field in an event's `payload` and to `large_payload` bytes
 (decoded as UTF-8 where possible) **before either touches disk** -- segment
 or artifact store. This is cheap, local insurance for local-first capture
-that will eventually get synchronized off the device (Phase 2), not a
-substitute for the real classification/redaction work that belongs to
-Phase 3's dataset compiler.
+that can be synchronized off the device (`napmem sync`), not a substitute
+for the classification gates in the sync upload policy and the dataset
+compiler.
 
 Patterns currently recognized:
 
@@ -95,7 +107,7 @@ the user's actual work.
 `annotations.annotate()` (accept/reject/edit/correct/rate) is the opposite
 on purpose: it does **not** swallow exceptions. A human explicitly asked
 for that annotation to be durable and is waiting on the CLI call; silently
-dropping it would violate AGENTS.md's "Capture failures must fail closed
+dropping it would violate `Agents.md`'s "Capture failures must fail closed
 for remote upload and training eligibility" in spirit -- an annotation is
 exactly the kind of signal that should never be silently lost.
 
@@ -108,7 +120,7 @@ fields through the schema, storage layer, and CLI/export path -- but does
 **not** yet implement policy logic that automatically classifies events or
 decides eligibility (e.g. based on provider terms of service, repository
 sensitivity, or file-path exclusion rules). That enforcement work belongs
-to Phase 3's dataset compiler, per AGENTS.md: "Never train on events
+to Phase 3's dataset compiler, per `Agents.md`: "Never train on events
 marked excluded, unknown-license, sensitive, or ineligible" -- note that
 `training_eligible` defaults to `unknown`, and the compiler is required to
 treat `unknown` the same as `excluded`, not as an implicit yes.
@@ -120,29 +132,22 @@ the dataset policy, model output needs an allowed provider, and deletion/invalid
 honoured (`napmem data invalidate`). It is a *second* classification gate, applied again
 before compilation, on top of the upload gate in `docs/storage-and-sync.md`.
 
-## What Phase 1 does not implement yet
+## What is not implemented
 
-Being explicit about gaps, per AGENTS.md's "Requirements" list under
-"Privacy and Secret Handling":
-
-- **Configurable excluded paths/repositories/file types/tools/sessions** --
-  not implemented. Today the only exclusion mechanism is incognito mode
-  (all-or-nothing for a session) or the basic scrubber (pattern-based,
-  not path-based).
-- **No upload of repository contents by default** -- trivially true today
-  since there is no upload of anything at all yet (Phase 2).
-  `command.outcome`/`tool.completed` payloads/artifacts do capture tool
-  arguments and results as observed, per AGENTS.md's capture-schema
-  requirement ("Tool arguments and sanitized results") -- "sanitized" here
-  currently means "passed through the basic scrubber," not full
-  redaction.
-- **Encryption in transit and at rest** -- not applicable yet (no
-  transit); at-rest encryption of the local `~/.napmem` tree is not
-  implemented (relies on filesystem/OS-level protections plus the `0600`/
-  `0700` permission bits on `device.json` and its parent directory).
-- **Deletion / cryptographic or physical invalidation workflows** -- not
-  implemented. `annotations.annotate()` provides the append-only
-  "supersede/correct" mechanism, but there is no delete-and-purge tooling
-  yet.
-- **Full data classification before synchronization/training** -- Phase
-  3's job, as above.
+- **Physical deletion / purge.** `napmem data invalidate` (and `revoke`,
+  `eligibility`) record a governance event that keeps data out of uploads and
+  datasets, but nothing is erased: raw events are append-only and stay on
+  disk. There is no delete-and-purge tooling.
+- **At-rest encryption** of the local `~/.napmem` tree. It relies on
+  filesystem/OS protections: the `0600`/`0700` permission bits on Linux, and
+  on Windows only the ACLs of your user profile (mode bits do nothing there;
+  see `docs/platforms.md`). Model-profile API keys under `~/.openhands/profiles/`
+  are plain text protected the same way.
+- **Encryption in transit** is whatever the endpoints provide: the model
+  provider's API, and for `napmem sync` the S3/R2 endpoint URL you configure
+  (use an `https://` URL).
+- **Automatic content classification.** Tool arguments and results are
+  captured as observed ("sanitized" means "passed through the basic
+  scrubber", not full redaction). What leaves the device or enters a dataset
+  is governed by the fail-closed upload policy (`docs/storage-and-sync.md`)
+  and dataset policy (`docs/dataset-contract.md`), not by inspecting content.

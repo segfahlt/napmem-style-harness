@@ -1,6 +1,6 @@
 # ADR 0002: The decision/memory event contract and foreign emitters
 
-- Status: **Accepted** (implemented on `phase1-decision-contract`)
+- Status: **Accepted** (implemented on `phase1-decision-contract`, since merged into `trunk`)
 - Date: 2026-11-16 (records work done 2026-10-12)
 
 ## Context

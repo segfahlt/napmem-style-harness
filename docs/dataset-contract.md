@@ -2,7 +2,7 @@
 
 How raw capture becomes training or evaluation data, and what is guaranteed on the
 way. Implemented in `napmem.datasets`; driven by `napmem datasets ...` and
-`napmem data ...`. (AGENTS.md "Dataset Compilation".)
+`napmem data ...`. (Agents.md "Dataset Compilation".)
 
 > **Raw capture is not training data.** Nothing is ever trained on until it is
 > explicitly eligible, passes every gate below, and is compiled into an immutable,
@@ -108,11 +108,11 @@ justify it). `explicit` = a human said so; `verified` = an objective test/build/
 | `trajectory` | A turn's tool steps plus a verified outcome and/or an explicit rating (successes **and** failures) | Unlabeled (passive) turns; signals that disagree |
 
 "No complaint is not approval. Continuing a conversation is not proof that the previous
-answer was correct." (AGENTS.md) So an unrated answer never becomes an example.
+answer was correct." (Agents.md) So an unrated answer never becomes an example.
 
 ## Provider terms
 
-AGENTS.md: "Do not assume output from every commercial model may be used to train another
+Agents.md: "Do not assume output from every commercial model may be used to train another
 model." Every piece of model-generated content in an example (assistant text, tool
 arguments, patches) is attributed to the provider/model of the most recent
 `model.request_metadata` before it. It is allowed only if that provider (or
@@ -211,8 +211,9 @@ If a build produces nothing, `build` says why (usually `eligibility:unknown`) an
 
 ## Known limits
 
-- Nothing is trained yet; there is no training pipeline in this repository (`docs/training.md`
-  is not written). These are the *inputs* to one.
+- Nothing is trained yet. The training scaffolding (job spec, preflight, runner, model
+  registry, promotion gates) exists (`docs/training.md`), but no real trainer backend does.
+  These datasets are the *inputs* to one.
 - Repository exclusion and grouping are best effort: they use a `repository`/`repo` value found in
   event payloads, which not every harness emits.
 - The rating scale is whatever you use; only the cut-offs in the policy matter.

@@ -1,7 +1,9 @@
 # Architecture
 
-Phase 1 scope: a **capture-only daily driver**. This document covers the
-system as it exists today; see `Agents.md` for the full multi-phase mission
+This document covers how capture works today: the daily-driver chat, the
+capture pipeline and the local store. Sync, memory search, datasets and the
+training scaffolding are built on top of it and have their own pages (see the
+README's Documentation list). See `Agents.md` for the full multi-phase mission
 and `docs/adr/0001-harness-selection.md` for why OpenHands is the first
 delivery vehicle. A second, parallel layer sits on top of this one:
 `docs/episode-architecture.md` covers episode assembly and the derived-data
@@ -35,10 +37,13 @@ itself. Concretely, that means napmem is built around one seam:
                      rotate + compress)                sha256-sharded)
 ```
 
-Everything left of the adapter boundary is harness-specific
-(`src/napmem/adapters/openhands.py` is the *only* OpenHands-specific file
-in the codebase). Everything right of it is harness-agnostic and does not
-change when another harness is added.
+Everything left of the adapter boundary is harness-specific: the *capture*
+mapping lives only in `src/napmem/adapters/openhands.py`. Everything right of
+it is harness-agnostic and does not change when another harness is added.
+(The daily-driver front end does use the OpenHands SDK in more places --
+`cli/main.py`, `cli/profiles.py`, `cli/tui/`, `mcp.py` and
+`derived/extract.py` -- but none of those change what is captured or how it
+is stored.)
 
 ## Module map
 
@@ -68,7 +73,8 @@ src/napmem/
   derived/                episode/node/relationship layer -- see docs/episode-architecture.md
     record.py              DerivedRecord: the derived-layer's frozen, hashed envelope
     recorder.py             fail-loud writer (record_episode/record_node/record_relationship)
-    assembler.py             default one-session-to-one-episode heuristic
+    assembler.py             episode assembly: whole session, or only the events since the last run (cursor.py)
+    labels.py                human labels on episodes/nodes/records (docs/labelling.md)
     store.py, query.py       storage/read-side helpers, mirroring events/ and query.py
     extract.py               model-based node/relationship proposals -- see docs/episode-architecture.md
   sync/                    object-store sync (docs/storage-and-sync.md): ObjectStore, local + S3/R2, push/pull, policy gate
@@ -82,9 +88,17 @@ src/napmem/
     store.py, audit.py       immutable versioned datasets; verify + independent audit
   models/                  model registry (hash-chained) + promotion gates (docs/training.md)
   training/                job spec + preflight, resource guard, resumable runner (no real trainer yet)
+  web/label_server.py      local labelling web page (`napmem labels serve`)
+  activity.py, recap.py, status.py, settings.py, modes.py, chat_signals.py, responses.py,
+  model_params.py, versions.py   chat-side helpers (activity log, resume recap, `napmem status`,
+                                 saved settings, /mode, feedback signals, SDK version check)
   cli/
-    profiles.py            named model/provider profiles (LLMProfileStore-backed) -- see docs/episode-architecture.md
-    main.py                 `napmem` Typer CLI
+    main.py                 `napmem` Typer CLI (chat, sessions, episodes, annotations, ...)
+    nsh.py                  the `nsh` entry point (= `napmem chat --tui` by default)
+    profiles.py, onboarding.py   named model/provider profiles (LLMProfileStore-backed) and first-run setup
+    chat_input.py, chat_signals_cmd.py   in-chat slash commands, completion menu, feedback commands
+    sync.py, memory.py, datasets.py, models.py   the `sync`, `memory`, `data`/`datasets`, `train`/`models` sub-commands
+    tui/                    the full-screen Textual front end used by `nsh` / `--tui`
 ```
 
 `napmem demo-openhands` stays a single-turn, verification-only demo of the
@@ -126,8 +140,11 @@ Two napmem-side storefronts extend that driver:
   OpenHands conversation identity (conversation UUID + persistence dir +
   workspace). `napmem chat --resume <session_id>` reopens that conversation
   in place -- OpenHands reloads its persisted event tree and the same working
-  directory, while capture keeps appending to the *same* napmem session, so
-  final assembly is one episode across both runs. Each entry also carries an
+  directory, while capture keeps appending to the *same* napmem session. On
+  exit each run assembles an episode of only the events added since the last
+  assembly (a cursor in `derived_assembly.json`, advanced only on a clean
+  exit), so a resumed session yields one episode per cleanly exited run; `napmem episodes assemble <session_id>` builds a single
+  episode over the whole session. Each entry also carries an
   `archived` bit; `napmem chat` (no `--resume`/`--new`) offers to continue the
   most recent non-archived session for the workspace (`latest_active_session`),
   giving "walk back in and keep going" without a manual id lookup, and
@@ -168,17 +185,19 @@ Two napmem-side storefronts extend that driver:
 
 ## Local-first, fail-open, incognito-capable
 
-Three properties run through the whole design, per AGENTS.md:
+Three properties run through the whole design, per `Agents.md`:
 
 - **Local-first**: every event is written to `~/.napmem` before anything
-  else happens. There is no network dependency in Phase 1 at all (sync is
-  Phase 2).
+  else happens. Capture itself never needs the network. What does: the model
+  provider the agent talks to; extraction, which `chat` runs on exit unless
+  `--no-extract`; `doctor`'s PyPI version check unless `--offline`; and
+  `napmem sync` to S3/R2, only when you run it.
 - **Fail-open for capture**: a broken disk, a corrupted sequence file, or
   any other internal capture failure must never abort or corrupt the
   user's live session -- see `recorder.py`. This is explicitly *not* the
   behavior of `annotations.annotate()`, which is a direct, interactive CLI
   action the user is waiting on and should see failures for (also, per
-  AGENTS.md: "Capture failures must fail closed for remote upload and
+  `Agents.md`: "Capture failures must fail closed for remote upload and
   training eligibility" -- silently swallowing an annotation write would
   violate that for a signal a human explicitly asked to be durable).
 - **Incognito**: `EventRecorder(incognito=True)` never constructs a
@@ -189,26 +208,14 @@ Three properties run through the whole design, per AGENTS.md:
   snapshot diffing. `device.json` is the one exception (see
   `docs/privacy.md`).
 
-## No local index database (yet)
+## Indexes
 
-`napmem sessions list/show` and `napmem export` do a direct scan of
-`.part`/`.zst` segment files -- there is no SQLite (or other) index in
-Phase 1. This is a deliberate simplification for personal-scale capture
-volume; revisit only if it proves too slow in practice (see the plan's
-"Decided items"). The derived-data layer (`docs/episode-architecture.md`)
-makes the same choice for the same reason: `napmem.derived.query` scans
-`derived/v1` directly rather than maintaining an index.
-
-## What's explicitly out of scope for Phase 1
-
-- Multi-machine sync / object storage upload (Phase 2).
-- A local index database.
-- Full classification/redaction (Phase 3's dataset compiler) -- Phase 1
-  ships only the basic regex scrubber described in `docs/privacy.md`.
-- Any daily-driver wrapper beyond `demo-openhands`, which is deliberately
-  a thin verification-only demo of the capture plumbing, not a full
-  interactive coding assistant CLI.
-- Training, evaluation, dataset compilation.
+`napmem sessions list/show`, `napmem export` and `napmem.derived.query` scan
+the `.part`/`.zst` segment files and `derived/v1` directly; there is no index
+behind them (a deliberate simplification at personal-scale volume). The one
+index is the memory-search index, a disposable SQLite FTS5 database at
+`NAPMEM_HOME/index/v1/memory.sqlite` (`napmem memory index` rebuilds it; see
+`docs/memory-model.md`).
 
 ## Wishlist / TODO (ideas, not built)
 
@@ -219,7 +226,5 @@ makes the same choice for the same reason: `napmem.derived.query` scans
   fumbling multi-line commit messages, or wanting a guarded read-only variant) —
   then build a narrow tool for that one case. `gh` needs the binary installed and
   authenticated on the box.
-- **Modes** (`/mode plan|code|...`) — see `docs/modes.md`.
-- **`/system-prompt`** — show the effective instruction block (see `docs/modes.md`).
-- **`/train on|off`** — blocking grade prompt after each turn (see `docs/training.md`).
-- **Model/version provenance** on episodes and datasets (see `docs/training.md`).
+- **Model/version provenance** carried into datasets (episodes already roll up
+  models/providers; see `docs/training.md`).

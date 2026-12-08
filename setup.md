@@ -1,275 +1,245 @@
-# setup.md
+# Setup
 
-How to stand up napmem from scratch on a machine, and how to keep the two napmem
-machines (the Linux box and the laptop) in a workable state. The short version:
-**the repo travels; the runtime state does not.**
+How to get napmem running from a fresh clone, on **Windows** (native, PowerShell) or
+**Linux / WSL** (bash). Every command is given for both. If you only read one section,
+read **Quick start**.
 
-## Mental model: what travels vs. what stays local
-
-Everything napmem writes while running is *machine-local by design* and must
-**never** be committed to the repo or blindly bulk-copied between machines.
-The repo carries only code and docs.
-
-**Portable (in git):**
-- the repository itself (`git@github.com:segfahlt/napmem-style-harness`)
-
-**Machine-local (never in git, created per-machine on first run):**
-- `~/.napmem/` (napmem runtime root, `NAPMEM_HOME`) — `device.json`,
-  `events/`, `artifacts/`, `derived/`, `seq/`, `profiles.json`, `sessions.json`,
-  `openhands_state/`
-- `~/.openhands/profiles/<name>.json` — the **model profiles, including API
-  keys** (`0600`-permissioned plaintext)
-- `~/.openhands/mcp.json` — registered MCP servers
-
-You generally do **not** copy `~/.napmem` between machines; that's that
-machine's own capture + resume history. The two things you might want to share
-are **which model profile(s) to use** and **which MCP servers** — and since the
-profiles hold secrets, those copy steps are opt-in and done deliberately (below),
-never via the repo.
+napmem runs a coding agent (OpenHands) in your terminal and captures what happens into a
+local store. Background: `README.md`. Platform details: `docs/platforms.md`.
 
 ---
 
-## Prerequisites
+## Quick start
 
-- **Python >= 3.12**
-- **[uv](https://docs.astral.sh/uv/)** (project manager; `uv sync` builds the env)
-- Git + the ability to reach the GitHub repo (SSH key, or `gh auth`)
+### 1. Prerequisites
 
-Install uv on Linux / WSL:
+| Need | Windows | Linux / WSL |
+|---|---|---|
+| Git, and access to the repo (it is **private**) | [Git for Windows](https://git-scm.com/download/win); sign in through Git Credential Manager when cloning, or use an SSH key | your package manager, plus an SSH key on your GitHub account or `gh auth login` |
+| Python **3.12 or newer** | [python.org](https://www.python.org/downloads/) (tick "Add to PATH"), or let uv install one | your package manager, or let uv install one |
+| [uv](https://docs.astral.sh/uv/) | `powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 \| iex"` or `winget install --id=astral-sh.uv -e` | `curl -LsSf https://astral.sh/uv/install.sh \| sh` |
+| An API key for a model provider | see step 4 | see step 4 |
+| Node.js (optional) | only for MCP servers started with `npx` | same |
 
-```bash
-curl -LsSf https://astral.sh/uv/install.sh | sh
-```
+After installing uv, **open a new terminal** so it is on your `PATH`, and check with
+`uv --version`. uv also provides `uvx`, which some MCP servers use.
 
-On macOS (Homebrew):
+### 2. Clone and install
 
-```bash
-brew install uv
-```
-
-On Windows, install uv per
-https://docs.astral.sh/uv/getting-started/installation/, or skip uv and use the
-plain `py -m venv` + `pip install -e ".[openhands,mcp,s3]"` route that was
-verified on native Windows. napmem runs on native Windows, native Linux and WSL:
-see **`docs/platforms.md`** (what was verified, how the OS differences are
-handled, and the one rule: use a separate `NAPMEM_HOME` in each environment).
-
----
-
-## 1. Clone and install
-
-```bash
-git clone git@github.com:segfahlt/napmem-style-harness.git
+```powershell
+# Windows (PowerShell) -- the same commands work in bash
+git clone https://github.com/segfahlt/napmem-style-harness.git   # or: git clone git@github.com:segfahlt/napmem-style-harness.git
 cd napmem-style-harness
-
-uv sync --extra openhands   # core + the OpenHands harness extra
+uv sync --extra openhands --extra tui
 ```
 
-`uv sync --extra openhands` installs the `napmem` console script into
-`.venv/bin/napmem`. Everything below uses `uv run napmem ...` (or activate the
-env once: `source .venv/bin/activate` and drop the `uv run` prefix).
+`uv sync` creates `.venv` from the committed lock file (`uv.lock`), so you get exactly the
+dependency versions CI tests on Windows and Linux. Add `--extra mcp` (for `napmem memory
+serve`) and/or `--extra s3` (for syncing to S3/R2) if you need them. The first install
+downloads a lot (the OpenHands SDK); allow a few minutes.
 
-> On the Linux box this already lives at `~/development/napmem-style-harness`;
-> there is no need to re-create it there.
+### 3. Check it
 
----
-
-## 2. First-run sanity check
-
-napmem creates its runtime root on demand and tolerates a missing profile, but
-the fastest smoke test is the health check:
-
-```bash
+```powershell
 uv run napmem doctor
 ```
 
-This recovers any segments left by an unclean shutdown and confirms the device
-identity was written. You should see a new `~/.napmem/` on a fresh machine
-(e.g. `~/.napmem/device.json`).
+Expect `locking: ok` and `search index (SQLite FTS5): ok`. It also creates your napmem
+home (see "Where things live" below). The OpenHands SDK may print a banner box; set
+`OPENHANDS_SUPPRESS_BANNER=1` to hide it.
+
+### 4. Your API key
+
+napmem supports DeepSeek, OpenAI, Anthropic, OpenRouter, Groq, Mistral, SubQ, and local
+Ollama (no key). The key is read from `<PROVIDER>_API_KEY` (e.g. `DEEPSEEK_API_KEY`,
+`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`), or from a profile you save during first-run setup.
+
+**You can skip this step**: the first `chat` asks for a key and offers to save it. To set
+it in the environment instead:
+
+```powershell
+# Windows, this terminal only
+$env:DEEPSEEK_API_KEY = "sk-..."
+# Windows, permanently for your user (open a new terminal afterwards)
+[Environment]::SetEnvironmentVariable("DEEPSEEK_API_KEY", "sk-...", "User")
+```
+
+```bash
+# Linux / WSL (add the line to ~/.bashrc to keep it)
+export DEEPSEEK_API_KEY=sk-...
+```
+
+Windows and WSL do **not** share environment variables: set the key in the environment
+you run napmem in.
+
+### 5. Chat
+
+```powershell
+uv run napmem chat
+```
+
+The first run walks you through it: pick a provider, paste a key if none was found
+(shown as `*`), and pick a model from the list your key can use. The choice is saved as
+your default, so later runs start straight away. Type `/help` for in-session commands
+and `exit` to end. On exit napmem
+assembles an episode from the session and runs model-based extraction on it (one more
+model call; `--no-extract` skips it).
+
+The agent works in a **workspace** directory, by default `~/napmem`
+(`C:\Users\<you>\napmem` on Windows). Point it at a project with
+`--workspace <dir>`, or save a default with `/settings workspace <dir>`.
+
+### 6. Optional: the short `nsh` command
+
+To get `napmem` and `nsh` on your `PATH` (no `uv run`, any directory):
+
+```powershell
+uv tool install --force --editable ".[openhands,tui]"
+uv tool update-shell     # once, if uv says its tool directory is not on PATH; then open a new terminal
+```
+
+`--editable` runs the repo's `src/` live, so code changes apply on the next start. Note that
+`uv tool install` resolves dependencies fresh rather than from `uv.lock`, so its versions
+can be newer than the ones CI tested; `uv run napmem ...` from the clone always uses the
+lock.
+
+`nsh` is `napmem chat` with the **full-screen interface (TUI)** turned on by default.
+
+### TUI or line mode?
+
+| | `nsh` (TUI, default) | line mode: `napmem chat`* / `nsh --no-tui` |
+|---|---|---|
+| Chat, `/profile`, `/mode`, `/settings`, `/archive`, ... | yes | yes |
+| Switch model | the provider/model chips under the prompt (providers whose key is already set) | `/model` (can also ask for a new key) |
+| Feedback: `/good /bad /rate /correct /accept /reject /edit /signals` | **no** (line mode only) | yes |
+| `!command` (run a shell command) | no | yes (`cmd.exe` on Windows) |
+| Label review screen `/label` | yes | no (use `/label-web`) |
+| Grade-after-each-answer `/train on` | yes | yes |
+
+\* `napmem chat` follows your saved `/settings tui` value (off unless you turned it on);
+`--no-tui` always forces line mode.
+
+Feedback is the training signal (see README, "Give feedback as you work"), so if you plan
+to rate answers as you go, use line mode, or turn the TUI off by default with
+`/settings tui off`.
 
 ---
 
-## 3. Model profile + API key
+## Where things live
 
-napmem reuses OpenHands' own profile store for the model config and API key and
-adds a tiny napmem sidecar (`~/.napmem/profiles.json`) for the `provider` label
-and which profile is the default.
+| What | Linux / WSL | Windows |
+|---|---|---|
+| napmem home (`NAPMEM_HOME`): captured events, artifacts, episodes, `settings.json`, `profiles.json` (non-secret), `mcp.json`, `sessions.json`, activity logs, OpenHands conversation state | `~/.napmem` | `C:\Users\<you>\.napmem` |
+| Model profiles, **including saved API keys in plain text** | `~/.openhands/profiles/` | `C:\Users\<you>\.openhands\profiles\` |
+| Default agent workspace | `~/napmem` | `C:\Users\<you>\napmem` |
 
-**Option A — configure from scratch (per machine).** Easiest: just run
-`napmem chat`. With no model set up it asks for a provider, a key (shown as `*`) and lets you
-pick from the provider's own model list, then saves it as the default. The commands below
-do the same thing non-interactively:
+- `NAPMEM_HOME` moves the napmem home; `OH_PERSISTENCE_DIR` moves the `~/.openhands` part.
+  Setting only `NAPMEM_HOME` (e.g. for a throwaway test) still reads and writes profiles in
+  your real `~/.openhands`.
+- On Windows the files are protected only by your user profile's permissions; the
+  `0600`-style modes napmem sets do nothing there (`docs/platforms.md`).
+- **Windows and WSL are separate installs.** Do not point one at the other's home
+  (`/mnt/c/...` from WSL, or `\\wsl$\...` from Windows): their file locks don't see each
+  other. `napmem doctor` warns if you do. Move data between them with `napmem sync`.
 
-```bash
-# model string is litellm-style "<provider>/<model>"; the API key is typically
-# taken from ${PROVIDER}_API_KEY in the environment if you don't pass --api-key.
-uv run napmem profile save mine --model deepseek/deepseek-chat
-uv run napmem profile use mine
-```
-
-If your provider reads its key from an env var (the default fallback), set it
-before chatting, e.g.:
-
-```bash
-# bash
-export DEEPSEEK_API_KEY="..."
-# fish
-set -gx DEEPSEEK_API_KEY "..."
-```
-
-**Option B — copy an existing profile from the box that already has it.** This
-is the fast path for the second machine, but it copies a *secret*, so it is a
-deliberate, manual step (never via git):
-
-```bash
-# on the machine that already has the profile:
-scp ~/.openhands/profiles/mine.json  user@newhost:.openhands/profiles/mine.json
-scp ~/.napmem/profiles.json          user@newhost:.napmem/profiles.json   # non-secret metadata (default/provider labels)
-```
-
-Then on the new host, make the copied profile the default:
-
-```bash
-uv run napmem profile list
-uv run napmem profile use mine
-```
-
-> `~/.openhands/profiles/<name>.json` holds your API key in plaintext at
-> `0600`. It is the only secret in the whole setup; treat every copy of it as
-> a key copy.
-
-To confirm resolution works end to end without spending any credits, resolve
-and print what a chat would use:
-
-```bash
-uv run napmem profile list    # shows models + providers + which is default
-```
+Nothing in these locations belongs in git; the repo holds only code and docs.
 
 ---
 
-## 4. (Optional) MCP servers
+## Optional: MCP servers
 
-If you use MCP servers, register them per machine (config, including any
-`--env`/`--header` credentials, lives in `~/.openhands/mcp.json`):
+Register MCP servers once; every `chat` attaches them as agent tools:
 
-```bash
+```powershell
 uv run napmem mcp add time --command npx --arg @modelcontextprotocol/server-time
 uv run napmem mcp list
 ```
 
-MCP config is machine-local for the same reason as profiles. If you want the
-same servers on both machines, either re-run the `mcp add` lines or copy
-`~/.openhands/mcp.json` explicitly (it may hold credentials).
+Config (including any `--env`/`--header` credentials) is saved in `NAPMEM_HOME/mcp.json`.
 
 ---
 
-## 5. Chat
+## Daily use: work, give feedback, check progress
 
-```bash
-uv run napmem chat
-```
-
-Session/workflow details (auto-resume, `/archive`, `!` host commands,
-`--incognito`) are in `README.md`. Two machine-agnostic reminders:
-
-- The default workspace is `~/napmem`; pass `--workspace <dir>` to place a
-  session's working files somewhere else. The workspace is the *agent's*
-  sandbox — it is not the runtime root and doesn't need to be on the same disk
-  as `~/.napmem`.
-- `napmem chat` auto-assembles an **episode** and runs model-based extraction on
-  exit (unless `--no-extract`); both are local to that machine's `~/.napmem`.
-
-To switch provider or model later, type `/model` in chat (it lists the models your key
-can use); no shell commands needed.
-
-### The short command: `nsh` (optional, recommended)
-
-For daily use, install napmem as a tool so you get a short `nsh` command that starts the
-full-screen TUI by default — no `uv run`, no `--extra` flags:
-
-```bash
-uv tool install --force --editable . \
-  --with textual --with openhands-sdk --with openhands-tools --with prompt-toolkit \
-  --with typer --with pydantic --with python-ulid --with zstandard
-```
-
-`--editable` means `nsh` runs the repo's `src/` live (code changes apply on the next
-start, no reinstall). Then just:
-
-```bash
-nsh
-```
-
-Persisted defaults live in `~/.napmem/settings.json` and are set in-session with
-`/settings` (e.g. `/settings tui off`, `/settings resume auto`, `/settings workspace ~/proj`);
-`--tui`/`--no-tui`, `--new`, `--resume` override them for one run. The TUI needs the
-`napmem[tui]` extra (`textual`), which the install above includes.
-
-A quiet chat window is the default: your turns and the agent's answers are colorized
-(user gold, assistant blue, Markdown markup tinted) while the agent's tool calls,
-output and reasoning go to a per-session file instead of the transcript. `Ctrl-A`
-tails it in-panel; `/activity` prints its path for `tail -f` in another terminal.
-Change it with `/settings activity auto|off|<file>` (or `--activity` for one run) and
-`/settings color on|off`. The TUI also shows a one-line info bar under the prompt
-(`provider · model · profile · ctx used/window`), refreshed each turn.
-
-### Daily use: work, give feedback, check progress
-
-1. Work in `napmem chat` as you normally would with a coding agent.
+1. Work in `napmem chat` as you would with any coding agent.
 2. After an answer or a proposed file change, react: `/good`, `/bad`, `/correct`,
-   `/accept`, `/reject`, `/edit` (type `/` for the menu). Only explicit reactions
-   become training data; skipping them costs you data, not correctness.
-3. Now and then run `uv run napmem status`. It reports what has been captured and
-   rated, what a dataset build would produce today, and the next step.
+   `/accept`, `/reject`, `/edit` (line mode; type `/` for the menu). Only explicit
+   reactions become training data.
+3. Now and then run `uv run napmem status`: what has been captured and rated, what a
+   dataset build would produce, and the next step.
 4. Data is **opt-in** for training: `status` tells you when to run
-   `napmem datasets policy init` and which setting to change. Nothing is trained
-   yet; this phase is about accumulating data you can trust.
-
-Each machine has its own `~/.napmem`; run `napmem status` on the machine where you did the work.
+   `napmem datasets policy init` and which setting to change. Nothing is trained yet.
 
 ---
 
-## 6. Syncing config changes back (don't commit runtime state)
+## Development
 
-When you improve the code or docs on one machine, commit and push from there;
-pull on the other:
-
-```bash
-git add -A
-git commit -m "describe the change"
-git push origin           # branch here is `trunk`
-# on the other machine:
-git pull origin trunk
-uv sync --extra openhands # re-sync if dependencies changed
+```powershell
+uv sync --extra openhands --extra mcp --extra s3 --extra tui   # what CI installs
+uv run pytest -q
 ```
 
-The repo's `.gitignore` already excludes the runtime roots (`~/.napmem`, the
-`.venv`, etc.), so a plain `git add -A` will not pull runtime data into the
-repo as long as you run it from inside the clone and haven't pointed
-`NAPMEM_HOME` into the tree.
+pytest and moto come from the `dev` dependency group, which `uv sync` installs by
+default. Tests use an isolated `NAPMEM_HOME` per test. When you run `napmem` by hand
+while developing, set `NAPMEM_HOME` (and `OH_PERSISTENCE_DIR`) to a scratch directory so
+you don't write into your real home:
 
----
-
-## 7. Tearing down / resetting a machine's local state (not the repo)
-
-To wipe a machine's runtime history but keep the code:
-
-```bash
-rm -rf ~/.napmem          # remove capture + sessions + profiles metadata
-rm -rf ~/.openhands       # remove profiles (API keys!) + MCP config
+```powershell
+$env:NAPMEM_HOME = "$env:TEMP\napmem-dev"; $env:OH_PERSISTENCE_DIR = "$env:TEMP\oh-dev"
 ```
 
-Do this only if you truly want to start that machine over; you'll redo
-steps 3 (profile) before you can chat again. It never touches the repo.
+```bash
+export NAPMEM_HOME=$(mktemp -d) OH_PERSISTENCE_DIR=$(mktemp -d)
+```
+
+CI (`.github/workflows/ci.yml`) runs the suite on `windows-latest` and `ubuntu-latest`
+with Python 3.12 and 3.14. Rules for keeping the code portable (file locking, binary
+I/O, UTF-8, line endings) are in `docs/platforms.md`. Agent-facing working notes are in
+`NAPMEM_MEMORY.md`.
+
+### Without uv (pip)
+
+This also works on Windows (verified 2026-12-08 with `.[openhands,mcp,s3]`: install,
+`doctor`, full test suite; `tui` was added to the line below afterwards and its pip
+install was not separately run). It resolves dependencies fresh instead of using
+`uv.lock`, so you may get newer, untested versions:
+
+```powershell
+py -m venv .venv
+.venv\Scripts\python -m pip install -e ".[openhands,tui,mcp,s3]"
+.venv\Scripts\napmem doctor
+```
+
+On Linux / WSL use `python3 -m venv .venv` and `.venv/bin/...`. Include `tui`, or `nsh`
+will stop with "--tui needs the 'napmem[tui]' extra" after first-run setup.
 
 ---
 
-## Verification checklist (both machines)
+## Troubleshooting
 
-1. `uv sync --extra openhands` completes.
-2. `uv run napmem doctor` prints clean output under a `~/.napmem`.
-3. `uv run napmem profile list` shows your default profile + provider.
-4. `uv run napmem chat` reaches the `workspace=...  model=...` line and the
-   `> ` prompt (a quick exchange then `exit` confirms capture → episode →
-   extraction all fire on exit). Typing `/` shows the command menu; `/good` then
-   `uv run napmem status` shows the rating counted.
+- **`uv` not found** right after installing it: open a new terminal.
+- **`No <provider> API key found`**: set the environment variable in *this* shell (or
+  permanently, step 4), or run `napmem chat` in an interactive terminal and paste it when
+  asked.
+- **`--tui needs the 'napmem[tui]' extra`**: install with `--extra tui` (uv) or
+  `.[...,tui]` (pip), or run line mode (`napmem chat --no-tui`).
+- **Feedback command says "line-mode only"**: you are in the TUI; see "TUI or line mode?".
+- **Starting over** (keeps the repo): delete the napmem home (captured data, sessions,
+  settings, MCP config) and/or the `.openhands` folder (saved profiles and keys). This
+  cannot be undone.
+
+---
+
+## Using more than one machine
+
+Each machine or environment (Windows, WSL, another Linux box) has its **own** napmem home
+and device identity. Don't copy the live home between machines; captured events move
+through `napmem sync` (`docs/storage-and-sync.md`). Configuration is per machine:
+
+- **Model profiles** hold API keys, so either re-run the first-time setup on each machine or
+  copy `~/.openhands/profiles/<name>.json` plus `~/.napmem/profiles.json` deliberately
+  (never through git), then `napmem profile use <name>`.
+- **MCP servers**: re-run the `mcp add` lines, or copy `NAPMEM_HOME/mcp.json` (it may hold
+  credentials).
+- **Code**: commit and push on one machine, `git pull` and `uv sync --extra openhands
+  --extra tui` on the other.

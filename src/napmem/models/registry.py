@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -35,7 +36,7 @@ from napmem.datasets import audit as dataset_audit
 from napmem.datasets import store as dataset_store
 from napmem.locking import device_lock
 from napmem.models import gates
-from napmem.osutil import O_BINARY
+from napmem.osutil import O_BINARY, write_all
 
 GENESIS = "0" * 64
 PURPOSES = ("memory_navigation", "context_selection", "routing", "evaluator", "style")
@@ -96,22 +97,25 @@ class Registry:
     def tip(self) -> str:
         return self._tip
 
+    def _append_locked(self, type_: str, payload: dict[str, Any]) -> dict[str, Any]:
+        entry = {"seq": len(self.entries) + 1, "type": type_, "at": datetime.now(timezone.utc).isoformat(), "payload": payload}
+        digest = _chain_hash(self._tip, entry)
+        line = json.dumps({"entry": entry, "prev": self._tip, "hash": digest}, sort_keys=True, separators=(",", ":")) + "\n"
+        fd = os.open(self.path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | O_BINARY, 0o600)
+        try:
+            write_all(fd, line.encode("utf-8"))
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        self.entries.append(entry)
+        self._tip = digest
+        return entry
+
     def _append(self, type_: str, payload: dict[str, Any]) -> dict[str, Any]:
         self.dir.mkdir(parents=True, exist_ok=True)
         with device_lock(self.dir):
             self._load()
-            entry = {"seq": len(self.entries) + 1, "type": type_, "at": datetime.now(timezone.utc).isoformat(), "payload": payload}
-            digest = _chain_hash(self._tip, entry)
-            line = json.dumps({"entry": entry, "prev": self._tip, "hash": digest}, sort_keys=True, separators=(",", ":")) + "\n"
-            fd = os.open(self.path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | O_BINARY, 0o600)
-            try:
-                os.write(fd, line.encode("utf-8"))
-                os.fsync(fd)
-            finally:
-                os.close(fd)
-            self.entries.append(entry)
-            self._tip = digest
-            return entry
+            return self._append_locked(type_, payload)
 
     # ── views ───────────────────────────────────────────────────────────────
 
@@ -168,12 +172,15 @@ class Registry:
         model_id = hashlib.sha256(json.dumps(
             {"purpose": purpose, "base": base_model, "job": job_record_sha256, "artifact": artifact.get("sha256")}, sort_keys=True).encode("utf-8")
         ).hexdigest()[:16]
-        if model_id in self.models():
-            raise RegistryError(f"candidate {model_id} is already registered")
-        self._append("candidate_registered", {
-            "model_id": model_id, "purpose": purpose, "base_model": base_model, "method": method, "job_id": job_id,
-            "job_record_sha256": job_record_sha256, "dataset": dataset, "artifact": artifact, "note": note,
-        })
+        self.dir.mkdir(parents=True, exist_ok=True)
+        with device_lock(self.dir):
+            self._load()
+            if model_id in self.models():
+                raise RegistryError(f"candidate {model_id} is already registered")
+            self._append_locked("candidate_registered", {
+                "model_id": model_id, "purpose": purpose, "base_model": base_model, "method": method, "job_id": job_id,
+                "job_record_sha256": job_record_sha256, "dataset": dataset, "artifact": artifact, "note": note,
+            })
         return model_id
 
     def record_evaluation(self, model_id: str, report: dict[str, Any]) -> dict[str, Any]:
@@ -207,6 +214,24 @@ class Registry:
             raise RegistryError(f"{len(leaked)} evaluated example(s) were in the candidate's training data "
                                 f"(e.g. {leaked[0][:12]}): contaminated evaluation refused")
 
+        if not isinstance(report["metrics"], dict) or not isinstance(report["baselines"], dict):
+            raise RegistryError("metrics and baselines must be JSON objects")
+        for k, v in report["metrics"].items():
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
+                raise RegistryError(f"metric {k!r} must be a finite number")
+        for bname, bmetrics in report["baselines"].items():
+            if not isinstance(bmetrics, dict):
+                raise RegistryError(f"baseline {bname!r} must be a JSON object")
+            for k, v in bmetrics.items():
+                if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
+                    raise RegistryError(f"baseline {bname!r} metric {k!r} must be a finite number")
+        for opt_key in ("latency_p95_ms", "cost_micro_usd"):
+            ov = report.get(opt_key)
+            if ov is not None and (isinstance(ov, bool) or not isinstance(ov, (int, float)) or not math.isfinite(ov)):
+                raise RegistryError(f"{opt_key} must be a finite number")
+
+        purpose = state.candidate["purpose"]
+        current_active = self.active(purpose)
         payload = {
             "model_id": model_id, "suite": report["suite"], "kind": report["kind"],
             "dataset": {"name": eval_ref.name, "version": eval_ref.version},
@@ -215,6 +240,7 @@ class Registry:
             "higher_is_better": bool(report["higher_is_better"]), "baselines": report["baselines"],
             "checks": report.get("checks", []), "latency_p95_ms": report.get("latency_p95_ms"),
             "cost_micro_usd": report.get("cost_micro_usd"),
+            "active_model_id": current_active if "active" in report["baselines"] else None,
         }
         return self._append("evaluation_recorded", payload)
 
@@ -245,25 +271,48 @@ class Registry:
 
     def promote(self, model_id: str, confirmed: bool = False, policy: Optional[gates.PromotionPolicy] = None) -> dict[str, Any]:
         """Promote a candidate to active. Re-checks every gate; raises with the full list if any fail."""
-        state = self.get(model_id)
-        model_id = state.candidate["model_id"]
-        policy = policy or gates.load_policy(self.home)
-        failures = self.blockers(model_id, confirmed, policy)
-        if failures:
-            raise RegistryError("not promotable:\n  - " + "\n  - ".join(failures))
-        purpose = state.candidate["purpose"]
-        return self._append("promoted", {
-            "model_id": model_id, "purpose": purpose, "replaces": self.active(purpose), "confirmed_by": "human",
-            "policy_hash": gates.policy_hash(policy),
-        })
+        self.dir.mkdir(parents=True, exist_ok=True)
+        with device_lock(self.dir):
+            self._load()
+            state = self.get(model_id)
+            model_id = state.candidate["model_id"]
+            purpose = state.candidate["purpose"]
+            if self.active(purpose) == model_id:
+                raise RegistryError(f"not promotable:\n  - candidate {model_id} is already the active model")
+            policy = policy or gates.load_policy(self.home)
+            failures = self.blockers(model_id, confirmed, policy)
+            # Re-verify live dataset integrity/taint for training & evaluation datasets.
+            checked_ds: set[str] = set()
+            ds_specs = [state.candidate["dataset"]] + [e["dataset"] for e in state.evaluations if isinstance(e.get("dataset"), dict)]
+            for ds in ds_specs:
+                ref_str = f"{ds['name']}@{ds['version']}"
+                if ref_str in checked_ds:
+                    continue
+                checked_ds.add(ref_str)
+                try:
+                    ref = dataset_store.resolve(self.home, ref_str)
+                    live = dataset_audit.verify(self.home, ref)
+                    if live.tainted_examples or live.problems:
+                        failures.append(f"dataset {ref_str} is tainted or no longer intact")
+                except Exception as exc:  # noqa: BLE001
+                    failures.append(f"dataset {ref_str} could not be verified ({exc})")
+            if failures:
+                raise RegistryError("not promotable:\n  - " + "\n  - ".join(failures))
+            return self._append_locked("promoted", {
+                "model_id": model_id, "purpose": purpose, "replaces": self.active(purpose), "confirmed_by": "human",
+                "policy_hash": gates.policy_hash(policy),
+            })
 
     def rollback(self, purpose: str, reason: str) -> dict[str, Any]:
-        stack = self.active_by_purpose().get(purpose, [])
-        if not stack:
-            raise RegistryError(f"no promoted model for purpose {purpose!r} to roll back")
         if not reason.strip():
             raise RegistryError("give a reason")
-        return self._append("rolled_back", {"purpose": purpose, "from_model_id": stack[-1], "to_model_id": stack[-2] if len(stack) > 1 else None, "reason": reason})
+        self.dir.mkdir(parents=True, exist_ok=True)
+        with device_lock(self.dir):
+            self._load()
+            stack = self.active_by_purpose().get(purpose, [])
+            if not stack:
+                raise RegistryError(f"no promoted model for purpose {purpose!r} to roll back")
+            return self._append_locked("rolled_back", {"purpose": purpose, "from_model_id": stack[-1], "to_model_id": stack[-2] if len(stack) > 1 else None, "reason": reason})
 
 
 def _require(report: dict, keys: tuple[str, ...]) -> None:

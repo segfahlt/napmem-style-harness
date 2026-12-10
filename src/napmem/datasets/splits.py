@@ -33,7 +33,7 @@ from typing import Optional
 
 from napmem.config import datasets_root
 from napmem.locking import device_lock
-from napmem.osutil import O_BINARY
+from napmem.osutil import O_BINARY, write_all
 
 RULE_VERSION = 1
 GENESIS = "0" * 64
@@ -110,21 +110,26 @@ class SplitLedger:
 
     def decide(self, group_key: str, holdout_bp: int, pinned: bool, record: bool) -> SplitDecision:
         """Return (and, if ``record``, persist) the split for a group. First assignment wins."""
-        existing = self.get(group_key)
-        if existing is not None:
+        def _from_existing(existing: dict[str, Any]) -> SplitDecision:
             conflict = None
             if pinned and existing["split"] != "holdout":
                 conflict = "pinned to evaluation after it was assigned to train; keeping train (cannot un-train)"
             return SplitDecision(existing["split"], "ledger", conflict)
+
+        existing = self.get(group_key)
+        if existing is not None:
+            return _from_existing(existing)
         if pinned:
             decision = SplitDecision("holdout", "pin")
         else:
             decision = SplitDecision(rule_split(group_key, holdout_bp), "hash")
         if record:
-            self._append(group_key, decision, holdout_bp)
+            winner = self._append(group_key, decision, holdout_bp)
+            if winner is not None:
+                return _from_existing(winner)
         return decision
 
-    def _append(self, group_key: str, decision: SplitDecision, holdout_bp: int) -> None:
+    def _append(self, group_key: str, decision: SplitDecision, holdout_bp: int) -> Optional[dict[str, Any]]:
         entry = {
             "group_key": group_key,
             "split": decision.split,
@@ -137,14 +142,15 @@ class SplitLedger:
         with device_lock(self.dir):
             self._load()  # another process may have appended while we waited
             if group_key in self._entries:
-                return
+                return self._entries[group_key]
             digest = _entry_hash(self._tip, entry)
             line = json.dumps({"entry": entry, "prev": self._tip, "hash": digest}, sort_keys=True, separators=(",", ":")) + "\n"
             fd = os.open(self.path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | O_BINARY, 0o600)
             try:
-                os.write(fd, line.encode("utf-8"))
+                write_all(fd, line.encode("utf-8"))
                 os.fsync(fd)
             finally:
                 os.close(fd)
             self._entries[group_key] = entry
             self._tip = digest
+            return None

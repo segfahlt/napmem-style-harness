@@ -15,13 +15,18 @@ Endpoints:
 
 from __future__ import annotations
 
+import hmac
 import json
+import secrets
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Optional
+from urllib.parse import urlparse
 
 from napmem.derived import labels as L
+
+_MAX_BODY_BYTES = 1_048_576
 
 _PAGE = r"""<!doctype html>
 <html><head><meta charset="utf-8"><title>napmem · label</title>
@@ -56,7 +61,8 @@ _PAGE = r"""<!doctype html>
 let queue = [], idx = 0, summary = {labelled:0, pending:0};
 const root = document.getElementById('root');
 const prog = document.getElementById('prog');
-const esc = s => String(s).replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
+const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const CSRF_TOKEN = __NAPMEM_CSRF_TOKEN__;
 
 async function load() {
   const [t, s] = await Promise.all([
@@ -79,7 +85,7 @@ function render() {
     : `<button onclick="label('confirm')">confirm</button>
        <button class="bad" onclick="label('reject')">wrong</button>
        <button onclick="label('retire')">outdated</button>
-       <button onclick="edit()">edit…</button>
+       ${t.kind === 'node' ? '<button onclick="edit()">edit…</button>' : ''}
        <button onclick="skip()">skip</button>`;
   root.innerHTML = `<div class="card">
     <div class="kind">${esc(t.kind)}</div>
@@ -95,18 +101,30 @@ async function label(verdict, corrected_text, rating) {
   const body = { id: t.id, verdict };
   if (corrected_text) body.corrected_text = corrected_text;
   if (rating) body.rating = rating;
-  const r = await fetch('/api/label', { method:'POST', headers:{'content-type':'application/json'}, body: JSON.stringify(body) }).then(r => r.json());
+  const r = await fetch('/api/label', {
+    method:'POST',
+    headers:{'content-type':'application/json', 'x-napmem-token': CSRF_TOKEN},
+    body: JSON.stringify(body)
+  }).then(r => r.json());
   toast(r.ok ? 'saved' : ('error: ' + (r.error || '?')));
-  summary.labelled++; summary.pending = Math.max(0, summary.pending - 1);
-  idx++; render();
+  if (r.ok) {
+    summary.labelled++; summary.pending = Math.max(0, summary.pending - 1);
+    idx++; render();
+  }
 }
 function skip() { idx++; render(); }
 function edit() {
   const t = queue[idx];
   const cur = typeof t.content === 'object' ? (t.content.text || '') : '';
-  document.getElementById('editbox').innerHTML =
-    `<input type="text" id="editin" placeholder="replacement text -- Enter to save" value="${esc(cur)}">`;
-  const inp = document.getElementById('editin'); inp.focus();
+  const box = document.getElementById('editbox');
+  box.textContent = '';
+  const inp = document.createElement('input');
+  inp.type = 'text';
+  inp.id = 'editin';
+  inp.placeholder = 'replacement text -- Enter to save';
+  inp.value = cur;
+  box.appendChild(inp);
+  inp.focus();
   inp.onkeydown = e => { if (e.key === 'Enter') label('correct', inp.value); };
 }
 function toast(msg) { const el = document.getElementById('toast'); el.textContent = msg; el.classList.add('show'); setTimeout(() => el.classList.remove('show'), 1200); }
@@ -117,9 +135,24 @@ load();
 
 class _Handler(BaseHTTPRequestHandler):
     home: Optional[Path] = None
+    csrf_token: str = ""
+    allowed_hosts: tuple[str, ...] = ("127.0.0.1", "localhost", "::1")
 
     def log_message(self, *args):  # silence the default request logging
         pass
+
+    def _valid_host_and_origin(self) -> bool:
+        host_hdr = (self.headers.get("host") or "").strip()
+        if host_hdr:
+            parsed_host = urlparse(f"http://{host_hdr}").hostname or ""
+            if parsed_host.lower() not in self.allowed_hosts:
+                return False
+        origin = (self.headers.get("origin") or "").strip()
+        if origin:
+            parsed_origin = urlparse(origin)
+            if parsed_origin.scheme != "http" or (parsed_origin.hostname or "").lower() not in self.allowed_hosts:
+                return False
+        return True
 
     def _send(self, code: int, body: bytes, ctype: str) -> None:
         self.send_response(code)
@@ -132,8 +165,12 @@ class _Handler(BaseHTTPRequestHandler):
         self._send(code, json.dumps(obj, default=str).encode("utf-8"), "application/json")
 
     def do_GET(self) -> None:  # noqa: N802 - http.server API
+        if not self._valid_host_and_origin():
+            self._json({"ok": False, "error": "forbidden host or origin"}, code=403)
+            return
         if self.path in ("/", "/index.html"):
-            self._send(200, _PAGE.encode("utf-8"), "text/html; charset=utf-8")
+            page = _PAGE.replace("__NAPMEM_CSRF_TOKEN__", json.dumps(self.csrf_token))
+            self._send(200, page.encode("utf-8"), "text/html; charset=utf-8")
         elif self.path == "/api/targets":
             try:
                 targets = L.export_targets(self.home, pending_only=True)
@@ -153,12 +190,29 @@ class _Handler(BaseHTTPRequestHandler):
             self._send(404, b"not found", "text/plain")
 
     def do_POST(self) -> None:  # noqa: N802
+        if not self._valid_host_and_origin():
+            self._json({"ok": False, "error": "forbidden host or origin"}, code=403)
+            return
         if self.path != "/api/label":
             self._send(404, b"not found", "text/plain")
             return
+        ctype = (self.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+        if ctype != "application/json":
+            self._json({"ok": False, "error": "content-type must be application/json"}, code=415)
+            return
+        provided_token = (self.headers.get("x-napmem-token") or "").strip()
+        if self.csrf_token and not hmac.compare_digest(provided_token, self.csrf_token):
+            self._json({"ok": False, "error": "missing or invalid CSRF token"}, code=403)
+            return
         try:
             length = int(self.headers.get("content-length", 0))
+            if length < 0 or length > _MAX_BODY_BYTES:
+                self._json({"ok": False, "error": "invalid content-length"}, code=413 if length > _MAX_BODY_BYTES else 400)
+                return
             data = json.loads(self.rfile.read(length) or b"{}")
+            if not isinstance(data, dict):
+                self._json({"ok": False, "error": "body must be a JSON object"}, code=400)
+                return
         except Exception:  # noqa: BLE001
             self._json({"ok": False, "error": "bad request body"}, code=400)
             return
@@ -184,8 +238,12 @@ class _Handler(BaseHTTPRequestHandler):
 
 def make_server(home: Optional[Path] = None, host: str = "127.0.0.1", port: int = 0) -> ThreadingHTTPServer:
     """Create (but don't start) the labelling server. ``port=0`` picks a free one."""
-    handler = type("_BoundHandler", (_Handler,), {"home": home})
-    return ThreadingHTTPServer((host, port), handler)
+    token = secrets.token_urlsafe(24)
+    allowed = tuple({host.lower(), "127.0.0.1", "localhost", "::1"})
+    handler = type("_BoundHandler", (_Handler,), {"home": home, "csrf_token": token, "allowed_hosts": allowed})
+    server = ThreadingHTTPServer((host, port), handler)
+    server.csrf_token = token  # type: ignore[attr-defined]
+    return server
 
 
 def serve(home: Optional[Path] = None, host: str = "127.0.0.1", port: int = 8765,

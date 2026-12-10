@@ -123,12 +123,13 @@ def get_evidence(
             return {"error": f"no event {event_id!r}"}
         if not include_sensitive and row["classification"] in ("sensitive", "excluded"):
             return {"error": f"event {event_id!r} is classified {row['classification']!r} and withheld"}
+        r_where, r_params = blocked_clause("r", include_sensitive)
         citing = [
             r["derived_id"]
             for r in index.db.execute(
                 "SELECT s.derived_id FROM record_sources s JOIN records r ON r.derived_id = s.derived_id"
-                " WHERE s.source_id = ? AND r.superseded = 0 ORDER BY r.produced_at LIMIT 50",
-                (event_id,),
+                " WHERE s.source_id = ? AND r.superseded = 0 AND r.retired = 0" + r_where + " ORDER BY r.produced_at LIMIT 50",
+                (event_id, *r_params),
             )
         ]
     event = events_by_id(home, {event_id}).get(event_id)
@@ -178,7 +179,7 @@ def search_records(
         where += " AND t.derived_type = ?"
         params = (*params, record_type)
     if not include_superseded:
-        where += " AND t.superseded = 0"
+        where += " AND t.superseded = 0 AND t.retired = 0"
     with _open(home) as index:
         rows = index.search("records", query, limit=_limit(limit), where=where, params=params)
     hits = [{**_record_row(r), "snippet": r["snippet"]} for r in rows]
@@ -216,10 +217,16 @@ def get_records(
             if not include_sensitive and rec.classification.value in ("sensitive", "excluded"):
                 out.append({"derived_id": rid, "error": f"classified {rec.classification.value!r} and withheld"})
                 continue
-            newer = index.db.execute("SELECT derived_id FROM records WHERE supersedes = ?", (rid,)).fetchone()
+            r_where, r_params = blocked_clause("r", include_sensitive)
+            newer = index.db.execute(
+                "SELECT r.derived_id FROM records r WHERE r.supersedes = ?" + r_where,
+                (rid, *r_params),
+            ).fetchone()
             edges = index.db.execute(
-                "SELECT derived_id, relationship_type, from_id, to_id FROM edges WHERE from_id = ? OR to_id = ? LIMIT 50",
-                (rid, rid),
+                "SELECT e.derived_id, e.relationship_type, e.from_id, e.to_id"
+                " FROM edges e JOIN records r ON r.derived_id = e.derived_id"
+                " WHERE (e.from_id = ? OR e.to_id = ?) AND r.superseded = 0 AND r.retired = 0" + r_where + " LIMIT 50",
+                (rid, rid, *r_params),
             ).fetchall()
             out.append(
                 {
@@ -249,14 +256,15 @@ def list_episodes(
     """Most recent (non-superseded) episodes with how many nodes/edges each has."""
     home = home or napmem_home()
     where, params = blocked_clause("r", include_sensitive)
+    m_where, m_params = blocked_clause("m", include_sensitive)
     with _open(home) as index:
         rows = index.db.execute(
-            "SELECT r.*, (SELECT COUNT(*) FROM records m WHERE m.episode_id = r.derived_id AND m.derived_type='node') AS nodes,"
-            " (SELECT COUNT(*) FROM records m WHERE m.episode_id = r.derived_id AND m.derived_type='relationship') AS edges,"
+            "SELECT r.*, (SELECT COUNT(*) FROM records m WHERE m.episode_id = r.derived_id AND m.derived_type='node' AND m.superseded = 0 AND m.retired = 0" + m_where + ") AS nodes,"
+            " (SELECT COUNT(*) FROM records m WHERE m.episode_id = r.derived_id AND m.derived_type='relationship' AND m.superseded = 0 AND m.retired = 0" + m_where + ") AS edges,"
             " (SELECT COUNT(*) FROM record_sources s WHERE s.derived_id = r.derived_id AND s.source_kind='event') AS events"
-            " FROM records r WHERE r.derived_type='episode' AND r.superseded = 0" + where +
+            " FROM records r WHERE r.derived_type='episode' AND r.superseded = 0 AND r.retired = 0" + where +
             " ORDER BY r.produced_at DESC LIMIT ?",
-            [*params, _limit(limit)],
+            [*m_params, *m_params, *params, _limit(limit)],
         ).fetchall()
     episodes = [{**_record_row(r), "nodes": r["nodes"], "relationships": r["edges"], "events": r["events"]} for r in rows]
     return _safe({"count": len(episodes), "episodes": episodes}, home)
@@ -278,7 +286,7 @@ def read_episode(
         member_ids = [
             r["derived_id"]
             for r in index.db.execute(
-                "SELECT derived_id FROM records WHERE episode_id = ? AND superseded = 0 ORDER BY produced_at LIMIT 200",
+                "SELECT derived_id FROM records WHERE episode_id = ? AND superseded = 0 AND retired = 0 ORDER BY produced_at LIMIT 200",
                 (episode_id,),
             )
         ]
@@ -316,6 +324,17 @@ def follow_relations(
     seen_edges: dict[str, dict[str, Any]] = {}
     frontier = deque([(record_id, 0)])
     with _open(home) as index:
+        def _is_blocked(node_id: str) -> bool:
+            if include_sensitive:
+                return False
+            r_row = index.db.execute("SELECT classification FROM records WHERE derived_id = ?", (node_id,)).fetchone()
+            if r_row is not None and r_row["classification"] in ("sensitive", "excluded"):
+                return True
+            e_row = index.db.execute("SELECT classification FROM evidence WHERE event_id = ?", (node_id,)).fetchone()
+            return e_row is not None and e_row["classification"] in ("sensitive", "excluded")
+
+        if _is_blocked(record_id):
+            return {"error": f"record {record_id!r} is classified sensitive/excluded and withheld"}
         while frontier and len(seen_edges) < MAX_EDGES:
             current, level = frontier.popleft()
             if level >= depth:
@@ -325,9 +344,14 @@ def follow_relations(
                 clauses.append("from_id = ?")
             if direction in ("in", "both"):
                 clauses.append("to_id = ?")
-            sql = "SELECT e.*, r.classification FROM edges e JOIN records r ON r.derived_id = e.derived_id WHERE (" + " OR ".join(clauses) + ")"
+            sql = (
+                "SELECT e.*, r.classification FROM edges e JOIN records r ON r.derived_id = e.derived_id"
+                " WHERE (" + " OR ".join(clauses) + ") AND r.superseded = 0 AND r.retired = 0"
+            )
             for row in index.db.execute(sql, [current] * len(clauses)).fetchall():
                 if not include_sensitive and row["classification"] in ("sensitive", "excluded"):
+                    continue
+                if _is_blocked(row["from_id"]) or _is_blocked(row["to_id"]):
                     continue
                 if row["derived_id"] in seen_edges:
                     continue

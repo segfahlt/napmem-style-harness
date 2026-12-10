@@ -29,7 +29,7 @@ def served(napmem_home: Path):
     host, port = server.server_address[:2]
     base = f"http://{host}:{port}"
     try:
-        yield base, napmem_home
+        yield base, napmem_home, server.csrf_token
     finally:
         server.shutdown()
         server.server_close()
@@ -41,21 +41,24 @@ def _get(url: str) -> str:
         return r.read().decode("utf-8")
 
 
-def _post(url: str, obj: dict) -> dict:
+def _post(url: str, obj: dict, token: str = "") -> dict:
     data = json.dumps(obj).encode()
-    req = urllib.request.Request(url, data=data, headers={"content-type": "application/json"})
+    headers = {"content-type": "application/json"}
+    if token:
+        headers["x-napmem-token"] = token
+    req = urllib.request.Request(url, data=data, headers=headers)
     with urllib.request.urlopen(req, timeout=5) as r:
         return json.loads(r.read())
 
 
 def test_page_served(served):
-    base, _ = served
+    base, _, _ = served
     html = _get(base + "/")
     assert "<title>napmem" in html and "/api/label" in html
 
 
 def test_targets_and_summary(served):
-    base, _ = served
+    base, _, _ = served
     targets = json.loads(_get(base + "/api/targets"))["targets"]
     assert targets and all("id" in t and "kind" in t for t in targets)
     summary = json.loads(_get(base + "/api/summary"))
@@ -63,18 +66,18 @@ def test_targets_and_summary(served):
 
 
 def test_post_label_applies_and_reduces_pending(served):
-    base, home = served
+    base, home, token = served
     targets = json.loads(_get(base + "/api/targets"))["targets"]
     node = next(t for t in targets if t["kind"] == "node")
     before = json.loads(_get(base + "/api/summary"))["pending"]
-    res = _post(base + "/api/label", {"id": node["id"], "verdict": "reject"})
+    res = _post(base + "/api/label", {"id": node["id"], "verdict": "reject"}, token=token)
     assert res["ok"] is True
     after = json.loads(_get(base + "/api/summary"))["pending"]
     assert after == before - 1
 
 
 def test_post_label_unknown_id_is_404(served):
-    base, _ = served
+    base, _, token = served
     with pytest.raises(urllib.error.HTTPError) as ei:
-        _post(base + "/api/label", {"id": "nope", "verdict": "reject"})
+        _post(base + "/api/label", {"id": "nope", "verdict": "reject"}, token=token)
     assert ei.value.code == 404

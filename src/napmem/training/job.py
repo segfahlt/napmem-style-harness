@@ -129,12 +129,20 @@ def preflight(home: Path, spec: JobSpec, probe: Probe = nvidia_smi_probe) -> Pre
     missing = sorted(set(spec.products) - available)
     if missing:
         out.problems.append(f"dataset has no train/ data for product(s): {', '.join(missing)}")
+    from napmem.osutil import resolve_within
+
     h = hashlib.sha256()
     for f in sorted(manifest["files"], key=lambda f: f["path"]):
         if f["split"] != "train" or f["product"] not in spec.products:
             continue
-        path = ref.path / f["path"]
-        assert path.parent.name == "train", "only train/ files may ever be handed to a trainer"
+        try:
+            path = resolve_within(ref.path, f["path"])
+        except ValueError as exc:
+            out.problems.append(f"unsafe manifest path {f['path']!r}: {exc}")
+            continue
+        if path.parent.name != "train":
+            out.problems.append(f"refusing non-train path {f['path']!r}")
+            continue
         out.train_files.append(path)
         out.train_example_count += f["lines"]
         h.update(f["path"].encode("utf-8") + b":" + f["sha256"].encode("ascii") + b"\n")

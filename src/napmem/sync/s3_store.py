@@ -138,8 +138,12 @@ class S3ObjectStore:
         return "created"
 
     def _same_or_conflict(self, key: str, full: str, digest: str) -> PutResult:
+        from contextlib import closing
+
         try:
-            existing = self._client.get_object(Bucket=self._bucket, Key=full)["Body"].read()
+            body = self._client.get_object(Bucket=self._bucket, Key=full)["Body"]
+            with closing(body):
+                existing = body.read()
         except Exception as exc:
             raise ObjectStoreError(f"could not read existing {key!r}: {type(exc).__name__}: {exc}") from exc
         if hashlib.sha256(existing).hexdigest() == digest:
@@ -156,9 +160,13 @@ class S3ObjectStore:
     # ── get / head / list ──────────────────────────────────────────────────
 
     def get(self, key: str) -> bytes:
+        from contextlib import closing
+
         full = self._full(key)
         try:
-            return self._client.get_object(Bucket=self._bucket, Key=full)["Body"].read()
+            body = self._client.get_object(Bucket=self._bucket, Key=full)["Body"]
+            with closing(body):
+                return body.read()
         except Exception as exc:
             if _error_code(exc) in _NOT_FOUND_CODES:
                 raise ObjectNotFoundError(key) from None

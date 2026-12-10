@@ -512,7 +512,7 @@ def test_workspaces_list_aggregates_unique_dirs(napmem_home: Path) -> None:
 # --------------------------------------------------------------------------
 
 
-def _drive_chat_loop(napmem_home: Path, monkeypatch, scripted_inputs: list[str]):
+def _drive_chat_loop(napmem_home: Path, monkeypatch, scripted_inputs: list[str], *, incognito: bool = True):
     """Run chat with a faked input stream and faked conversation/no-extract.
 
     Returns the CliRunner result so assertions can check captured output.
@@ -540,10 +540,10 @@ def _drive_chat_loop(napmem_home: Path, monkeypatch, scripted_inputs: list[str])
     monkeypatch.setattr(
         "napmem.cli.main.assemble_new_events", lambda *a, **k: (_ for _ in ()).throw(ValueError("boom"))
     )
-    return runner.invoke(
-        cli_main.app,
-        ["chat", "--incognito", "--no-extract", "--model", "deepseek/deepseek-chat"],
-    )
+    args = ["chat", "--no-extract", "--model", "deepseek/deepseek-chat"]
+    if incognito:
+        args.insert(1, "--incognito")
+    return runner.invoke(cli_main.app, args)
 
 
 def test_chat_slash_mcp_lists_registered_servers(napmem_home: Path, monkeypatch) -> None:
@@ -561,9 +561,9 @@ def test_chat_slash_mcp_empty_state(napmem_home: Path, monkeypatch) -> None:
 
 
 def test_chat_slash_workspaces_shows_current_session_workspace(napmem_home: Path, monkeypatch) -> None:
-    # A session records its own workspace as soon as it opens, so by the time
+    # A non-incognito session records its own workspace as soon as it opens, so by the time
     # /workspaces runs there is always at least the default `~/napmem` entry.
-    res = _drive_chat_loop(napmem_home, monkeypatch, ["/workspaces", "exit"])
+    res = _drive_chat_loop(napmem_home, monkeypatch, ["/workspaces", "exit"], incognito=False)
     assert res.exit_code == 0, res.output
     assert str(Path.home() / "napmem") in res.output
     assert "sessions=1" in res.output

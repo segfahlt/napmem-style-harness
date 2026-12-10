@@ -334,6 +334,7 @@ def write_extraction(
             node_type=node.node_type,
             content={"text": node.text},
             source_event_ids=verified,
+            source_derived_ids=[episode.derived_id] if not verified else (),
             derivation_method="model",
             derivation_version="v1",
             derivation_tool=derivation_tool,

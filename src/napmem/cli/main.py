@@ -1471,7 +1471,7 @@ def chat(
     # is a *hint* for which thread to offer, never the session's identity --
     # the operator always sees the prompt (or opted out with --new), so resume
     # is never silent. Answering "n" (or a bad interactive read) starts fresh.
-    if resume_session is None and not new and resume_mode != "never":
+    if not incognito and resume_session is None and not new and resume_mode != "never":
         candidate = latest_active_session(str(workdir), home=home)
         if candidate is not None:
             if resume_mode == "auto":
@@ -1490,13 +1490,15 @@ def chat(
                     resume_session = candidate
                     workspace = Path(candidate.workspace) if candidate.workspace else workdir
 
-    if resume_session is not None:
-        # The persisted OpenHands state lives under the recorded base dir, not
-        # under any --persistence-dir the user might pass on the resume line.
-        persistence_base = Path(resume_session.persistence_dir)
-    else:
-        persistence_base = persistence_dir or (home / "openhands_state")
-    persistence_base.mkdir(parents=True, exist_ok=True)
+    persistence_base: Optional[Path] = None
+    if not incognito:
+        if resume_session is not None:
+            # The persisted OpenHands state lives under the recorded base dir, not
+            # under any --persistence-dir the user might pass on the resume line.
+            persistence_base = Path(resume_session.persistence_dir)
+        else:
+            persistence_base = persistence_dir or (home / "openhands_state")
+        persistence_base.mkdir(parents=True, exist_ok=True)
     if not tui:
         typer.echo(
             f"workspace={workdir}  model={active.model}"
@@ -1589,7 +1591,7 @@ def chat(
         model=active.model,
         provider=active.provider,
         profile_name=active.profile_name,
-        persistence_dir=str(persistence_base),
+        persistence_dir=str(persistence_base) if persistence_base is not None else None,
         incognito=incognito,
         extra_callbacks=[] if tui else [echo_callback],
         visualizer=tui_visualizer,  # None in line mode (the quiet daily driver)
@@ -1699,31 +1701,32 @@ def chat(
                 fallback_window=window,
             )
 
-        if resume_session is not None:
-            # Refresh metadata (workspace/persistence now canonicalized) on
-            # resume so a later resume stays consistent. Keep the recorded
-            # model so the next resume restores it too.
-            record_resumable_session(
-                resume_session.session_id,
-                openhands_conversation_id=resume_session.openhands_conversation_id,
-                workspace=str(workdir),
-                persistence_dir=str(persistence_base),
-                model=active.model,
-                provider=active.provider,
-                profile_name=active.profile_name,
-                home=home,
-            )
-        else:
-            record_resumable_session(
-                session.session_id,
-                openhands_conversation_id=str(session.conversation.state.id),
-                workspace=str(workdir),
-                persistence_dir=str(persistence_base),
-                model=active.model,
-                provider=active.provider,
-                profile_name=active.profile_name,
-                home=home,
-            )
+        if not incognito and persistence_base is not None:
+            if resume_session is not None:
+                # Refresh metadata (workspace/persistence now canonicalized) on
+                # resume so a later resume stays consistent. Keep the recorded
+                # model so the next resume restores it too.
+                record_resumable_session(
+                    resume_session.session_id,
+                    openhands_conversation_id=resume_session.openhands_conversation_id,
+                    workspace=str(workdir),
+                    persistence_dir=str(persistence_base),
+                    model=active.model,
+                    provider=active.provider,
+                    profile_name=active.profile_name,
+                    home=home,
+                )
+            else:
+                record_resumable_session(
+                    session.session_id,
+                    openhands_conversation_id=str(session.conversation.state.id),
+                    workspace=str(workdir),
+                    persistence_dir=str(persistence_base),
+                    model=active.model,
+                    provider=active.provider,
+                    profile_name=active.profile_name,
+                    home=home,
+                )
         conversation = session.conversation
         def _swap_model(new_resolved: "profiles_mod.ResolvedModel", reason: str) -> None:
             """Switch the live conversation to another resolved model (shared by /profile and /model).
@@ -1914,6 +1917,12 @@ def chat(
                     continue
                 if stripped.startswith("/profile "):
                     name = stripped[len("/profile ") :].strip()
+                    if name == "new":
+                        # In the TUI this opens the profile wizard; line mode already
+                        # has /model (which saves a profile for the picked model), so
+                        # point there instead of failing on a profile literally named "new".
+                        typer.echo("to add a profile here, use /model (it saves the model you pick)")
+                        continue
                     try:
                         new_resolved = profiles_mod.resolve_llm(home, profile_name=name)
                     except (ProfileNotFoundError, ProfileResolutionError) as exc:
@@ -1938,13 +1947,15 @@ def chat(
 
     # Capture the model you ended on, so a later resume restores it even if you
     # switched mid-session (/profile, the model menu). Best-effort.
-    if not incognito:
+    if not incognito and persistence_base is not None:
         try:
+            existing = get_resumable_session(session_id, home=home)
             record_resumable_session(
                 session_id,
                 openhands_conversation_id=str(conversation.state.id),
                 workspace=str(workdir),
                 persistence_dir=str(persistence_base),
+                archived=existing.archived if existing is not None else False,
                 model=active.model,
                 provider=active.provider,
                 profile_name=active.profile_name,
@@ -1992,7 +2003,11 @@ def chat(
                    f"Retry later with `napmem episodes extract`.", err=True)
         return
     skipped = len(result.skipped_relationships)
-    summary = f"extracted {len(proposal.nodes)} node(s), {len(result.written) - len(proposal.nodes)} relationship(s)"
+    from napmem.derived.record import DerivedKind
+
+    n_nodes = sum(1 for r in result.written if r.derived_type == DerivedKind.NODE)
+    n_rels = sum(1 for r in result.written if r.derived_type == DerivedKind.RELATIONSHIP)
+    summary = f"extracted {n_nodes} node(s), {n_rels} relationship(s)"
     if skipped:
         summary += f" (skipped {skipped} relationship(s) with unresolvable endpoints)"
     typer.echo(summary)
@@ -2035,7 +2050,10 @@ def doctor(offline: bool = typer.Option(False, "--offline", help="Skip the SDK u
     seq = sequence_for_device(seq_root(home), identity.device_id)
     typer.echo(f"sequence: {seq.peek()}")
 
-    recovered = recover_orphaned_segments(events_root(home), identity.device_id)
+    from napmem.locking import device_lock
+
+    with device_lock(events_root(home) / identity.device_id):
+        recovered = recover_orphaned_segments(events_root(home), identity.device_id)
     if recovered:
         typer.echo(f"recovered {len(recovered)} orphaned segment(s): {', '.join(recovered)}")
     else:

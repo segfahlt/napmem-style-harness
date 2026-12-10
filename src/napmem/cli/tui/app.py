@@ -31,9 +31,14 @@ from textual.app import App, ComposeResult
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.message import Message
 from textual import events
-from textual.widgets import Footer, Input, RichLog, Static
+from textual.widgets import Footer, Input, OptionList, RichLog, Static
+from textual.widgets.option_list import Option
 
 from napmem.cli.tui.widgets import Collapsible, CollapsibleNavigationMixin
+
+# Commands whose next token is an argument, so completing them should leave a
+# space ready for it (kept in sync with ``_insert_command``'s palette behaviour).
+_COMMANDS_WITH_ARG = {"/profile", "/settings", "/correct", "/rate", "/model"}
 
 
 class ChatInput(Input):
@@ -56,6 +61,34 @@ class ChatInput(Input):
                 self.replace(text, *selection)
         event.stop()
 
+
+class CommandSuggest(OptionList):
+    """An inline ``/``-command autocomplete list shown under the prompt.
+
+    Dropping this list over the input as a *modal* stole focus (so you couldn't
+    keep typing to narrow the list). Instead it's a non-focusable strip: the
+    :class:`~textual.widgets.Input` keeps focus and the app drives the
+    highlight from the prompt's own key presses, filtering as you type. It's
+    hidden (:attr:`display`) until the prompt holds a ``/``-prefix.
+    """
+
+    def __init__(self, *, id: str | None = None) -> None:
+        super().__init__(id=id)
+        self.can_focus = False
+
+    def show_matches(self, options: list[Option]) -> None:
+        """Replace the rows and highlight the first (``OptionList.set_options``
+        leaves the highlight unset, which would make Tab a no-op)."""
+        self.set_options(options)
+        if options:
+            self.highlighted = 0
+
+    def move(self, delta: int) -> None:
+        count = self.option_count
+        if count == 0:
+            return
+        current = self.highlighted if self.highlighted is not None else 0
+        self.highlighted = (current + delta) % count
 
 
 class MenuLaunch(Static):
@@ -107,6 +140,14 @@ class ChatTUI(CollapsibleNavigationMixin, App):
     #status { height: 1; padding: 0 1; color: $text-muted; }
     #bottom { height: auto; width: 100%; }
     #prompt { height: 3; }
+    #commands-suggest {
+        height: auto;
+        max-height: 12;
+        border: thick $accent;
+        background: $surface;
+        display: none;
+    }
+    #commands-suggest.-visible { display: block; }
     #infobar { height: 1; background: $panel; width: 100%; padding: 0 0; }
     MenuLaunch { width: auto; padding: 0 1; margin: 0 1 0 0; color: $text; }
     MenuLaunch:hover { background: $accent; color: $text; }
@@ -152,6 +193,7 @@ class ChatTUI(CollapsibleNavigationMixin, App):
         self._activity_timer = None
         self._busy = False
         self._ui_thread_id: int | None = None
+        self._suppress_suggest: str | None = None
 
     def compose(self) -> ComposeResult:
         yield VerticalScroll(id="log")
@@ -159,6 +201,7 @@ class ChatTUI(CollapsibleNavigationMixin, App):
         yield Static("", id="status")
         yield Footer()
         with Vertical(id="bottom"):
+            yield CommandSuggest(id="commands-suggest")
             yield ChatInput(placeholder="message, /command, or 'exit'", id="prompt")
             with Horizontal(id="infobar"):
                 yield MenuLaunch("provider", "", id="chip-provider")
@@ -262,6 +305,9 @@ class ChatTUI(CollapsibleNavigationMixin, App):
 
     def open_model_settings(self) -> None:
         """Open the per-model settings screen for the current model."""
+        if self._busy:
+            self._set_status("wait for the current turn to finish before tuning model settings")
+            return
         if self._api is None or not hasattr(self._api, "model_settings"):
             self._set_status("model settings unavailable in this session")
             return
@@ -284,6 +330,9 @@ class ChatTUI(CollapsibleNavigationMixin, App):
 
     def open_menu(self, kind: str, *, provider: str | None = None) -> None:
         """Open a menu of ``kind`` (commands/provider/model/profile) as a modal."""
+        if self._busy:
+            self._set_status("wait for the current turn to finish before opening menus")
+            return
         if self._api is None:
             self._set_status("menus unavailable in this session")
             return
@@ -317,7 +366,7 @@ class ChatTUI(CollapsibleNavigationMixin, App):
     def _insert_command(self, command: str) -> None:
         prompt = self.query_one("#prompt", Input)
         prompt.focus()
-        if command in {"/profile", "/settings", "/correct", "/rate", "/model"}:
+        if command in _COMMANDS_WITH_ARG:
             prompt.value = command + " "
         else:
             prompt.value = command
@@ -386,17 +435,83 @@ class ChatTUI(CollapsibleNavigationMixin, App):
 
     # -- input handling -----------------------------------------------------
 
+    def _command_options(self) -> list[Option]:
+        """All ``/``-commands as list rows (one-off, from the chat table)."""
+        from napmem.cli.chat_input import CHAT_COMMANDS
+
+        return [
+            Option(f"{c.name}  [dim]{c.help}[/dim]", id=c.name)
+            for c in CHAT_COMMANDS
+        ]
+
     def on_input_changed(self, event: Input.Changed) -> None:
-        # Typing "/" alone in an empty prompt pops the command palette (the
-        # same one the ⌘ commands chip opens), so "/" teaches you the commands
-        # instead of silently doing nothing.
-        if event.value == "/":
-            prompt = self.query_one("#prompt", Input)
-            prompt.value = ""
-            self.open_menu("commands")
+        # Typing "/" starts an inline command menu that *filters as you type*
+        # (``/mo`` -> /model, /mode). It's a non-focusable strip under the
+        # prompt so focus never leaves the input -- unlike the old modal
+        # palette, which grabbed focus and swallowed further typing.
+        suggest = self.query_one("#commands-suggest", CommandSuggest)
+        text = event.value
+        if self._suppress_suggest is not None and text == self._suppress_suggest:
+            # This change came from completing a command, not typing: keep the
+            # menu the completion just dismissed from springing back open.
+            self._suppress_suggest = None
+            suggest.remove_class("-visible")
+            return
+        # Only the command *name* narrows the list; once a space is typed the
+        # prompt is free text (e.g. "/model gpt") and the menu goes away.
+        if text.startswith("/") and " " not in text:
+            prefix = text
+            options = [o for o in self._command_options()
+                       if o.id.startswith(prefix)]
+            if options:
+                suggest.show_matches(options)
+                suggest.add_class("-visible")
+                return
+        suggest.remove_class("-visible")
+
+    def _complete_command(self) -> None:
+        """Fill the highlighted command into the prompt (cursor after it)."""
+        suggest = self.query_one("#commands-suggest", CommandSuggest)
+        option = suggest.highlighted_option
+        if option is None or option.id is None:
+            return
+        prompt = self.query_one("#prompt", Input)
+        command = option.id
+        # Commands that take an argument get a trailing space to start typing it.
+        new_value = command + " " if command in _COMMANDS_WITH_ARG else command
+        self._suppress_suggest = new_value
+        prompt.value = new_value
+        prompt.cursor_position = len(prompt.value)
+        suggest.remove_class("-visible")
+        prompt.focus()
+
+    def on_key(self, event: events.Key) -> None:
+        # Drive the inline command menu from the prompt's own key presses so the
+        # input keeps focus. Up/Down highlight, Tab/Enter accept, Esc hides.
+        suggest = self.query_one("#commands-suggest", CommandSuggest)
+        if not suggest.has_class("-visible"):
+            return
+        if self.query_one("#prompt", Input) is not self.focused:
+            return
+        if event.key == "down":
+            suggest.move(1)
+            event.stop()
+        elif event.key == "up":
+            suggest.move(-1)
+            event.stop()
+        elif event.key == "tab":
+            self._complete_command()
+            event.stop()
+        elif event.key == "escape":
+            suggest.remove_class("-visible")
+            event.stop()
+        # Enter is left to on_input_submitted so a fully-typed command can be
+        # submitted directly; Tab is the explicit "complete this" gesture.
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
         line = event.value
+        self._suppress_suggest = None
+        self.query_one("#commands-suggest", CommandSuggest).remove_class("-visible")
         prompt = self.query_one("#prompt", Input)
         prompt.value = ""
         if self._busy:
@@ -469,6 +584,39 @@ class ChatTUI(CollapsibleNavigationMixin, App):
 
     def _set_status(self, text: str) -> None:
         self.query_one("#status", Static).update(text)
+
+    # -- blocking prompts for worker-thread flows ---------------------------
+
+    def ask_modal(self, title: str, *, hint: str = "", secret: bool = False,
+                  initial: str = "", password: bool | None = None) -> Optional[str]:
+        """Push a one-field :class:`PromptScreen` and block until it's answered.
+
+        For flows that run on a worker thread (the profile wizard) but need to
+        stop and ask the user something. The screen is pushed on the UI thread
+        and this call waits on an :class:`threading.Event`; the UI stays live
+        (the modal is focused and animated) while the worker is suspended.
+        Returns the typed text, or ``None`` if the user cancelled.
+
+        Must be called from a non-UI thread; calling it on the UI thread would
+        deadlock (the event never fires because the UI can't pump the modal).
+        """
+        from napmem.cli.tui.profile_screen import PromptScreen
+
+        secret = secret if password is None else password
+        done = threading.Event()
+        box: list[Optional[str]] = [None]
+
+        def _collect(value: Optional[str]) -> None:
+            box[0] = value
+            done.set()
+
+        self.call_from_thread(
+            self.push_screen,
+            PromptScreen(title, hint=hint, secret=secret, initial=initial),
+            _collect,
+        )
+        done.wait()
+        return box[0]
 
     # -- actions ------------------------------------------------------------
 

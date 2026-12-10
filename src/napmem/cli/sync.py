@@ -163,10 +163,13 @@ def push_cmd(
     if device_id is not None:
         # A quiet device's last segment stays .part until something finalizes it;
         # this skips any segment a live recorder still owns.
-        recover_orphaned_segments(events_root(home), device_id)
+        from napmem.locking import device_lock
+
+        with device_lock(events_root(home) / device_id):
+            recover_orphaned_segments(events_root(home), device_id)
     try:
         store = open_store(cfg)
-        report = engine.push(home, store, PolicyGate(policy), remote=name, dry_run=dry_run)
+        report = engine.push(home, store, PolicyGate(policy, home=home), remote=name, dry_run=dry_run)
     except (RuntimeError, ValueError) as exc:
         raise _fail(str(exc))
 

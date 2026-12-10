@@ -131,8 +131,8 @@ def atomic_write_json(path: Path, data: dict, mode: int) -> None:
     """
     path.parent.mkdir(parents=True, exist_ok=True)
     chmod_private(path.parent, _DIR_MODE)
-    tmp_path = path.with_name(f".{path.name}.tmp-{os.getpid()}")
-    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | O_BINARY, mode)
+    tmp_path = path.with_name(f".{path.name}.tmp-{os.getpid()}-{os.urandom(4).hex()}")
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_BINARY, mode)
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
             json.dump(data, f, indent=2, sort_keys=True)
@@ -188,7 +188,9 @@ def append_capture_log(record: dict, home: Path | None = None) -> None:
     path = capture_errors_log(home)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        with open(path, "a", encoding="utf-8") as f:
+        chmod_private(path.parent, _DIR_MODE)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | O_BINARY, 0o600)
+        with os.fdopen(fd, "a", encoding="utf-8", newline="\n") as f:
             f.write(_json.dumps(record, sort_keys=True, default=str) + "\n")
     except Exception:
         pass

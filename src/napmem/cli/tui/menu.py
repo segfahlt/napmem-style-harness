@@ -175,11 +175,11 @@ class LabelReviewScreen(ModalScreen[None]):
 
     def compose(self) -> ComposeResult:
         with Vertical():
-            yield Label("", id="lr-progress")
-            yield Label("", id="lr-title")
-            yield Label("", id="lr-body")
-            yield Label("keys: n/p move · g/b/1-5 (episode) · c/x/r/e edit (record) · q quit",
-                        id="lr-keys")
+            yield Label("", id="lr-progress", markup=False)
+            yield Label("", id="lr-title", markup=False)
+            yield Label("", id="lr-body", markup=False)
+            yield Label("keys: n/p move · g/b/1-5 (episode) · c/x/r (record) · q quit",
+                        id="lr-keys", markup=False)
 
     def on_mount(self) -> None:
         self._render()
@@ -215,6 +215,16 @@ class LabelReviewScreen(ModalScreen[None]):
         self._i = max(self._i - 1, 0)
         self._render()
 
+    def action_quit(self) -> None:
+        self.dismiss(None)
+
+    def action_edit(self) -> None:
+        # Inline text editing is available in the web UI (`/label-web`); keep
+        # the binding safe so pressing `e` never raises an unhandled error.
+        self.query_one("#lr-keys", Label).update(
+            "use /label-web for inline text edits · n/p move · c/x/r · q quit"
+        )
+
     def action_verdict(self, verdict: str) -> None:
         it = self._cur()
         if it is None:
@@ -224,6 +234,7 @@ class LabelReviewScreen(ModalScreen[None]):
                 self._apply(it, "confirm", None, rating=int(verdict))
             else:
                 self._apply(it, verdict, None)
-        except Exception:  # noqa: BLE001 - a failed label must not trap you in the modal
-            pass
+        except Exception as exc:  # noqa: BLE001 - report error, do not count as labelled
+            self.query_one("#lr-keys", Label).update(f"error: {exc} · n to skip · q quit")
+            return
         self._advance()

@@ -29,8 +29,14 @@ _PATTERNS: list[tuple[str, re.Pattern[str]]] = [
         "aws_secret_access_key",
         re.compile(r"(?<![A-Za-z0-9/+=])[A-Za-z0-9/+=]{40}(?![A-Za-z0-9/+=])"),
     ),
-    ("openai_style_secret_key", re.compile(r"\bsk-[A-Za-z0-9]{16,}\b")),
-    ("github_token", re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b")),
+    (
+        "openai_style_secret_key",
+        re.compile(r"\bsk-(?:(?:proj|svcacct|admin|ant-api\d+)-)?[A-Za-z0-9_-]{16,}\b"),
+    ),
+    (
+        "github_token",
+        re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b"),
+    ),
     (
         "bearer_token",
         re.compile(r"\bBearer\s+[A-Za-z0-9\-._~+/]{16,}=*", re.IGNORECASE),
@@ -38,9 +44,9 @@ _PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     (
         "pem_private_key_block",
         re.compile(
-            r"-----BEGIN (?:RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----"
+            r"-----BEGIN (?:(?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----"
             r".*?"
-            r"-----END (?:RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----",
+            r"-----END (?:(?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----",
             re.DOTALL,
         ),
     ),
@@ -63,7 +69,8 @@ def find_secret_patterns(value: Any) -> list[str]:
                 if name not in found and pattern.search(v):
                     found.append(name)
         elif isinstance(v, dict):
-            for item in v.values():
+            for k, item in v.items():
+                _walk(k)
                 _walk(item)
         elif isinstance(v, (list, tuple)):
             for item in v:
@@ -90,7 +97,7 @@ def redact_pure(value: Any) -> tuple[Any, list[str]]:
                     hits.append(name)
             return v
         if isinstance(v, dict):
-            return {k: _walk(x) for k, x in v.items()}
+            return {_walk(k) if isinstance(k, str) else k: _walk(x) for k, x in v.items()}
         if isinstance(v, list):
             return [_walk(x) for x in v]
         if isinstance(v, tuple):
@@ -118,7 +125,10 @@ def scrub_value(value: Any, event_id: str, home: Path | None = None) -> Any:
     if isinstance(value, str):
         return _redact_string(value, event_id, home)
     if isinstance(value, dict):
-        return {k: scrub_value(v, event_id, home) for k, v in value.items()}
+        return {
+            _redact_string(k, event_id, home) if isinstance(k, str) else k: scrub_value(v, event_id, home)
+            for k, v in value.items()
+        }
     if isinstance(value, list):
         return [scrub_value(v, event_id, home) for v in value]
     if isinstance(value, tuple):
@@ -143,5 +153,11 @@ def scrub_bytes(data: bytes, event_id: str, home: Path | None = None) -> bytes:
     try:
         text = data.decode("utf-8")
     except UnicodeDecodeError:
-        return data
+        if b"\x00" in data:
+            return data
+        # Text with occasional non-UTF-8 bytes (e.g. terminal output): scrub
+        # using surrogateescape so non-UTF-8 bytes round-trip untouched while
+        # ASCII secret patterns are still redacted.
+        text = data.decode("utf-8", errors="surrogateescape")
+        return _redact_string(text, event_id, home).encode("utf-8", errors="surrogateescape")
     return _redact_string(text, event_id, home).encode("utf-8")

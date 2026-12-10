@@ -24,7 +24,7 @@ import os
 from pathlib import Path
 
 from napmem.events.envelope import ArtifactRef
-from napmem.osutil import O_BINARY, replace_atomic
+from napmem.osutil import O_BINARY, publish_create_only, unlink_quiet, validate_sha256
 
 
 class ArtifactCorruptionError(RuntimeError):
@@ -40,6 +40,7 @@ class ArtifactStore:
         return self._root
 
     def _path_for(self, sha256: str) -> Path:
+        validate_sha256(sha256)
         return self._root / sha256[:2] / sha256
 
     def put(self, data: bytes, content_type: str) -> ArtifactRef:
@@ -47,29 +48,19 @@ class ArtifactStore:
         target = self._path_for(digest)
         if not target.exists():
             target.parent.mkdir(parents=True, exist_ok=True)
-            tmp = target.with_name(f".{target.name}.tmp-{os.getpid()}")
+            tmp = target.with_name(f".{target.name}.tmp-{os.getpid()}-{os.urandom(4).hex()}")
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_BINARY, 0o600)
             try:
-                fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_BINARY, 0o600)
-                try:
-                    with os.fdopen(fd, "wb") as f:
-                        f.write(data)
-                        f.flush()
-                        os.fsync(f.fileno())
-                    replace_atomic(tmp, target)
-                except BaseException:
-                    tmp.unlink(missing_ok=True)
-                    raise
-            except FileExistsError:
-                # Another writer beat us to a same-named tmp file (rare,
-                # e.g. duplicate pid across containers); retry with a
-                # random-ish extra suffix to avoid a live race.
-                tmp = target.with_name(f".{target.name}.tmp-{os.getpid()}-{id(data)}")
-                fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_BINARY, 0o600)
                 with os.fdopen(fd, "wb") as f:
                     f.write(data)
                     f.flush()
                     os.fsync(f.fileno())
-                replace_atomic(tmp, target)
+                try:
+                    publish_create_only(tmp, target)
+                except FileExistsError:
+                    pass  # content-addressed: identical bytes already published
+            finally:
+                unlink_quiet(tmp)
         return ArtifactRef(sha256=digest, size=len(data), content_type=content_type)
 
     def get(self, sha256: str, verify: bool = True) -> bytes:

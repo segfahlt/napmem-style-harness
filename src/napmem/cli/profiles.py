@@ -332,11 +332,25 @@ def save_profile(
     # form build_llm produced (e.g. SubQ builds as openai/id). Every runtime use
     # rebuilds via build_llm, so the stored copy is for display/reload only --
     # and keeping canonical preserves provider identity across reloads.
+    updates: dict = {}
     if llm.model != model:
-        llm = llm.model_copy(update={"model": model})
+        updates["model"] = model
+    if api_key is None:
+        # Never silently copy an environment API key (or "not-needed" placeholder)
+        # into plaintext profile storage when --api-key was not explicitly passed.
+        from pydantic import SecretStr
+
+        updates["api_key"] = SecretStr("")
+    if updates:
+        llm = llm.model_copy(update=updates)
 
     store = _profile_store(profile_store_dir)
-    store.save(name, llm, include_secrets=True)
+    old_umask = os.umask(0o077) if hasattr(os, "umask") and os.name != "nt" else None
+    try:
+        store.save(name, llm, include_secrets=api_key is not None)
+    finally:
+        if old_umask is not None:
+            os.umask(old_umask)
     chmod_private(store.base_dir / f"{name}.json", 0o600)  # defense in depth -- see module docstring
 
     home = home or napmem_home()

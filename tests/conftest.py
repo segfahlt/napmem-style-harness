@@ -7,9 +7,23 @@ import pytest
 
 @pytest.fixture
 def napmem_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """An isolated NAPMEM_HOME for a single test."""
+    """An isolated NAPMEM_HOME (and HOME/USERPROFILE + OpenHands profiles) for a single test."""
     home = tmp_path / "napmem_home"
     monkeypatch.setenv("NAPMEM_HOME", str(home))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    try:
+        from napmem.cli import profiles as _profiles_mod
+        from openhands.sdk.llm import LLMProfileStore
+
+        default_profiles = tmp_path / ".openhands" / "profiles"
+        monkeypatch.setattr(
+            _profiles_mod,
+            "_profile_store",
+            lambda base_dir=None: LLMProfileStore(base_dir=base_dir or default_profiles),
+        )
+    except Exception:  # noqa: BLE001
+        pass
     return home
 
 

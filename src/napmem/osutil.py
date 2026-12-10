@@ -33,6 +33,48 @@ O_BINARY: int = getattr(os, "O_BINARY", 0)
 _REPLACE_RETRIES = 20
 _REPLACE_DELAY = 0.025
 
+_SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*\Z")
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}\Z")
+_WSL_UNSAFE_URL_CHARS = set('&|<>^%"\r\n\t ')
+
+
+def write_all(fd: int, data: bytes) -> None:
+    """Write every byte in ``data`` to raw file descriptor ``fd``."""
+    view = memoryview(data)
+    written = 0
+    total = len(view)
+    while written < total:
+        n = os.write(fd, view[written:])
+        if n <= 0:
+            raise OSError("short write: os.write returned 0")
+        written += n
+
+
+def validate_safe_id(value: str, label: str = "id") -> str:
+    """Validate that ``value`` is a single, path-safe identifier (no separators or ``..``)."""
+    if not isinstance(value, str) or not _SAFE_ID_RE.match(value) or ".." in value:
+        raise ValueError(f"invalid {label}: {value!r}")
+    return value
+
+
+def validate_sha256(value: str) -> str:
+    """Validate that ``value`` is a lowercase 64-hex-character SHA-256 digest."""
+    if not isinstance(value, str) or not _SHA256_RE.match(value):
+        raise ValueError(f"invalid sha256 digest: {value!r}")
+    return value
+
+
+def resolve_within(root: Path, rel: str | Path) -> Path:
+    """Resolve ``root / rel`` and verify the result stays inside ``root``."""
+    root_resolved = root.resolve()
+    rel_path = Path(rel)
+    if rel_path.is_absolute():
+        raise ValueError(f"path escapes root {root}: {rel!r}")
+    target = (root_resolved / rel_path).resolve()
+    if not target.is_relative_to(root_resolved):
+        raise ValueError(f"path escapes root {root}: {rel!r}")
+    return target
+
 
 def chmod_private(path: str | os.PathLike, mode: int) -> None:
     """Best-effort ``chmod``; a no-op on Windows (see module docstring)."""
@@ -148,6 +190,11 @@ def open_url(url: str) -> bool:
         except Exception:  # noqa: BLE001
             return False
     if is_wsl():
+        from urllib.parse import urlparse
+
+        parsed = urlparse(url)
+        if parsed.scheme not in ("http", "https") or any(c in _WSL_UNSAFE_URL_CHARS for c in url):
+            return False
         # Prefer wslview (wslu) if installed; else hand the URL to Windows.
         if shutil.which("wslview"):
             return _run(["wslview", url])

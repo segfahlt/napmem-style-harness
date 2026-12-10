@@ -134,13 +134,20 @@ def load_manifest(ref: DatasetRef) -> dict[str, Any]:
 
 def iter_examples_with_file(ref: DatasetRef, manifest: Optional[dict] = None, split: Optional[str] = None, product: Optional[str] = None) -> Iterator[tuple[dict, dict]]:
     """``(manifest file entry, example)`` pairs, so callers know which file an example is in."""
+    from napmem.osutil import resolve_within
+
     manifest = manifest or load_manifest(ref)
     for f in manifest["files"]:
         if (split and f["split"] != split) or (product and f["product"] != product):
             continue
-        for line in (ref.path / f["path"]).read_bytes().split(b"\n"):
-            if line.strip():
-                yield f, json.loads(line.decode("utf-8"))
+        try:
+            file_path = resolve_within(ref.path, f["path"])
+        except ValueError as exc:
+            raise DatasetError(f"{ref.path}: unsafe manifest path ({exc})") from None
+        with file_path.open("rb") as fh:
+            for line in fh:
+                if line.strip():
+                    yield f, json.loads(line.decode("utf-8"))
 
 
 def iter_examples(ref: DatasetRef, manifest: Optional[dict] = None, split: Optional[str] = None, product: Optional[str] = None) -> Iterator[dict]:

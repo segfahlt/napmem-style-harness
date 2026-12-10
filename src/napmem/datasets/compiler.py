@@ -146,14 +146,38 @@ def compile_examples(
     )
 
     # Permanent split for every group seen (assigned on first sight, even with no examples yet).
+    # Also guard against holdout_group_by switching (session <-> repository): if any session
+    # was already recorded under the alternate key format, honor its prior split and record a conflict
+    # if the new group would disagree.
     group_of = {sid: group_key_for(s, policy) for sid, s in sessions.items()}
     pinned_groups = {group_of[sid] for sid in gov.pinned_eval_sessions if sid in group_of}
+    for sid, s in sessions.items():
+        gk = group_of[sid]
+        alt_keys = [f"session:{sid}"]
+        if s.repository:
+            alt_keys.append(f"repo:{s.repository}")
+        for alt in alt_keys:
+            if alt != gk:
+                prior = ledger.get(alt)
+                if prior is not None and prior.split == "holdout":
+                    pinned_groups.add(gk)
     split_of: dict[str, str] = {}
     for gk in sorted(set(group_of.values())):
         decision = ledger.decide(gk, policy.holdout_bp, gk in pinned_groups, record=record_splits)
         split_of[gk] = decision.split
         if decision.conflict:
             result.split_conflicts.append(f"{gk}: {decision.conflict}")
+    # Also check if a session previously trained under the alternate key would now land in holdout.
+    for sid, s in sessions.items():
+        gk = group_of[sid]
+        alt_keys = [f"session:{sid}"] + ([f"repo:{s.repository}"] if s.repository else [])
+        for alt in alt_keys:
+            if alt != gk:
+                prior = ledger.get(alt)
+                if prior is not None and prior.split != split_of[gk]:
+                    result.split_conflicts.append(
+                        f"{gk}: session {sid} was previously assigned {prior.split!r} under {alt!r}"
+                    )
     result.ledger_tip = ledger.tip
 
     ctx = BuildContext(home, corpus, sessions, policy)
@@ -161,14 +185,29 @@ def compile_examples(
     for name in sorted(products):
         candidates.extend(BUILDERS[name](ctx))
 
-    # Pre-gate content hashes of everything that falls in a holdout group (eligible or not):
-    # the leakage guard must know about evaluation content even if it is itself ineligible.
-    holdout_hashes = {
-        content_hash(c.product, c.content) for c in candidates if split_of[group_of[c.session_id]] == "holdout"
-    }
+    # Pre-gate content hashes (both pre- and post-redaction) of everything that falls in a holdout
+    # group (eligible or not): the leakage guard must know about evaluation content even if it is
+    # itself ineligible or redacted.
+    holdout_hashes: set[str] = set()
+    for c in candidates:
+        if split_of[group_of[c.session_id]] == "holdout":
+            holdout_hashes.add(content_hash(c.product, c.content))
+            if policy.on_secret == "redact" and find_secret_patterns(c.content):
+                redacted_content, _ = redact_pure(c.content)
+                holdout_hashes.add(content_hash(c.product, redacted_content))
 
     seen_ids: dict[str, str] = {}
-    for c in sorted(candidates, key=lambda c: (c.product, content_hash(c.product, c.content), c.session_id)):
+    # Process holdout candidates before train candidates so holdout examples are never bumped by
+    # train duplicates.
+    for c in sorted(
+        candidates,
+        key=lambda c: (
+            0 if split_of[group_of[c.session_id]] == "holdout" else 1,
+            c.product,
+            content_hash(c.product, c.content),
+            c.session_id,
+        ),
+    ):
         session = sessions[c.session_id]
         gk = group_of[c.session_id]
         split = split_of[gk]

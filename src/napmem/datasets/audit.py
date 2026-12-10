@@ -57,10 +57,15 @@ def _check_integrity(ref: DatasetRef, manifest: dict, report: Report) -> None:
         report.problems.append("manifest does not match its own dataset_id")
     if not manifest.get("version", "").endswith("-" + manifest.get("dataset_id", "?")[:16]):
         report.problems.append("version name does not match dataset_id")
+    from napmem.osutil import resolve_within
+
     for f in manifest["files"]:
-        path = ref.path / f["path"]
         try:
+            path = resolve_within(ref.path, f["path"])
             data = path.read_bytes()
+        except ValueError:
+            report.problems.append(f"{f['path']}: path escapes dataset directory")
+            continue
         except OSError:
             report.problems.append(f"{f['path']}: missing")
             continue
@@ -69,9 +74,12 @@ def _check_integrity(ref: DatasetRef, manifest: dict, report: Report) -> None:
         if len([ln for ln in data.split(b"\n") if ln.strip()]) != f["lines"]:
             report.problems.append(f"{f['path']}: line count does not match the manifest")
     try:
-        ex = (ref.path / manifest["excluded"]["file"]).read_bytes()
+        ex_path = resolve_within(ref.path, manifest["excluded"]["file"])
+        ex = ex_path.read_bytes()
         if hashlib.sha256(ex).hexdigest() != manifest["excluded"]["sha256"]:
             report.problems.append("excluded.jsonl does not match the manifest hash")
+    except ValueError:
+        report.problems.append("excluded.jsonl path escapes dataset directory")
     except OSError:
         report.problems.append("excluded.jsonl missing")
 

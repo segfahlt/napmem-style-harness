@@ -327,7 +327,13 @@ class CollapsibleNavigationMixin:
         """Handle navigation between collapsible cells."""
         event.stop()
 
-        scroll_view = self.query_one("#scroll_view")
+        try:
+            scroll_view = self.query_one("#log")
+        except Exception:  # noqa: BLE001
+            try:
+                scroll_view = self.query_one("#scroll_view")
+            except Exception:  # noqa: BLE001
+                return
         collapsibles = list(scroll_view.query(Collapsible))  # type: ignore[union-attr]
         if not collapsibles:
             return

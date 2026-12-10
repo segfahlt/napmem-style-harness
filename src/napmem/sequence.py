@@ -29,7 +29,7 @@ import os
 import threading
 from pathlib import Path
 
-from napmem.osutil import O_BINARY
+from napmem.osutil import O_BINARY, validate_safe_id, write_all
 
 _WIDTH = 20
 
@@ -59,10 +59,13 @@ class DeviceSequence:
         raw = os.read(fd, _WIDTH + 16)  # a little slack in case of trailing junk
         if not raw:
             return 0
-        text = raw.decode("ascii", errors="strict").strip()
-        if not text:
-            return 0
-        if not text.isdigit() or len(raw.rstrip(b"\n")) != _WIDTH:
+        try:
+            text = raw.decode("ascii", errors="strict").strip()
+        except UnicodeDecodeError as exc:
+            raise SequenceCorruptionError(
+                f"sequence state file {self._path} contains non-ASCII bytes: {raw!r}"
+            ) from exc
+        if not text or not text.isdigit() or len(raw.rstrip(b"\n")) != _WIDTH:
             raise SequenceCorruptionError(
                 f"sequence state file {self._path} does not contain a valid "
                 f"{_WIDTH}-digit counter: {raw!r}"
@@ -85,7 +88,7 @@ class DeviceSequence:
                 encoded = f"{new_value:0{_WIDTH}d}".encode("ascii")
                 assert len(encoded) == _WIDTH
                 os.lseek(fd, 0, os.SEEK_SET)
-                os.write(fd, encoded)
+                write_all(fd, encoded)
                 os.fsync(fd)
                 return new_value
             finally:
@@ -104,4 +107,5 @@ class DeviceSequence:
 
 
 def sequence_for_device(seq_root: Path, device_id: str) -> DeviceSequence:
+    validate_safe_id(device_id, "device_id")
     return DeviceSequence(seq_root / f"{device_id}.state")

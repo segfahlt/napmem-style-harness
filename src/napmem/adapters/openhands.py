@@ -75,9 +75,11 @@ def _model_dump(obj: Any) -> Any:
     return obj
 
 
-def _is_mutating_file_command(action: Optional[dict]) -> bool:
-    if not action:
+def _is_mutating_file_command(action: Optional[dict], tool_name: Optional[str] = None) -> bool:
+    if not isinstance(action, dict):
         return False
+    if tool_name == "apply_patch":
+        return isinstance(action.get("patch"), str) and bool(action.get("patch"))
     return action.get("command") in _MUTATING_FILE_EDITOR_COMMANDS
 
 
@@ -154,7 +156,10 @@ class OpenHandsCaptureCallback:
                 "unmapped OpenHands event kind %s (id=%s)", kind, getattr(event, "id", None)
             )
             return
-        handler(event)
+        try:
+            handler(event)
+        except Exception as exc:  # noqa: BLE001 - capture must remain fail-open
+            logger.debug("capture handler failed for %s: %s", kind, exc)
 
     def _handle_SystemPromptEvent(self, event: Any) -> None:
         tools = getattr(event, "tools", None) or []
@@ -200,18 +205,29 @@ class OpenHandsCaptureCallback:
             large_payload_content_type="application/json",
             parent_event_id=getattr(event, "parent_id", None),
         )
-        if tool_name in FILE_EDITING_TOOL_NAMES and _is_mutating_file_command(action):
+        if tool_name in FILE_EDITING_TOOL_NAMES and _is_mutating_file_command(action, tool_name):
             self.recorder.record(
                 EventType.PATCH_PROPOSED,
                 payload={
                     "tool_name": tool_name,
-                    "command": action.get("command") if action else None,
-                    "path": action.get("path") if action else None,
+                    "command": action.get("command") if isinstance(action, dict) else None,
+                    "path": action.get("path") if isinstance(action, dict) else None,
                 },
                 large_payload=_dump_json(action),
                 large_payload_content_type="application/json",
                 parent_event_id=getattr(event, "id", None),
             )
+
+    def _handle_ConversationErrorEvent(self, event: Any) -> None:
+        self.recorder.record(
+            EventType.TOOL_FAILED,
+            payload={
+                "kind": "conversation_error",
+                "code": getattr(event, "code", None),
+                "detail": str(getattr(event, "detail", "") or ""),
+            },
+            parent_event_id=getattr(event, "parent_id", None),
+        )
 
     def _handle_ObservationEvent(self, event: Any) -> None:
         tool_name = getattr(event, "tool_name", None)
@@ -521,7 +537,7 @@ def captured_conversation(
     )
     try:
         yield CapturedSession(conversation=conversation, recorder=recorder, session_id=session_id, callback=callback)
-    except Exception as exc:
+    except BaseException as exc:
         capture.session_ended(status=f"error:{type(exc).__name__}", message=str(exc))
         raise
     else:
@@ -529,5 +545,9 @@ def captured_conversation(
     finally:
         try:
             conversation.close()
+        except Exception:
+            pass
+        try:
+            recorder.close()
         except Exception:
             pass

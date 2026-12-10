@@ -404,6 +404,192 @@ def test_tui_profile_switch_updates_info_bar_and_notifies_caller():
     assert any("switched to 'work'" in line for line in s.app.lines)
 
 
+def test_new_profile_wizard_bridges_io_modals_and_switches(monkeypatch):
+    """`/profile new` runs the (synchronous) onboarding wizard on the worker
+    thread, bridging its ask/secret prompts to TUI modals and switching to the
+    profile it created. Onboarding itself is monkeypatched so no network is hit."""
+    from napmem.cli import onboarding
+    from napmem.cli.tui.session import _Session, _handle_line
+
+    class _FakeAgent:
+        def model_copy(self, update=None):
+            return self
+
+    class _FakeConv:
+        agent = _FakeAgent()
+
+        def send_message(self, *a, **k):
+            pass
+
+        def run(self):
+            pass
+
+    class _Profiles:
+        def resolve_llm(self, home, profile_name=None):
+            return type("R", (), {"model": "openai/gpt-4o-mini", "provider": "openai",
+                                   "profile_name": profile_name, "system_prompt": None})()
+
+        def build_llm(self, resolved):
+            return object()
+
+    class _App:
+        """Fake app: canned modal answers, records say() lines."""
+
+        def __init__(self, answers):
+            self._answers = list(answers)
+            self.lines = []
+            self.prompts = []
+
+        def write_line(self, text):
+            self.lines.append(text)
+
+        def refresh_info(self):
+            pass
+
+        def ask_modal(self, title, *, hint="", secret=False, initial="", password=None):
+            self.prompts.append((title, secret))
+            return self._answers.pop(0)
+
+    # The wizard, as the real one would, drives IO and saves a profile.
+    def fake_select_model(home, io, env=None, fetch=None, profile_store_dir=None,
+                          preselect=None, current=None, header=""):
+        provider = io.ask("provider (number): ")
+        key = io.secret("OpenAI API key: ")
+        io.say(f"chose provider {provider}")
+        io.ask("model (number, name, or part of a name): ")
+        assert key == "sk-test"
+        return "openai"
+
+    monkeypatch.setattr(onboarding, "select_model", fake_select_model)
+
+    switched = {}
+
+    def on_model_change(resolved):
+        switched["profile"] = resolved.profile_name
+
+    s = _Session(conversation=_FakeConv(), home=__import__("pathlib").Path("."),
+                 workdir=__import__("pathlib").Path("."), profiles_mod=_Profiles(),
+                 mcp_mod=None, list_known_workspaces=lambda: [], mark_session_archived=lambda *a, **k: None,
+                 on_model_change=on_model_change)
+    s.app = _App(answers=["2", "sk-test", "1"])
+    _handle_line(s, "/profile new")
+
+    assert s.app.prompts[1][1] is True                 # the API-key prompt is masked
+    assert any("chose provider 2" in line for line in s.app.lines)   # say() -> transcript
+    assert switched.get("profile") == "openai"          # switched to the new profile
+    assert any("saved new profile 'openai'" in line for line in s.app.lines)
+
+
+def test_new_profile_cancelled_modal_stops_cleanly(monkeypatch):
+    """Cancelling a wizard prompt (modal returns None) aborts without switching."""
+    from napmem.cli import onboarding
+    from napmem.cli.tui.session import _Session, _handle_line
+
+    class _FakeConv:
+        class agent:
+            pass
+
+        def send_message(self, *a, **k):
+            pass
+
+        def run(self):
+            pass
+
+    class _Profiles:
+        def resolve_llm(self, home, profile_name=None):
+            raise AssertionError("must not switch after a cancel")
+
+    class _App:
+        def __init__(self):
+            self.lines = []
+
+        def write_line(self, text):
+            self.lines.append(text)
+
+        def refresh_info(self):
+            pass
+
+        def ask_modal(self, title, **kw):
+            return None                                # user hit Esc
+
+    def fake_select_model(home, io, **kw):
+        io.secret("API key: ")                          # raises EOFError on cancel
+        raise AssertionError("should not get here")
+
+    monkeypatch.setattr(onboarding, "select_model", fake_select_model)
+
+    s = _Session(conversation=_FakeConv(), home=__import__("pathlib").Path("."),
+                 workdir=__import__("pathlib").Path("."), profiles_mod=_Profiles(),
+                 mcp_mod=None, list_known_workspaces=lambda: [], mark_session_archived=lambda *a, **k: None)
+    s.app = _App()
+    _handle_line(s, "/profile new")
+
+    assert any("cancelled" in line.lower() for line in s.app.lines)
+
+
+def test_prompt_screen_dismisses_with_entered_text():
+    from napmem.cli.tui.profile_screen import PromptScreen
+
+    async def run():
+        app = ChatTUI(run_turn=lambda line: None, should_exit=lambda line: False)
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            result = {}
+
+            def done(value):
+                result["v"] = value
+
+            app.push_screen(PromptScreen("API key:", secret=True), done)
+            await pilot.pause()
+            screen = app.screen
+            assert isinstance(screen, PromptScreen)
+            field = screen.query_one("#ps-input")
+            assert field.password is True                  # masked entry
+            await pilot.press("s", "k", "1")
+            await pilot.press("enter")
+            await pilot.pause()
+            assert result["v"] == "sk1"
+
+    asyncio.run(run())
+
+
+def test_prompt_screen_escape_returns_none():
+    from napmem.cli.tui.profile_screen import PromptScreen
+
+    async def run():
+        app = ChatTUI(run_turn=lambda line: None, should_exit=lambda line: False)
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            result = {}
+            app.push_screen(PromptScreen("Provider:"), lambda v: result.__setitem__("v", v))
+            await pilot.pause()
+            await pilot.press("escape")
+            await pilot.pause()
+            assert result["v"] is None
+
+    asyncio.run(run())
+
+
+def test_profile_menu_includes_new_profile_row():
+    from napmem.cli.tui.session import _Session, profile_menu_items
+
+    class _Profiles:
+        def list_profiles(self, home):
+            return [{"name": "work", "model": "deepseek/deepseek-chat", "provider": "deepseek", "is_default": True}]
+
+    class _FakeConv:
+        def run(self):
+            pass
+
+    s = _Session(conversation=_FakeConv(), home=__import__("pathlib").Path("."),
+                 workdir=__import__("pathlib").Path("."), profiles_mod=_Profiles(),
+                 mcp_mod=None, list_known_workspaces=lambda: [], mark_session_archived=lambda *a, **k: None)
+    items = profile_menu_items(s)
+    values = [it.value for it in items]
+    assert "profile:new" in values                     # the "＋ new profile…" row
+    assert "profile:work" in values
+
+
 def test_turn_redirects_stray_stdout_stderr_to_log(tmp_path):
     """Prints from the SDK/tools during a turn must not bleed through the
     full-screen UI; they go to the log instead. (The worker runs off-thread,
@@ -466,10 +652,10 @@ def _fake_api(menu_items_by_kind, chosen=("profile:work",)):
     return _API()
 
 
-def test_typing_slash_opens_command_palette():
-    from napmem.cli.tui.menu import MenuItem, MenuScreen
+def test_typing_slash_opens_inline_suggest_without_stealing_focus():
+    from napmem.cli.tui.app import CommandSuggest
 
-    api = _fake_api({"commands": [MenuItem("/help", value="/help")]})
+    api = _fake_api({})
 
     async def run():
         app = ChatTUI(run_turn=lambda line: None, should_exit=lambda line: False, api=api)
@@ -478,10 +664,124 @@ def test_typing_slash_opens_command_palette():
             prompt = app.query_one("#prompt")
             await pilot.press("/")
             await pilot.pause()
-            assert isinstance(app.screen, MenuScreen)   # palette opened
-            assert prompt.value == ""                    # "/" consumed
-            await pilot.press("escape")
+            suggest = app.query_one("#commands-suggest", CommandSuggest)
+            assert suggest.has_class("-visible")          # inline list shown
+            assert "/" in prompt.value                    # "/" stays in the input
+            assert app.focused is prompt                  # focus never leaves it
+            assert not isinstance(app.screen, CommandSuggest)
+
+    asyncio.run(run())
+
+
+def test_inline_suggest_filters_as_you_type():
+    from napmem.cli.tui.app import CommandSuggest
+
+    api = _fake_api({})
+
+    async def run():
+        app = ChatTUI(run_turn=lambda line: None, should_exit=lambda line: False, api=api)
+        async with app.run_test(size=(100, 30)) as pilot:
             await pilot.pause()
+            prompt = app.query_one("#prompt")
+            await pilot.press("/")
+            await pilot.pause()
+            for ch in "mo":
+                await pilot.press(ch)
+            await pilot.pause()
+            suggest = app.query_one("#commands-suggest", CommandSuggest)
+            ids = [o.id for o in suggest.options]
+            assert ids and all(i.startswith("/mo") for i in ids)
+            # /model and /mode both survive the "/mo" prefix; /help does not.
+            assert "/model" in ids and "/mode" in ids and "/help" not in ids
+            assert app.focused is prompt
+
+    asyncio.run(run())
+
+
+def test_inline_suggest_completes_highlighted_command_on_tab():
+    from napmem.cli.tui.app import CommandSuggest
+
+    api = _fake_api({})
+
+    async def run():
+        app = ChatTUI(run_turn=lambda line: None, should_exit=lambda line: False, api=api)
+        async with app.run_test(size=(100, 30)) as pilot:
+            await pilot.pause()
+            prompt = app.query_one("#prompt")
+            await pilot.press("/")
+            for ch in "hel":
+                await pilot.press(ch)
+            await pilot.pause()
+            await pilot.press("tab")
+            await pilot.pause()
+            assert prompt.value == "/help"                # filled in
+            assert not app.query_one("#commands-suggest", CommandSuggest).has_class("-visible")
+            assert app.focused is prompt
+
+    asyncio.run(run())
+
+
+def test_inline_suggest_arrow_navigation_and_arg_completion():
+    from napmem.cli.tui.app import CommandSuggest
+
+    api = _fake_api({})
+
+    async def run():
+        app = ChatTUI(run_turn=lambda line: None, should_exit=lambda line: False, api=api)
+        async with app.run_test(size=(100, 30)) as pilot:
+            await pilot.pause()
+            prompt = app.query_one("#prompt")
+            await pilot.press("/")
+            await pilot.pause()
+            suggest = app.query_one("#commands-suggest", CommandSuggest)
+            first = suggest.highlighted
+            await pilot.press("down")                     # move the highlight
+            await pilot.pause()
+            assert suggest.highlighted != first
+            assert app.focused is prompt                  # still the input
+            await pilot.press("up")                       # back to the top
+            await pilot.pause()
+            assert suggest.highlighted == first
+            # Pick /model (has an argument) via Tab: filled with a trailing space.
+            for ch in "mod":
+                await pilot.press(ch)
+            await pilot.press("backspace")                # "/mo" -> both /mode & /model
+            await pilot.pause()
+            # Filter to a single match and complete it.
+            for ch in "del":
+                await pilot.press(ch)
+            await pilot.pause()
+            await pilot.press("tab")
+            await pilot.pause()
+            assert prompt.value == "/model "              # arg command gets a space
+
+    asyncio.run(run())
+
+
+def test_inline_suggest_hides_once_argument_typed_and_on_escape():
+    from napmem.cli.tui.app import CommandSuggest
+
+    api = _fake_api({})
+
+    async def run():
+        app = ChatTUI(run_turn=lambda line: None, should_exit=lambda line: False, api=api)
+        async with app.run_test(size=(100, 30)) as pilot:
+            await pilot.pause()
+            prompt = app.query_one("#prompt")
+            await pilot.press("/")
+            await pilot.pause()
+            suggest = app.query_one("#commands-suggest", CommandSuggest)
+            assert suggest.has_class("-visible")
+            await pilot.press(" ")                        # begin the argument
+            await pilot.pause()
+            assert not suggest.has_class("-visible")      # free text: menu gone
+            await pilot.press("backspace")                # back to "/"
+            await pilot.pause()
+            assert suggest.has_class("-visible")
+            await pilot.press("escape")                   # dismiss
+            await pilot.pause()
+            assert not suggest.has_class("-visible")
+            assert app.focused is prompt
 
     asyncio.run(run())
 

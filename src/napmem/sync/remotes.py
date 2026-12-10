@@ -16,7 +16,7 @@ from napmem.config import atomic_write_json, sync_remotes_file
 from napmem.sync.object_store import ObjectStore
 from napmem.osutil import read_text_shared
 
-_NAME_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_\-]*$")
+_NAME_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_\-]*\Z")
 _LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
 
 
@@ -45,6 +45,8 @@ def validate_remote(name: str, cfg: dict[str, Any]) -> dict[str, Any]:
         endpoint = cfg.get("endpoint_url")
         if endpoint:
             parsed = urlparse(str(endpoint))
+            if parsed.username or parsed.password:
+                raise RemoteConfigError("endpoint_url must not contain embedded credentials")
             if parsed.scheme == "http" and parsed.hostname not in _LOCAL_HOSTS:
                 raise RemoteConfigError("endpoint_url must be https (http is allowed only for localhost)")
             if parsed.scheme not in ("http", "https") or not parsed.hostname:
@@ -65,7 +67,12 @@ def load_remotes(home: Optional[Path] = None) -> dict[str, dict[str, Any]]:
     remotes = raw.get("remotes") if isinstance(raw, dict) else None
     if not isinstance(remotes, dict):
         raise RemoteConfigError(f"{path}: expected an object with a 'remotes' map")
-    return {name: validate_remote(name, cfg) for name, cfg in remotes.items()}
+    out_remotes: dict[str, dict[str, Any]] = {}
+    for name, cfg in remotes.items():
+        if not isinstance(cfg, dict):
+            raise RemoteConfigError(f"{path}: remote {name!r} must be a JSON object")
+        out_remotes[name] = validate_remote(name, cfg)
+    return out_remotes
 
 
 def save_remotes(remotes: dict[str, dict[str, Any]], home: Optional[Path] = None) -> None:

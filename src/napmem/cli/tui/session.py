@@ -77,6 +77,7 @@ _HELP_TUI = (
     "  /help            this help\n"
     "  /profiles        list saved model profiles\n"
     "  /profile <name>  switch model\n"
+    "  /profile new     add a new profile now (pick provider/key/model), then switch to it\n"
     "  /mcp             list registered MCP servers\n"
     "  /workspaces      list known workspaces\n"
     "  /activity        show where the agent's working traffic is logged\n"
@@ -152,10 +153,10 @@ def _switch_profile(session: _Session, name: str) -> bool:
     """Switch the live conversation to a saved profile. Returns True on success."""
     try:
         new_resolved = session.profiles_mod.resolve_llm(session.home, profile_name=name)
+        new_llm = session.profiles_mod.build_llm(new_resolved)
     except Exception as exc:  # noqa: BLE001 - show the error, keep the session
         _write(session, f"could not switch: {exc}")
         return False
-    new_llm = session.profiles_mod.build_llm(new_resolved)
     session.conversation.agent = session.conversation.agent.model_copy(
         update={"llm": new_llm, "system_prompt": new_resolved.system_prompt}
     )
@@ -164,6 +165,66 @@ def _switch_profile(session: _Session, name: str) -> bool:
     _write(session, f"switched to '{new_resolved.profile_name}' ({new_resolved.model})")
     _refresh_info(session)
     return True
+
+
+class _OnboardingIO:
+    """An :class:`napmem.cli.onboarding.IO` whose prompts are TUI modals.
+
+    The onboarding flow is a synchronous conversation (``say``/``ask``/``secret``)
+    written for a terminal. Running it unchanged inside the TUI means executing it
+    on the turn **worker** thread and bridging the blocking prompts to the UI:
+    ``say`` writes to the transcript (thread-safe), ``ask``/``secret`` push a
+    one-field modal on the UI thread (via ``app.ask_modal``) and block this worker
+    until it's answered. That reuses every branch of the flow -- key entry, the
+    model-list retry, "type a model yourself" -- without re-implementing them.
+    """
+
+    def __init__(self, app: Any) -> None:
+        self._app = app
+
+    def say(self, text: str) -> None:
+        self._app.write_line(text)
+
+    def ask(self, prompt: str) -> str:
+        value = self._app.ask_modal(prompt.strip())
+        if value is None:                       # a cancelled modal == Ctrl-C/EOF
+            raise EOFError
+        return value
+
+    def secret(self, prompt: str) -> str:
+        value = self._app.ask_modal(prompt.strip().rstrip(": "), secret=True)
+        if value is None:
+            raise EOFError
+        return value
+
+
+def _new_profile(session: _Session) -> None:
+    """Create a new profile mid-session via the onboarding wizard, then switch to it.
+
+    Runs on the turn worker thread (``_handle_line`` context). Uses the same
+    provider/key/model flow as first-run setup and ``/model`` in line mode, so the
+    resulting profile is a first-class saved profile -- just named and reachable
+    without leaving the TUI.
+    """
+    from napmem.cli import onboarding
+
+    if session.app is None:                     # no UI to bridge prompts to
+        _write(session, "cannot create a profile without an interactive session")
+        return
+    io = _OnboardingIO(session.app)
+    try:
+        name = onboarding.select_model(session.home, io, header=onboarding.SWITCH_HEADER)
+    except onboarding.SetupCancelled:
+        _write(session, "profile creation cancelled")
+        return
+    except (EOFError, KeyboardInterrupt):
+        _write(session, "profile creation cancelled")
+        return
+    except Exception as exc:  # noqa: BLE001 - never let a wizard bug kill the session
+        _write(session, f"could not create profile: {type(exc).__name__}: {exc}")
+        return
+    _write(session, f"saved new profile '{name}'")
+    _switch_profile(session, name)
 
 
 def _save_and_switch_model(session: _Session, provider_name: str, litellm_model: str) -> None:
@@ -215,14 +276,16 @@ def profile_menu_items(session: _Session) -> list:
     from napmem.cli.tui.menu import MenuItem
 
     rows = session.profiles_mod.list_profiles(session.home)
-    if not rows:
-        return [MenuItem("no saved profiles", None, note="create one in line mode: /model")]
     current = _current_profile(session)
     items = []
     for row in rows:
         mark = " ●" if row["name"] == current else ""
         note = f"{row['model']}  ({row['provider']})" + ("  default" if row["is_default"] else "")
         items.append(MenuItem(row["name"] + mark, value=f"profile:{row['name']}", note=note))
+    if not rows:
+        items.append(MenuItem("(no saved profiles yet)", None))
+    items.append(MenuItem("＋ new profile…", value="profile:new",
+                          note="pick a provider/model and add it now"))
     return items
 
 
@@ -304,6 +367,13 @@ def run_menu_choice(session: _Session, value: str) -> None:
     """Act on a picked menu value (``profile:NAME`` / ``model:PROVIDER:ID``)."""
     kind, _, rest = value.partition(":")
     if kind == "profile":
+        if rest == "new":
+            # The wizard blocks on modal prompts, which is only safe off the UI
+            # thread -- run it on a worker (the same path /profile new uses).
+            if session.app is not None:
+                session.app.run_worker(lambda: _new_profile(session), thread=True,
+                                       exclusive=True, name="new-profile")
+            return
         _switch_profile(session, rest)
     elif kind == "model":
         provider_name, _, model_id = rest.partition(":")
@@ -392,6 +462,9 @@ def _handle_line(session: _Session, line: str) -> None:
         session.mark_session_archived(session.conversation_session_id, home=session.home)
         _write(session, "session archived -- auto-resume will start fresh next time "
                         "(undo: `napmem sessions archive <id> --unarchive`)")
+        return
+    if stripped == "/profile new":
+        _new_profile(session)
         return
     if stripped.startswith("/profile "):
         _switch_profile(session, stripped[len("/profile "):].strip())
@@ -565,7 +638,7 @@ class _MenuAPI:
         provider = getattr(fields, "provider", "") or ""
         model = getattr(fields, "model", "") or ""
         spec = model_params.describe(provider, model)
-        return spec, model_params.get_params(provider, model)
+        return spec, model_params.get_params(provider, model, home=self._session.home)
 
     def save_model_settings(self, values: dict) -> None:
         """Persist and apply the tuned values to the live conversation."""
@@ -666,12 +739,9 @@ def run_tui_session(
     if activity is not None and getattr(activity, "enabled", False) and getattr(activity, "path", None):
         stray_path: Optional[Path] = activity.path
     else:
-        try:
-            from napmem.activity import default_path
-
-            stray_path = default_path(session_id, home).with_name(f"{session_id}.tui.log")
-        except Exception:  # noqa: BLE001
-            stray_path = None
+        # When activity is disabled (e.g. --incognito or --activity off), never
+        # create a .tui.log file on disk; route stray output to os.devnull.
+        stray_path = None
 
     turn = lambda line: _handle_line(session, line)
 

@@ -13,10 +13,11 @@ from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Optional
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from ulid import ULID
 
 from napmem.events.hashing import compute_integrity_hash
+from napmem.osutil import validate_safe_id, validate_sha256
 
 SCHEMA_VERSION = 1
 
@@ -99,6 +100,11 @@ class ArtifactRef(BaseModel):
     size: int
     content_type: str
 
+    @field_validator("sha256")
+    @classmethod
+    def _validate_sha256(cls, v: str) -> str:
+        return validate_sha256(v)
+
 
 class EventEnvelope(BaseModel):
     """The canonical capture event. Frozen: events are never mutated in place.
@@ -127,6 +133,23 @@ class EventEnvelope(BaseModel):
     classification: DataClassification = DataClassification.UNCLASSIFIED
     training_eligible: TrainingEligibility = TrainingEligibility.UNKNOWN
     integrity_hash: str
+
+    @field_validator("device_id")
+    @classmethod
+    def _validate_device_id(cls, v: str) -> str:
+        return validate_safe_id(v, "device_id")
+
+    @field_validator("session_id")
+    @classmethod
+    def _validate_session_id(cls, v: str) -> str:
+        return validate_safe_id(v, "session_id")
+
+    @field_validator("observed_at")
+    @classmethod
+    def _validate_observed_at(cls, v: datetime) -> datetime:
+        if v.tzinfo is None:
+            return v.replace(tzinfo=timezone.utc)
+        return v
 
     @classmethod
     def create(

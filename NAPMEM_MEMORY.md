@@ -48,6 +48,26 @@ Repo root (dev machine): `/home/segfahlt/development/napmem-style-harness`
   `_handle_line` in `src/napmem/cli/tui/session.py`, which refuses the feedback
   commands, `/model` and `!` (line-mode only) and adds TUI-only `/label`.
 - All are napmem-handled and never sent to the agent.
+- TUI `/` completion is an **inline, non-focusable** list (`CommandSuggest`, an
+  `OptionList` with `can_focus=False`, id `#commands-suggest`) shown above the
+  prompt — NOT a modal. Typing `/` keeps focus in the input; the list filters on
+  the typed prefix (`on_input_changed`); Up/Down highlight, Tab completes,
+  Esc hides (`on_key`), Enter still submits. The old behaviour (modal
+  `MenuScreen` swallowing focus on a bare `/`) was a UX bug. The explicit
+  Ctrl+P palette and the ☰ commands chip still open `MenuScreen`.
+- **Creating a profile mid-session**: TUI `/profile new` (also a `＋ new profile…`
+  row in the profile menu) runs the *unchanged* onboarding wizard
+  (`onboarding.select_model`) on the turn worker thread, bridged to the UI by
+  `session._OnboardingIO` + `ChatTUI.ask_modal`: `say`->`write_line`, and each
+  blocking `ask`/`secret` pushes a `profile_screen.PromptScreen` on the UI thread
+  and waits on a `threading.Event` while the worker is suspended. So provider/key/
+  model entry (incl. the list-retry branches) is identical to line mode, and the
+  new profile is saved + switched to (`_switch_profile`). Cancelling a prompt (Esc
+  -> modal dismisses `None`) raises `EOFError` -> clean "cancelled", no switch.
+  `ask_modal` MUST run off the UI thread (it blocks) — that's why the menu path
+  spawns `_new_profile` via `run_worker(thread=True)`, not inline. Line-mode
+  `/profile new` is not the wizard (line mode has `/model`, which saves a profile
+  for the picked model); it prints a pointer to `/model` instead of failing.
 - `!<command>` — host-shell escape (run in `workdir`), uses the user's `$SHELL` (POSIX)
   or `cmd.exe` (Windows) via
   `subprocess.Popen(shell=True)`. Output is streamed line-by-line back into the session

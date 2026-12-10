@@ -60,7 +60,8 @@ CREATE VIRTUAL TABLE IF NOT EXISTS evidence_fts USING fts5(
 CREATE TABLE IF NOT EXISTS records (
     derived_id TEXT PRIMARY KEY, derived_type TEXT NOT NULL, node_type TEXT,
     episode_id TEXT, produced_at TEXT NOT NULL, classification TEXT NOT NULL,
-    derivation_method TEXT NOT NULL, supersedes TEXT, superseded INTEGER NOT NULL DEFAULT 0
+    derivation_method TEXT NOT NULL, supersedes TEXT, superseded INTEGER NOT NULL DEFAULT 0,
+    retired INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS records_episode ON records(episode_id);
 CREATE VIRTUAL TABLE IF NOT EXISTS records_fts USING fts5(
@@ -115,6 +116,7 @@ _DICTIONARY: list[tuple[str, str, str]] = [
     ("records", "derivation_method", "manual | heuristic | model: how the record was produced (model output is a proposal, not verified truth)."),
     ("records", "supersedes", "derived_id of the record this one replaces, or NULL."),
     ("records", "superseded", "1 if a newer record supersedes this one (hidden from search by default), else 0."),
+    ("records", "retired", "1 if this record is a retired tombstone or confirmation marker, else 0."),
     ("records_fts", "", "Full-text index over derived-record content; derived and rebuildable."),
     ("records_fts", "derived_id", "Derived-record ULID the text belongs to (not tokenized)."),
     ("records_fts", "body", "Searchable text built from node type/text, relationship type/reason, episode note."),
@@ -186,8 +188,12 @@ class MemoryIndex:
         self.db.row_factory = sqlite3.Row
         if fresh:
             chmod_private(self.path, 0o600)
-        self.db.execute("PRAGMA journal_mode=WAL")
-        self._ensure_schema()
+        try:
+            self.db.execute("PRAGMA journal_mode=WAL")
+            self._ensure_schema()
+        except BaseException:
+            self.db.close()
+            raise
 
     def close(self) -> None:
         self.db.close()
@@ -206,8 +212,19 @@ class MemoryIndex:
             pass
         if row is not None and row["value"] != str(SCHEMA_VERSION):
             raise RuntimeError("memory index has a different schema version; run `napmem memory index --rebuild`")
+        if row is not None:
+            cols = {r["name"] for r in self.db.execute("PRAGMA table_info(records)")}
+            if "retired" in cols:
+                return
+            with self.db:
+                self.db.execute("ALTER TABLE records ADD COLUMN retired INTEGER NOT NULL DEFAULT 0")
+                self.db.executemany(
+                    "INSERT OR REPLACE INTO data_dictionary(object_name, column_name, description) VALUES (?,?,?)",
+                    _DICTIONARY,
+                )
+            return
+        self.db.executescript(_SCHEMA)
         with self.db:
-            self.db.executescript(_SCHEMA)
             self.db.execute("INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', ?)", (str(SCHEMA_VERSION),))
             self.db.executemany(
                 "INSERT OR REPLACE INTO data_dictionary(object_name, column_name, description) VALUES (?,?,?)",
@@ -267,6 +284,20 @@ class MemoryIndex:
             except Exception:
                 pass  # artifact not stored locally (withheld / not yet pulled)
         self.db.execute("INSERT INTO evidence_fts(event_id, body) VALUES (?,?)", (event.event_id, "\n".join(parts)))
+        if event.event_type.value == "data.invalidated":
+            for target_id in event.references:
+                self.db.execute("UPDATE evidence SET classification = 'excluded' WHERE event_id = ?", (target_id,))
+            target_session = event.payload.get("session_id")
+            if isinstance(target_session, str) and target_session:
+                self.db.execute("UPDATE evidence SET classification = 'excluded' WHERE session_id = ?", (target_session,))
+        elif event.event_type.value == "data.eligibility_set":
+            new_cls = event.payload.get("classification")
+            if new_cls in ("unclassified", "sensitive", "excluded"):
+                for target_id in event.references:
+                    self.db.execute("UPDATE evidence SET classification = ? WHERE event_id = ?", (new_cls, target_id))
+                target_session = event.payload.get("session_id")
+                if isinstance(target_session, str) and target_session:
+                    self.db.execute("UPDATE evidence SET classification = ? WHERE session_id = ?", (new_cls, target_session))
         stats.events_added += 1
 
     def _refresh_records(self, stats: RefreshStats) -> None:
@@ -282,23 +313,26 @@ class MemoryIndex:
 
     def _add_record(self, rec: DerivedRecord) -> bool:
         node_type = rec.content.get("node_type") if rec.derived_type == DerivedKind.NODE else None
+        is_retired = 1 if rec.content.get("retired") else 0
         cur = self.db.execute(
             "INSERT OR IGNORE INTO records(derived_id, derived_type, node_type, episode_id, produced_at,"
-            " classification, derivation_method, supersedes) VALUES (?,?,?,?,?,?,?,?)",
+            " classification, derivation_method, supersedes, retired) VALUES (?,?,?,?,?,?,?,?,?)",
             (
                 rec.derived_id, rec.derived_type.value, node_type, rec.episode_id,
                 rec.produced_at.isoformat(), rec.classification.value, rec.derivation_method, rec.supersedes,
+                is_retired,
             ),
         )
         if cur.rowcount == 0:
             return False
-        body_parts = [rec.derived_type.value]
-        if node_type:
-            body_parts.append(str(node_type))
-        if rec.derived_type == DerivedKind.RELATIONSHIP:
-            body_parts.append(str(rec.content.get("relationship_type", "")))
-        body_parts.extend(t for k, t in _content_texts(rec.content))
-        self.db.execute("INSERT INTO records_fts(derived_id, body) VALUES (?,?)", (rec.derived_id, "\n".join(body_parts)))
+        if not is_retired:
+            body_parts = [rec.derived_type.value]
+            if node_type:
+                body_parts.append(str(node_type))
+            if rec.derived_type == DerivedKind.RELATIONSHIP:
+                body_parts.append(str(rec.content.get("relationship_type", "")))
+            body_parts.extend(t for k, t in _content_texts(rec.content))
+            self.db.execute("INSERT INTO records_fts(derived_id, body) VALUES (?,?)", (rec.derived_id, "\n".join(body_parts)))
         self.db.executemany(
             "INSERT OR IGNORE INTO record_sources(derived_id, source_id, source_kind) VALUES (?,?,?)",
             [(rec.derived_id, i, "event") for i in rec.source_event_ids]

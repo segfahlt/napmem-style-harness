@@ -35,7 +35,7 @@ CHAT_COMMANDS: tuple[ChatCommand, ...] = (
     ChatCommand("/edit", "[text]", "you changed the last proposed change to this (multi-line if no text)"),
     ChatCommand("/signals", "", "what feedback you have given in this session so far"),
     ChatCommand("/model", "[provider]", "switch provider/model: pick from the provider's own model list"),
-    ChatCommand("/profile", "<name>", "switch to a saved profile mid-session"),
+    ChatCommand("/profile", "<name|new>", "switch to a saved profile mid-session; 'new' adds one (TUI)"),
     ChatCommand("/profiles", "", "list saved profiles"),
     ChatCommand("/mcp", "", "list registered MCP servers (and whether each is enabled)"),
     ChatCommand("/workspaces", "", "list every workspace chat sessions have run in"),

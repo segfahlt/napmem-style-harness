@@ -39,7 +39,7 @@ from napmem.events.envelope import (
     EventType,
     TrainingEligibility,
 )
-from napmem.events.scrubber import scrub_bytes, scrub_payload
+from napmem.events.scrubber import redact_pure, scrub_bytes, scrub_payload
 from napmem.locking import device_lock
 from napmem.sequence import sequence_for_device
 from napmem.store.segment_store import SegmentStore, recover_orphaned_segments
@@ -60,6 +60,7 @@ class EventRecorder:
         self.session_id = session_id
         self.incognito = incognito
         self._home = home or napmem_home()
+        self._closed = False
 
         if incognito:
             # device.json is install-identity metadata, not captured
@@ -97,6 +98,7 @@ class EventRecorder:
         push``, orphan recovery) can tell this capture has ended and finalize its
         segment. Safe to call more than once; recording afterwards is not supported.
         """
+        self._closed = True
         if self._segment_store is not None:
             self._segment_store.close()
 
@@ -111,7 +113,7 @@ class EventRecorder:
         classification: DataClassification = DataClassification.UNCLASSIFIED,
         training_eligible: TrainingEligibility = TrainingEligibility.UNKNOWN,
     ) -> Optional[EventEnvelope]:
-        if self.incognito:
+        if self.incognito or self._closed:
             return None
         try:
             return self._record(
@@ -125,12 +127,13 @@ class EventRecorder:
                 training_eligible=training_eligible,
             )
         except Exception as exc:  # noqa: BLE001 - deliberate catch-all, see module docstring
+            safe_msg, _ = redact_pure(str(exc))
             append_capture_log(
                 {
                     "type": "capture_failure",
-                    "event_type": event_type.value,
+                    "event_type": getattr(event_type, "value", str(event_type)),
                     "exception_type": type(exc).__name__,
-                    "exception_message": str(exc),
+                    "exception_message": safe_msg,
                 },
                 home=self._home,
             )

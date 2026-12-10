@@ -137,7 +137,12 @@ def run_job(
     """Run (or resume) a job. Returns its record. Raises :class:`JobRefused` if preflight fails."""
     guard = guard or ResourceGuard(spec.resources, probe=probe, pause_file=pause_file(home))
     if resume:
-        job_id = resume
+        from napmem.osutil import resolve_within, validate_safe_id
+
+        try:
+            job_id = validate_safe_id(resume, "job_id")
+        except ValueError as exc:
+            raise JobRefused(str(resume), [str(exc)]) from None
         job_dir = jobs_dir(home) / job_id
         if not job_dir.is_dir():
             raise JobRefused(job_id, [f"no job {job_id!r} to resume"])
@@ -147,8 +152,9 @@ def run_job(
         state = _read_json(job_dir / "state.json")
         if state.get("status") == "completed":
             raise JobRefused(job_id, ["job already completed"])
-        pinned_dataset = state["dataset"]
-        spec = JobSpec(**{**spec.__dict__, "dataset": f"{pinned_dataset['name']}@{pinned_dataset['version']}"})
+        pinned_dataset = state.get("dataset")
+        if isinstance(pinned_dataset, dict) and "name" in pinned_dataset and "version" in pinned_dataset:
+            spec = JobSpec(**{**spec.__dict__, "dataset": f"{pinned_dataset['name']}@{pinned_dataset['version']}"})
     else:
         job_id = str(ULID())
         job_dir = jobs_dir(home) / job_id
@@ -171,32 +177,43 @@ def run_job(
     start_step = 0
     ckpt_root = job_dir / "checkpoints"
     ckpt_root.mkdir(exist_ok=True)
-    backend.prepare(spec, pf.train_files)
-    if resume and state.get("checkpoint"):
-        start_step = backend.load_checkpoint(job_dir / state["checkpoint"])
-        state["resumes"] = state.get("resumes", 0) + 1
-    state.update(status="running", step=start_step)
-    atomic_write_json(job_dir / "state.json", state, 0o600)
-
     curve: list[dict[str, float]] = state.get("curve", [])
-    for step in range(start_step, spec.max_steps):
-        reason = guard.should_yield()
-        if reason:
-            rel = f"checkpoints/step-{step}"
-            backend.save_checkpoint(job_dir / rel, step)
-            state.update(status="paused", step=step, checkpoint=rel, paused_because=reason, curve=curve)
-            atomic_write_json(job_dir / "state.json", state, 0o600)
-            return {"job_id": job_id, "status": "paused", "step": step, "reason": reason}
-        metrics = backend.step(step)
-        curve.append({"step": step, **metrics})
-        done = step + 1
-        if done % spec.checkpoint_every == 0 and done < spec.max_steps:
-            rel = f"checkpoints/step-{done}"
-            backend.save_checkpoint(job_dir / rel, done)
-            state.update(step=done, checkpoint=rel, curve=curve)
-            atomic_write_json(job_dir / "state.json", state, 0o600)
+    try:
+        backend.prepare(spec, pf.train_files)
+        if resume and state.get("checkpoint"):
+            from napmem.osutil import resolve_within
 
-    artifact = backend.finalize(job_dir / "artifact")
+            ckpt_path = resolve_within(job_dir, state["checkpoint"])
+            start_step = backend.load_checkpoint(ckpt_path)
+            state["resumes"] = state.get("resumes", 0) + 1
+        state.update(status="running", step=start_step)
+        atomic_write_json(job_dir / "state.json", state, 0o600)
+
+        for step in range(start_step, spec.max_steps):
+            reason = guard.should_yield()
+            if reason:
+                rel = f"checkpoints/step-{step}"
+                backend.save_checkpoint(job_dir / rel, step)
+                state.update(status="paused", step=step, checkpoint=rel, paused_because=reason, curve=curve)
+                atomic_write_json(job_dir / "state.json", state, 0o600)
+                return {"job_id": job_id, "status": "paused", "step": step, "reason": reason}
+            metrics = backend.step(step)
+            curve.append({"step": step, **metrics})
+            done = step + 1
+            if done % spec.checkpoint_every == 0 and done < spec.max_steps:
+                rel = f"checkpoints/step-{done}"
+                backend.save_checkpoint(job_dir / rel, done)
+                state.update(step=done, checkpoint=rel, curve=curve)
+                atomic_write_json(job_dir / "state.json", state, 0o600)
+
+        artifact = backend.finalize(job_dir / "artifact")
+    except BaseException as exc:
+        state.update(status="failed", error=f"{type(exc).__name__}: {exc}", curve=curve)
+        try:
+            atomic_write_json(job_dir / "state.json", state, 0o600)
+        except OSError:
+            pass
+        raise
     record = {
         "record_version": 1,
         "job_id": job_id,
@@ -223,8 +240,8 @@ def run_job(
         "artifact": artifact,
         "note": "a candidate only: nothing here changes the active model",
     }
-    blob = json.dumps(record, sort_keys=True, indent=2).encode("utf-8") + b"\n"
-    (job_dir / "record.json").write_bytes(blob)
+    atomic_write_json(job_dir / "record.json", record, 0o600)
+    blob = (job_dir / "record.json").read_bytes()
     record["record_sha256"] = hashlib.sha256(blob).hexdigest()
     state.update(status="completed", step=spec.max_steps, curve=curve)
     atomic_write_json(job_dir / "state.json", state, 0o600)
@@ -232,6 +249,9 @@ def run_job(
 
 
 def load_record(home: Path, job_id: str) -> dict:
+    from napmem.osutil import validate_safe_id
+
+    validate_safe_id(job_id, "job_id")
     path = jobs_dir(home) / job_id / "record.json"
     data = path.read_bytes()
     rec = json.loads(data.decode("utf-8"))

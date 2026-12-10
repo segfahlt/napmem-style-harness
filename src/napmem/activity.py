@@ -25,12 +25,15 @@ again (``/activity`` prints the exact path). A caller may pass an explicit path
 
 from __future__ import annotations
 
+import os
 import re
 import threading
 from pathlib import Path
 from typing import Optional
 
 from napmem.config import napmem_home
+from napmem.events.scrubber import redact_pure
+from napmem.osutil import O_BINARY, chmod_private, validate_safe_id
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 
@@ -47,12 +50,14 @@ def strip_ansi(text: str) -> str:
 
 def default_path(session_id: Optional[str] = None, home: Optional[Path] = None) -> Path:
     """``$NAPMEM_HOME/activity/<session_id or 'session'>.log`` (not created here)."""
+    if session_id:
+        validate_safe_id(session_id, "session_id")
     name = f"{session_id}.log" if session_id else "session.log"
     return (home or napmem_home()) / "activity" / name
 
 
 def _lock_for(path: Path) -> threading.Lock:
-    key = str(path)
+    key = str(path.resolve())
     with _locks_guard:
         lock = _locks.get(key)
         if lock is None:
@@ -74,6 +79,7 @@ class ActivityLog:
         if self.enabled:
             try:
                 self.path.parent.mkdir(parents=True, exist_ok=True)  # type: ignore[union-attr]
+                chmod_private(self.path.parent, 0o700)  # type: ignore[union-attr]
             except OSError:
                 # An unwritable location must not break the session; degrade to
                 # in-memory-only (writes become no-ops) rather than raising here.
@@ -86,9 +92,11 @@ class ActivityLog:
         body = strip_ansi(text).rstrip("\n")
         if not body:
             return
+        body, _ = redact_pure(body)
         with self._lock:
             try:
-                with self.path.open("a", encoding="utf-8") as fh:
+                fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | O_BINARY, 0o600)
+                with os.fdopen(fd, "a", encoding="utf-8", newline="\n") as fh:
                     fh.write(body)
                     fh.write("\n")
                     fh.flush()

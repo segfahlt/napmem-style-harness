@@ -191,6 +191,12 @@ class NapmemVisualizer(ConversationVisualizerBase):
 
     def _render_action(self, event: ActionEvent) -> None:
         tool_name = getattr(event, "tool_name", None) or "tool"
+        action_obj = getattr(event, "action", None)
+        if tool_name == "finish":
+            msg = getattr(action_obj, "message", None) if not isinstance(action_obj, dict) else action_obj.get("message")
+            if isinstance(msg, str) and msg.strip():
+                self._mount(Static(assistant_answer(msg, color=self._color), markup=False))
+                return
         reasoning = self._reasoning_text(event)
         detail = self._action_title_detail(event)
         if self._has_activity:

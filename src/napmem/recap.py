@@ -19,7 +19,8 @@ from napmem.artifacts.render import normalize_content_type, render_artifact_text
 from napmem.artifacts.store import ArtifactStore
 from napmem.config import artifacts_root, napmem_home
 from napmem.events.envelope import EventType
-from napmem.query import iter_all_events
+from napmem.query import iter_segment_files, read_events_from_file
+from napmem.responses import finish_message, is_assistant_response, is_finish_response
 
 _SNIPPET_CHARS = 160
 
@@ -36,6 +37,8 @@ def _message_text(event, store: ArtifactStore) -> str:
     try:
         body = store.get(ref.sha256)
         text = render_artifact_text(normalize_content_type(ref.content_type), body)
+        if is_finish_response(event):
+            return (finish_message(text) or "").strip()
         return (text or "").strip()
     except Exception:  # noqa: BLE001 - a missing artifact just means no snippet
         return ""
@@ -54,20 +57,27 @@ def last_exchanges(session_id: str, home: Optional[Path] = None,
     """
     home = home or napmem_home()
     store = ArtifactStore(artifacts_root(home))
+    candidates: list[tuple[str, object]] = []
+    for path in iter_segment_files(home):
+        try:
+            for e in read_events_from_file(path):
+                if getattr(e, "session_id", None) != session_id:
+                    continue
+                if e.event_type == EventType.MESSAGE_USER:
+                    candidates.append(("you", e))
+                elif is_assistant_response(e):
+                    candidates.append(("assistant", e))
+        except Exception:  # noqa: BLE001 - best-effort: skip unreadable segment
+            continue
     msgs: list[tuple[str, str]] = []
-    for e in iter_all_events(home):
-        if getattr(e, "session_id", None) != session_id:
-            continue
-        if e.event_type == EventType.MESSAGE_USER:
-            role = "you"
-        elif e.event_type == EventType.MESSAGE_ASSISTANT:
-            role = "assistant"
-        else:
-            continue
+    for role, e in reversed(candidates):
         text = _message_text(e, store)
         if text:
             msgs.append((role, _snippet(text)))
-    return msgs[-limit:]
+            if len(msgs) >= limit:
+                break
+    msgs.reverse()
+    return msgs
 
 
 def render_recap(session_id: str, home: Optional[Path] = None,

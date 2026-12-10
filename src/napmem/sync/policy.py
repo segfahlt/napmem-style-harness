@@ -93,8 +93,40 @@ def save_policy(policy: SyncPolicy, home: Optional[Path] = None) -> Path:
 class PolicyGate:
     """An :data:`~napmem.sync.engine.UploadGate` enforcing a :class:`SyncPolicy`."""
 
-    def __init__(self, policy: SyncPolicy):
+    def __init__(self, policy: SyncPolicy, *, home: Optional[Path] = None):
         self.policy = policy
+        self._event_overrides: dict[str, DataClassification] = {}
+        self._session_overrides: dict[str, DataClassification] = {}
+        if home is not None:
+            self._load_governance_overrides(home)
+
+    def _load_governance_overrides(self, home: Path) -> None:
+        from napmem.events.envelope import EventType
+        from napmem.query import iter_all_events
+
+        for ev in sorted(iter_all_events(home), key=lambda e: (e.observed_at, e.seq)):
+            if ev.event_type == EventType.DATA_INVALIDATED:
+                for target_id in ev.references:
+                    self._event_overrides[target_id] = DataClassification.EXCLUDED
+                sid = ev.payload.get("session_id")
+                if isinstance(sid, str) and sid:
+                    self._session_overrides[sid] = DataClassification.EXCLUDED
+            elif ev.event_type == EventType.DATA_ELIGIBILITY_SET:
+                cls_val = ev.payload.get("classification")
+                if cls_val in ("unclassified", "sensitive", "excluded"):
+                    cls_enum = DataClassification(cls_val)
+                    for target_id in ev.references:
+                        self._event_overrides[target_id] = cls_enum
+                    sid = ev.payload.get("session_id")
+                    if isinstance(sid, str) and sid:
+                        self._session_overrides[sid] = cls_enum
+
+    def _effective_classification(self, event: EventEnvelope) -> DataClassification:
+        if event.event_id in self._event_overrides:
+            return self._event_overrides[event.event_id]
+        if event.session_id in self._session_overrides:
+            return self._session_overrides[event.session_id]
+        return event.classification
 
     def __call__(self, events: list[EventEnvelope], read_artifact: ArtifactReader) -> GateDecision:
         if not self.policy.allow_classifications:
@@ -102,9 +134,10 @@ class PolicyGate:
 
         seen_shas: set[str] = set()
         for event in events:
-            if event.classification not in self.policy.allow_classifications:
+            eff_cls = self._effective_classification(event)
+            if eff_cls not in self.policy.allow_classifications:
                 return GateDecision(
-                    False, f"event {event.event_id} is classified {event.classification.value!r}, which is not allowed to sync"
+                    False, f"event {event.event_id} is classified {eff_cls.value!r}, which is not allowed to sync"
                 )
             hits = find_secret_patterns(event.payload)
             if hits:

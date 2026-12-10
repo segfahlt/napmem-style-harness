@@ -43,7 +43,15 @@ import zstandard
 from ulid import ULID
 
 from napmem.locking import HeldLock, hold_exclusive, is_held_elsewhere
-from napmem.osutil import O_BINARY, read_text_shared, replace_atomic
+from napmem.osutil import (
+    O_BINARY,
+    publish_create_only,
+    read_text_shared,
+    replace_atomic,
+    unlink_quiet,
+    validate_safe_id,
+    write_all,
+)
 
 DEFAULT_MAX_BYTES = 16 * 1024 * 1024
 DEFAULT_MAX_AGE = timedelta(hours=1)
@@ -66,6 +74,7 @@ class AppendableRecord(Protocol):
 
 
 def _day_dir(events_root: Path, device_id: str, when: datetime) -> Path:
+    validate_safe_id(device_id, "device_id")
     return events_root / device_id / f"{when.year:04d}" / f"{when.month:02d}" / f"{when.day:02d}"
 
 
@@ -92,17 +101,17 @@ def _fix_truncated_tail(part_path: Path) -> bool:
         try:
             json.loads(line.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError):
-            break
+            continue
         good_lines.append(line)
 
     fixed = b"".join(line + b"\n" for line in good_lines)
     if fixed == data:
         return False
 
-    tmp = part_path.with_name(f".{part_path.name}.fix-{os.getpid()}")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | O_BINARY, 0o600)
+    tmp = part_path.with_name(f".{part_path.name}.fix-{os.getpid()}-{os.urandom(4).hex()}")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_BINARY, 0o600)
     try:
-        os.write(fd, fixed)
+        write_all(fd, fixed)
         os.fsync(fd)
     finally:
         os.close(fd)
@@ -113,24 +122,23 @@ def _fix_truncated_tail(part_path: Path) -> bool:
 def _finalize_segment(part_path: Path) -> Path:
     """Compress a ``.part`` file into an immutable ``.zst`` and remove the ``.part``."""
     zst_path = part_path.with_name(_part_to_zst_name(part_path.name))
-    tmp_path = zst_path.with_name(zst_path.name + ".tmp")
+    tmp_path = zst_path.with_name(f".{zst_path.name}.tmp-{os.getpid()}-{os.urandom(4).hex()}")
 
     data = part_path.read_bytes()
     compressor = zstandard.ZstdCompressor(level=10)
     compressed = compressor.compress(data)
 
-    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | O_BINARY, 0o600)
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_BINARY, 0o600)
     try:
         with os.fdopen(fd, "wb") as f:
             f.write(compressed)
             f.flush()
             os.fsync(f.fileno())
-        replace_atomic(tmp_path, zst_path)
-    except BaseException:
-        Path(tmp_path).unlink(missing_ok=True)
-        raise
+        publish_create_only(tmp_path, zst_path)
+    finally:
+        unlink_quiet(tmp_path)
 
-    part_path.unlink()
+    part_path.unlink(missing_ok=True)
     return zst_path
 
 
@@ -156,21 +164,20 @@ def write_finalized_segment(
     day_dir = _day_dir(events_root, device_id, when)
     day_dir.mkdir(parents=True, exist_ok=True)
     zst_path = day_dir / f"{ULID()}{_ZST_SUFFIX}"
-    tmp_path = zst_path.with_name(zst_path.name + ".tmp")
+    tmp_path = zst_path.with_name(f".{zst_path.name}.tmp-{os.getpid()}-{os.urandom(4).hex()}")
 
     payload = b"".join(line + b"\n" for line in lines)
     compressed = zstandard.ZstdCompressor(level=10).compress(payload)
 
-    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | O_BINARY, 0o600)
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_BINARY, 0o600)
     try:
         with os.fdopen(fd, "wb") as f:
             f.write(compressed)
             f.flush()
             os.fsync(f.fileno())
-        replace_atomic(tmp_path, zst_path)
-    except BaseException:
-        Path(tmp_path).unlink(missing_ok=True)
-        raise
+        publish_create_only(tmp_path, zst_path)
+    finally:
+        unlink_quiet(tmp_path)
     return zst_path
 
 
@@ -207,6 +214,7 @@ def recover_orphaned_segments(events_root: Path, device_id: str, exclude: Path |
     active segment is never finalized either -- finalizing it would race the
     live writer and silently drop its events (the failure mode fixed here).
     """
+    validate_safe_id(device_id, "device_id")
     device_dir = events_root / device_id
     finalized: list[str] = []
     if not device_dir.exists():
@@ -268,12 +276,24 @@ class SegmentStore:
             # holds it (a second store in the same process) we simply don't own
             # it: that other holder is the live one.
             self._liveness = hold_exclusive(self._marker_path().with_name(_ACTIVE_LOCK_NAME))
-        self._marker_path().write_text(
-            f"{os.getpid()} {self._active_path.name}\n", encoding="utf-8", newline="\n"
-        )
+        marker = self._marker_path()
+        tmp = marker.with_name(f".active.tmp-{os.getpid()}-{os.urandom(4).hex()}")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_BINARY, 0o600)
+        try:
+            write_all(fd, f"{os.getpid()} {self._active_path.name}\n".encode("utf-8"))
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        try:
+            replace_atomic(tmp, marker)
+        except BaseException:
+            unlink_quiet(tmp)
+            raise
 
     def _drop_active_marker(self) -> None:
-        """Remove the pidfile only if it still names this store's active segment."""
+        """Remove the pidfile only if this store holds liveness and still owns it."""
+        if self._liveness is None:
+            return
         marker = self._marker_path()
         try:
             if marker.exists() and self._active_path is not None:
@@ -309,7 +329,9 @@ class SegmentStore:
         else:
             segment_id = str(ULID())
             self._active_path = day_dir / f"{segment_id}{_PART_SUFFIX}"
+            self._write_active_marker()
             self._active_path.touch(mode=0o600, exist_ok=True)
+            return
         self._write_active_marker()
 
     def _segment_id(self) -> str:
@@ -349,6 +371,10 @@ class SegmentStore:
         Returns the path of the segment the line was actually written to.
         """
         now = datetime.now()
+        if self._active_path is None or not self._active_path.exists():
+            # Another process rotated/finalized the segment we had cached;
+            # never recreate an already-finalized ULID's .part file.
+            self._open_or_resume_active(now)
         if self._needs_rotation(now):
             self._rotate(now)
 
@@ -356,7 +382,7 @@ class SegmentStore:
         line = envelope.model_dump_json().encode("utf-8") + b"\n"
         fd = os.open(self._active_path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | O_BINARY, 0o600)
         try:
-            os.write(fd, line)
+            write_all(fd, line)
             os.fsync(fd)
         finally:
             os.close(fd)

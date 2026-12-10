@@ -52,17 +52,41 @@ def _superseded_ids(home: Path) -> set[str]:
 def latest_labels(home: Optional[Path] = None) -> dict[str, dict]:
     """``{target_id: last label applied}`` -- rebuilt from the append-only log.
 
-    A label is any record/event that supersedes a target or is a tombstone; the
-    most recent one wins (latest-wins idempotency). Used by export to mark
-    pending targets and by import to make re-application a no-op.
+    A label is any record/event that supersedes a target, carries a
+    ``label_target`` confirmation marker, or is an episode annotation; the most
+    recent one wins (latest-wins idempotency). Used by export to mark pending
+    targets and by import to make re-application a no-op.
     """
     home = home or napmem_home()
     out: dict[str, dict] = {}
-    for r in sorted(iter_all_derived(home), key=lambda r: r.seq):
-        if r.supersedes:
-            out[r.supersedes] = {"verdict": r.content.get("label_verdict", "retire"),
-                                 "corrected_text": r.content.get("text") if r.content.get("label_verdict") == "correct" else None,
-                                 "at": r.produced_at.isoformat()}
+    for r in sorted(iter_all_derived(home), key=lambda r: (r.produced_at, r.seq)):
+        target_id = r.supersedes or r.content.get("label_target")
+        if target_id:
+            verdict = r.content.get("label_verdict", "retire")
+            out[target_id] = {
+                "verdict": verdict,
+                "corrected_text": r.content.get("text") if verdict == "correct" else None,
+                "at": r.produced_at.isoformat(),
+            }
+    # Episode labels are stored as raw USER_RATING / USER_CORRECTION annotations with note "[episode <id>] ..."
+    from napmem.events.envelope import EventType
+    from napmem.query import iter_all_events
+
+    for e in sorted(iter_all_events(home), key=lambda e: (e.observed_at, e.seq)):
+        if e.event_type not in (EventType.USER_RATING, EventType.USER_CORRECTION):
+            continue
+        note = e.payload.get("note") if isinstance(e.payload, dict) else None
+        if isinstance(note, str) and note.startswith("[episode "):
+            end = note.find("]")
+            if end > 9:
+                ep_id = note[9:end].strip()
+                rest = note[end + 1 :].strip()
+                verdict = rest.split()[0] if rest and rest.split()[0] in EPISODE_VERDICTS else "confirm"
+                out[ep_id] = {
+                    "verdict": verdict,
+                    "corrected_text": None,
+                    "at": e.observed_at.isoformat(),
+                }
     return out
 
 
@@ -115,7 +139,23 @@ def label_record(home: Optional[Path], derived_id: str, verdict: str,
         raise LabelError("correct is not supported for relationships (ambiguous target)")
 
     if verdict == "confirm":
-        return None  # already current; no record to write
+        # Persist a retired confirmation marker referencing the target without
+        # superseding it, so the target stays current while pending_only and
+        # latest_labels() know it has been confirmed.
+        content = {"label_verdict": "confirm", "label_target": derived_id, "retired": True}
+        if reason:
+            content["reason"] = reason
+        record_node(
+            home,
+            episode_id=rec.episode_id or "",
+            node_type=rec.content.get("node_type", "fact"),
+            content=content,
+            source_event_ids=rec.source_event_ids,
+            source_derived_ids=[derived_id],
+            derivation_method="manual",
+            derivation_version="label-v1",
+        )
+        return None
 
     if verdict == "correct":
         if not corrected_text:
@@ -129,11 +169,13 @@ def label_record(home: Optional[Path], derived_id: str, verdict: str,
                           derivation_version="label-v1", supersedes=derived_id)
         return new.derived_id
 
-    # reject / retire -> tombstone that supersedes the target
-    content = {"label_verdict": verdict,
-               "reason": reason or _RETIRE_REASON[verdict]}
+    # reject / retire -> retired tombstone that supersedes the target
+    content = {
+        "label_verdict": verdict,
+        "retired": True,
+        "reason": reason or _RETIRE_REASON[verdict],
+    }
     node_type = rec.content.get("node_type", "fact")
-    content["text"] = rec.content.get("text", "")
     record_node(home, episode_id=rec.episode_id or "", node_type=node_type, content=content,
                 source_event_ids=rec.source_event_ids, derivation_method="manual",
                 derivation_version="label-v1", supersedes=derived_id)

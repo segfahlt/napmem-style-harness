@@ -73,6 +73,30 @@ def _inherit_from_events(
     return classification, training_eligible
 
 
+def _inherit_from_sources(
+    home: Path,
+    event_ids: Iterable[str] = (),
+    derived_ids: Iterable[str] = (),
+) -> tuple[DataClassification, TrainingEligibility]:
+    """Most-restrictive classification/eligibility across cited raw events and derived records."""
+    classification, training_eligible = _inherit_from_events(home, event_ids)
+    d_ids = set(derived_ids)
+    if d_ids:
+        from napmem.derived.query import iter_all_derived
+
+        remaining = set(d_ids)
+        for rec in iter_all_derived(home):
+            if rec.derived_id in remaining:
+                if _CLASSIFICATION_RANK[rec.classification] > _CLASSIFICATION_RANK[classification]:
+                    classification = rec.classification
+                if _ELIGIBILITY_RANK[rec.training_eligible] > _ELIGIBILITY_RANK[training_eligible]:
+                    training_eligible = rec.training_eligible
+                remaining.discard(rec.derived_id)
+                if not remaining:
+                    break
+    return classification, training_eligible
+
+
 def _write(
     home: Path,
     *,
@@ -195,9 +219,15 @@ def record_node(
     ``node_type`` -- see ``docs/episode-architecture.md``)."""
     home = home or napmem_home()
     source_event_ids = list(source_event_ids)
+    source_derived_ids = list(source_derived_ids)
 
     if classification is None or training_eligible is None:
-        inh_classification, inh_training = _inherit_from_events(home, source_event_ids)
+        inherit_derived = list(source_derived_ids)
+        if supersedes:
+            inherit_derived.append(supersedes)
+        inh_classification, inh_training = _inherit_from_sources(
+            home, source_event_ids, inherit_derived
+        )
         classification = classification if classification is not None else inh_classification
         training_eligible = training_eligible if training_eligible is not None else inh_training
 
@@ -207,7 +237,7 @@ def record_node(
         derived_type=DerivedKind.NODE,
         episode_id=episode_id,
         source_event_ids=source_event_ids,
-        source_derived_ids=list(source_derived_ids),
+        source_derived_ids=source_derived_ids,
         derivation_method=derivation_method,
         derivation_version=derivation_version,
         derivation_tool=derivation_tool,
@@ -243,8 +273,13 @@ def record_relationship(
     """
     home = home or napmem_home()
     source_event_ids = [i for i, k in ((from_id, from_kind), (to_id, to_kind)) if k == "event"]
-    source_derived_ids = [i for i, k in ((from_id, from_kind), (to_id, to_kind)) if k == "derived"]
-    classification, training_eligible = _inherit_from_events(home, source_event_ids)
+    source_derived_ids = [i for i, k in ((from_id, from_kind), (to_id, to_kind)) if k != "event"]
+    inherit_derived = list(source_derived_ids)
+    if episode_id:
+        inherit_derived.append(episode_id)
+    classification, training_eligible = _inherit_from_sources(
+        home, source_event_ids, inherit_derived
+    )
 
     content: dict = {
         "relationship_type": relationship_type,

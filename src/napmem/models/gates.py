@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Optional
@@ -75,9 +76,9 @@ def parse_policy(raw: object) -> PromotionPolicy:
         v = raw.get(key, getattr(default, key))
         if v is None and key.startswith("max_") and key in ("max_latency_p95_ms", "max_cost_micro_usd"):
             return None
-        if isinstance(v, bool) or not isinstance(v, kind) or v < lo:
+        if isinstance(v, bool) or not isinstance(v, kind) or not math.isfinite(v) or v < lo:
             kind_name = "number" if isinstance(kind, tuple) else kind.__name__
-            raise GatePolicyError(f"{key} must be a {kind_name} >= {lo}")
+            raise GatePolicyError(f"{key} must be a finite {kind_name} >= {lo}")
         return v
 
     return PromotionPolicy(
@@ -149,23 +150,49 @@ def check_promotable(
         baselines = e.get("baselines", {})
         if "untrained" not in baselines:
             failures.append(f"{tag}: no untrained-baseline comparison")
-        if active is not None and "active" not in baselines:
-            failures.append(f"{tag}: no comparison against the active version ({active['model_id']})")
+        if active is not None:
+            if "active" not in baselines:
+                failures.append(f"{tag}: no comparison against the active version ({active['model_id']})")
+            elif e.get("active_model_id") is not None and e["active_model_id"] != active["model_id"]:
+                failures.append(
+                    f"{tag}: active baseline comparison was against {e['active_model_id']}, not current active {active['model_id']}"
+                )
         metric, higher = e["primary_metric"], e["higher_is_better"]
         score = e["metrics"].get(metric)
         for name, bmetrics in baselines.items():
             base = bmetrics.get(metric)
-            if score is None or base is None:
-                failures.append(f"{tag}: primary metric '{metric}' missing for candidate or baseline '{name}'")
+            if (
+                score is None
+                or base is None
+                or isinstance(score, bool)
+                or isinstance(base, bool)
+                or not isinstance(score, (int, float))
+                or not isinstance(base, (int, float))
+                or not math.isfinite(score)
+                or not math.isfinite(base)
+            ):
+                failures.append(f"{tag}: primary metric '{metric}' missing or non-finite for candidate or baseline '{name}'")
                 continue
             delta = (score - base) if higher else (base - score)
-            if delta < policy.min_improvement:
+            if not math.isfinite(delta) or delta < policy.min_improvement:
                 failures.append(f"{tag}: does not beat baseline '{name}' by {policy.min_improvement} on {metric} (delta {delta:+.4f})")
         lat = e.get("latency_p95_ms")
-        if policy.max_latency_p95_ms is not None and (lat is None or lat > policy.max_latency_p95_ms):
+        if policy.max_latency_p95_ms is not None and (
+            lat is None
+            or isinstance(lat, bool)
+            or not isinstance(lat, (int, float))
+            or not math.isfinite(lat)
+            or lat > policy.max_latency_p95_ms
+        ):
             failures.append(f"{tag}: p95 latency {lat} exceeds {policy.max_latency_p95_ms} ms")
         cost = e.get("cost_micro_usd")
-        if policy.max_cost_micro_usd is not None and (cost is None or cost > policy.max_cost_micro_usd):
+        if policy.max_cost_micro_usd is not None and (
+            cost is None
+            or isinstance(cost, bool)
+            or not isinstance(cost, (int, float))
+            or not math.isfinite(cost)
+            or cost > policy.max_cost_micro_usd
+        ):
             failures.append(f"{tag}: cost {cost} exceeds {policy.max_cost_micro_usd} micro-USD")
 
     for kind in ("regression", "safety"):

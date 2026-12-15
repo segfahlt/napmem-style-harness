@@ -38,7 +38,7 @@ from napmem.cli.tui.widgets import Collapsible, CollapsibleNavigationMixin
 
 # Commands whose next token is an argument, so completing them should leave a
 # space ready for it (kept in sync with ``_insert_command``'s palette behaviour).
-_COMMANDS_WITH_ARG = {"/profile", "/settings", "/correct", "/rate", "/model"}
+_COMMANDS_WITH_ARG = {"/profile", "/settings", "/correct", "/rate", "/model", "/rename"}
 
 
 class ChatInput(Input):
@@ -49,6 +49,12 @@ class ChatInput(Input):
     everything after the first. We insert the whole paste, flattening embedded
     newlines to spaces -- the message is sent as one line anyway, and this way
     nothing is silently lost.
+
+    ``prevent_default()`` is required: Textual dispatches a message to the
+    handler in *every* class of the MRO, so without it the base
+    ``Input._on_paste`` would run too and insert the first line again (paste
+    would appear duplicated/garbled). ``stop()`` only stops bubbling to parent
+    widgets, not base-class handlers.
     """
 
     def _on_paste(self, event: events.Paste) -> None:
@@ -59,6 +65,7 @@ class ChatInput(Input):
                 self.insert_text_at_cursor(text)
             else:
                 self.replace(text, *selection)
+        event.prevent_default()
         event.stop()
 
 
@@ -129,6 +136,9 @@ class ChatTUI(CollapsibleNavigationMixin, App):
     Screen { layout: vertical; }
     #log { height: 1fr; padding: 0 1; }
     .recap { background: $boost; border-left: thick $accent; padding: 0 1; margin: 0 0 1 0; }
+    .summary { color: $text-muted; padding: 0 1; margin: 0 0 1 0; }
+    #summary { height: 1; padding: 0 0; color: $text-muted; }
+    #summary.-hidden { display: none; }
     #activity {
         height: 40%;
         padding: 0 1;
@@ -177,6 +187,7 @@ class ChatTUI(CollapsibleNavigationMixin, App):
         info_text: Any | None = None,
         api: Any | None = None,
         recap: Any | None = None,
+        summary_window: float = 300.0,
     ) -> None:
         super().__init__()
         self._run_turn = run_turn
@@ -191,6 +202,9 @@ class ChatTUI(CollapsibleNavigationMixin, App):
         self._activity_visible = False
         self._activity_pos = 0          # bytes of the file already shown
         self._activity_timer = None
+        self._summary_window = summary_window
+        self._summary_timer = None
+        self._summary_state = None
         self._busy = False
         self._ui_thread_id: int | None = None
         self._suppress_suggest: str | None = None
@@ -203,6 +217,7 @@ class ChatTUI(CollapsibleNavigationMixin, App):
         with Vertical(id="bottom"):
             yield CommandSuggest(id="commands-suggest")
             yield ChatInput(placeholder="message, /command, or 'exit'", id="prompt")
+            yield Static("", id="summary", markup=False, classes="-hidden")
             with Horizontal(id="infobar"):
                 yield MenuLaunch("provider", "", id="chip-provider")
                 yield MenuLaunch("model", "", id="chip-model")
@@ -225,8 +240,36 @@ class ChatTUI(CollapsibleNavigationMixin, App):
             log.mount(Static(self._banner, markup=False))
         if self._visualizer is not None:
             self._visualizer.attach(log, self)
+        self._summary_state = getattr(self._visualizer, "_summary", None)
+        if self._summary_window and self._summary_window > 0 and self._summary_state is not None:
+            # A periodic "what we're doing" blurb so a long session stays legible.
+            self._summary_timer = self.set_interval(
+                self._summary_window, self._post_summary, name="session summary"
+            )
         self.refresh_info()
         self.query_one("#prompt", Input).focus()
+
+    def _post_summary(self) -> None:
+        """Refresh the pinned "what we're doing" bar under the input box."""
+        if self._summary_state is None:
+            return
+        from napmem.cli.tui.summary import render_summary_bar
+
+        try:
+            rendered = render_summary_bar(
+                self._summary_state, color=getattr(self._visualizer, "_color", True)
+            )
+        except Exception:  # noqa: BLE001 - a summary is a nicety, never fatal
+            return
+        try:
+            bar = self.query_one("#summary", Static)
+        except Exception:  # noqa: BLE001
+            return
+        if rendered is None:
+            bar.set_class(True, "-hidden")
+            return
+        bar.update(rendered)
+        bar.set_class(False, "-hidden")
 
     def write_line(self, text: str) -> None:
         """Append a plain informational line to the transcript (thread-safe)."""
@@ -235,6 +278,31 @@ class ChatTUI(CollapsibleNavigationMixin, App):
             self.query_one("#log", VerticalScroll).mount(widget)
         else:
             self.call_from_thread(self.query_one("#log", VerticalScroll).mount, widget)
+
+    def write_terminal_sequence(self, text: str) -> bool:
+        """Write a raw escape sequence (e.g. an OSC title) to the terminal.
+
+        Runs on the UI thread (marshalled with ``call_from_thread`` when the
+        caller is a worker thread), so the bytes go out in the same thread that
+        feeds the driver's frame writes rather than racing a render. Returns
+        ``True`` if the write was accepted, ``False`` on failure / no driver.
+        """
+        def _write() -> bool:
+            driver = getattr(self, "_driver", None)
+            if driver is None:
+                return False
+            try:
+                driver.write(text)
+            except Exception:  # noqa: BLE001 - a title is cosmetic
+                return False
+            return True
+
+        if threading.get_ident() == self._ui_thread_id:
+            return _write()
+        try:
+            return self.call_from_thread(_write)
+        except Exception:  # noqa: BLE001 - app shutting down / not running
+            return False
 
     def refresh_info(self) -> None:
         """Rebuild the clickable info bar from ``api.info()`` (thread-safe)."""
@@ -633,5 +701,8 @@ class ChatTUI(CollapsibleNavigationMixin, App):
         self.exit()
 
     def on_unmount(self) -> None:
+        if self._summary_timer is not None:
+            self._summary_timer.stop()
+            self._summary_timer = None
         if self._on_quit is not None:
             self._on_quit()

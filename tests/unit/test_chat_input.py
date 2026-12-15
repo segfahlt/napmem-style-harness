@@ -17,7 +17,7 @@ def test_typing_a_slash_lists_every_command_with_descriptions():
 
 
 def test_prefixes_narrow_the_list_and_plain_text_gets_no_completions():
-    assert names("/pro") == ["/profile", "/profiles"] and names("/r") == ["/rate", "/reject"]
+    assert names("/pro") == ["/profile", "/profiles"] and names("/r") == ["/rate", "/reject", "/rename"]
     assert names("/zzz") == [] and names("hello") == [] and names("") == [] and names("!ls") == []
     c = CI.completions("/co")[0]
     assert c.text == "/correct" and c.start_position == -3                       # replaces what was typed

@@ -11,7 +11,7 @@ app tails it into a panel toggled with ``Ctrl-A``, and ``/activity`` prints the
 file's path so you can ``tail -f`` it in another terminal.
 
 Scope (v1): conversation turns plus the **read-only** slash commands
-(``/help``, ``/profiles``, ``/mcp``, ``/workspaces``, ``/archive``,
+(``/help``, ``/profiles``, ``/mcp``, ``/workspaces``, ``/archive``, ``/rename``,
 ``/profile <name>``, ``/activity``). Interactive sub-flows that need a second
 prompt (``/model`` provider picker, ``/correct`` multi-line entry) and host
 ``!cmd`` are line-mode features; here they print a short "use line mode" note.
@@ -86,10 +86,13 @@ _HELP_TUI = (
     "  /train on|off    grade each answer after it (captures feedback you'd forget)\n"
     "  /label-web       open the labelling page in your browser\n"
     "  /archive         park this session (auto-resume skips it)\n"
+    "  /rename <title>  set your terminal tab/window title\n"
     "  /settings        view/change saved defaults (tui, resume, workspace)\n"
     "  exit / quit / Ctrl-C   end the session\n"
     "  Ctrl-A           show/hide the activity panel (tool calls, output, reasoning)\n"
     "  Ctrl-O           expand/collapse all\n"
+    "  (every few minutes a short summary of the session is posted into the transcript;\n"
+    "   tune with /settings summary_minutes <n>, 0 turns it off)\n"
     "  (feedback /model /correct / !cmd are line-mode only: run without --tui)"
 )
 
@@ -463,6 +466,31 @@ def _handle_line(session: _Session, line: str) -> None:
         _write(session, "session archived -- auto-resume will start fresh next time "
                         "(undo: `napmem sessions archive <id> --unarchive`)")
         return
+    if stripped == "/rename" or stripped.startswith("/rename "):
+        title = stripped[len("/rename"):].strip()
+        if not title:
+            _write(session, "usage: /rename <title>")
+        else:
+            from napmem.cli.termtitle import set_terminal_title
+            # In the TUI, write the OSC through the app's own driver so the
+            # sequence is emitted in order with the rendered frames (the app
+            # marshals it to the UI thread; `_handle_line` runs on a worker
+            # thread). The plain `set_terminal_title(title)` path is used when
+            # there is no app (line mode) or the app has no writer.
+            app = session.app
+            write_seq = getattr(app, "write_terminal_sequence", None)
+            if write_seq is not None:
+                ok = set_terminal_title(title, writer=write_seq)
+            else:
+                driver = getattr(app, "_driver", None) if app is not None else None
+                writer = driver.write if driver is not None else None
+                ok = (set_terminal_title(title, writer=writer) if writer is not None
+                      else set_terminal_title(title))
+            if ok:
+                _write(session, f"terminal title set to: {title}")
+            else:
+                _write(session, "terminal title not supported here (not a TTY or TERM=dumb)")
+        return
     if stripped == "/profile new":
         _new_profile(session)
         return
@@ -692,6 +720,7 @@ def run_tui_session(
     apply_mode: Optional[Any] = None,
     current_mode: Optional[Any] = None,
     recap: Optional[Any] = None,
+    summary_window: float = 300.0,
 ) -> None:
     """Drive an interactive TUI session until the user exits.
 
@@ -757,6 +786,7 @@ def run_tui_session(
         activity_path=getattr(activity, "path", None) if activity is not None and activity.enabled else None,
         api=api,
         recap=recap,
+        summary_window=summary_window,
     )
     session.app = app
     app.run()

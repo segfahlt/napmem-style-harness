@@ -45,6 +45,7 @@ CHAT_COMMANDS: tuple[ChatCommand, ...] = (
     ChatCommand("/train", "on|off", "when on, grade each answer after it (captures feedback you'd otherwise forget)"),
     ChatCommand("/label-web", "", "open the local labelling web page in your browser"),
     ChatCommand("/archive", "", "park this session so auto-resume stops offering it (undo: napmem sessions archive <id> --unarchive)"),
+    ChatCommand("/rename", "<title>", "set your terminal tab/window title"),
     ChatCommand("/settings", "[key] [value]", "view/change saved defaults (tui on|off, resume ask|auto|never, workspace <path>)"),
     ChatCommand("/help", "", "show this text"),
 )

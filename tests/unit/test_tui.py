@@ -404,6 +404,157 @@ def test_tui_profile_switch_updates_info_bar_and_notifies_caller():
     assert any("switched to 'work'" in line for line in s.app.lines)
 
 
+def test_tui_rename_sets_terminal_title_and_reports_usage(monkeypatch):
+    """`/rename <title>` writes the OSC title to the real terminal and /rename
+    alone prints usage -- never sent to the agent as a conversation turn."""
+    from napmem.cli.tui.session import _Session, _handle_line
+
+    calls = []
+
+    def fake_set_title(title, stream=None, writer=None):
+        calls.append((title, writer))
+        return True
+
+    monkeypatch.setattr("napmem.cli.termtitle.set_terminal_title", fake_set_title)
+
+    class _Driver:
+        def write(self, text):
+            pass
+
+    class _App:
+        def __init__(self):
+            self.lines = []
+            self._driver = _Driver()
+
+        def write_line(self, text):
+            self.lines.append(text)
+
+    class _Conv:
+        def send_message(self, *a, **k):
+            raise AssertionError("a command must not reach the agent")
+
+        def run(self):
+            raise AssertionError("a command must not reach the agent")
+
+    s = _Session(conversation=_Conv(), home=__import__("pathlib").Path("."),
+                 workdir=__import__("pathlib").Path("."), profiles_mod=None,
+                 mcp_mod=None, list_known_workspaces=lambda: [], mark_session_archived=lambda *a, **k: None)
+    s.app = _App()
+
+    _handle_line(s, "/rename my project")
+    assert [t for t, _ in calls] == ["my project"]
+    assert calls[0][1] == s.app._driver.write          # queued via the app driver
+    assert any("terminal title set to: my project" in line for line in s.app.lines)
+
+    _handle_line(s, "/rename")
+    assert [t for t, _ in calls] == ["my project"]     # bare /rename doesn't write
+    assert any("usage: /rename <title>" in line for line in s.app.lines)
+
+
+def test_tui_rename_prefers_app_write_terminal_sequence(monkeypatch):
+    """When the app exposes `write_terminal_sequence` (real ChatTUI), /rename
+    routes the OSC through it -- that helper marshals the write to the UI thread
+    so it lands in order with the rendered frames."""
+    from napmem.cli.tui.session import _Session, _handle_line
+
+    seen = {}
+
+    def fake_set_title(title, stream=None, writer=None):
+        seen["title"], seen["writer"] = title, writer
+        return True
+
+    monkeypatch.setattr("napmem.cli.termtitle.set_terminal_title", fake_set_title)
+
+    class _App:
+        def __init__(self):
+            self.lines = []
+
+        def write_line(self, text):
+            self.lines.append(text)
+
+        def write_terminal_sequence(self, text):
+            seen["seq"] = text
+            return True
+
+    class _Conv:
+        def send_message(self, *a, **k):
+            raise AssertionError("a command must not reach the agent")
+
+        def run(self):
+            raise AssertionError("a command must not reach the agent")
+
+    s = _Session(conversation=_Conv(), home=__import__("pathlib").Path("."),
+                 workdir=__import__("pathlib").Path("."), profiles_mod=None,
+                 mcp_mod=None, list_known_workspaces=lambda: [], mark_session_archived=lambda *a, **k: None)
+    s.app = _App()
+
+    _handle_line(s, "/rename my project")
+    assert seen["title"] == "my project"
+    assert seen["writer"] == s.app.write_terminal_sequence
+    assert any("terminal title set to: my project" in line for line in s.app.lines)
+
+
+def test_write_terminal_sequence_writes_via_driver_from_worker_thread():
+    """ChatTUI.write_terminal_sequence marshals the driver write to the UI
+    thread (callable from the turn worker thread without racing a render)."""
+    import threading
+
+    async def run():
+        app = ChatTUI(run_turn=lambda line: None, should_exit=lambda line: False)
+        async with app.run_test(size=(100, 20)) as pilot:
+            await pilot.pause()
+            written = []
+            driver_thread = []
+            # Wrap the real (headless) driver's write so we see calls/thread.
+            real_write = app._driver.write
+
+            def spy(text):
+                written.append(text)
+                driver_thread.append(threading.get_ident())
+                real_write(text)
+
+            app._driver.write = spy
+            ui_thread = threading.get_ident()
+            # From the UI thread directly: immediate.
+            assert app.write_terminal_sequence("\x1b]0;direct\x07") is True
+            assert written == ["\x1b]0;direct\x07"] and driver_thread == [ui_thread]
+
+            # From a worker thread: marshalled to the UI thread, still lands.
+            result = {}
+
+            def worker():
+                result["ok"] = app.write_terminal_sequence("\x1b]0;from-worker\x07")
+
+            t = threading.Thread(target=worker)
+            t.start()
+            await pilot.pause(0.2)
+            t.join(timeout=2)
+            assert result["ok"] is True
+            assert "\x1b]0;from-worker\x07" in written
+            assert driver_thread[-1] == ui_thread
+
+    asyncio.run(run())
+
+
+def test_write_terminal_sequence_false_without_driver_or_on_error():
+    async def run():
+        app = ChatTUI(run_turn=lambda line: None, should_exit=lambda line: False)
+        async with app.run_test(size=(100, 20)) as pilot:
+            await pilot.pause()
+            real_driver = app._driver
+            app._driver = None
+            assert app.write_terminal_sequence("\x1b]0;x\x07") is False
+
+            def boom(text):
+                raise RuntimeError("write failed")
+
+            real_driver.write = boom
+            app._driver = real_driver
+            assert app.write_terminal_sequence("\x1b]0;x\x07") is False
+
+    asyncio.run(run())
+
+
 def test_new_profile_wizard_bridges_io_modals_and_switches(monkeypatch):
     """`/profile new` runs the (synchronous) onboarding wizard on the worker
     thread, bridging its ask/secret prompts to TUI modals and switching to the
@@ -1145,7 +1296,14 @@ def test_line_mode_echo_prints_conversation_error(capsys, tmp_path):
 
 
 def test_chat_input_paste_keeps_all_lines():
-    """A multi-line paste must not be truncated to its first line."""
+    """A multi-line paste must not be truncated to its first line.
+
+    The event is posted through the app (the way a terminal bracketed paste
+    arrives) rather than calling the handler directly: Textual runs the paste
+    handler in every class of the widget's MRO, so without ``prevent_default()``
+    the base ``Input._on_paste`` also ran and inserted the first line a second
+    time (duplicated/garbled paste).
+    """
     from napmem.cli.tui.app import ChatInput
     from textual import events
 
@@ -1155,9 +1313,16 @@ def test_chat_input_paste_keeps_all_lines():
             await pilot.pause()
             prompt = app.query_one("#prompt")
             assert isinstance(prompt, ChatInput)
-            prompt._on_paste(events.Paste("line one\nline two\nline three"))
+
+            prompt.post_message(events.Paste("line one\nline two\nline three"))
             await pilot.pause()
             assert prompt.value == "line one line two line three"
+
+            # A single-line paste is inserted exactly once (not double).
+            prompt.value = ""
+            prompt.post_message(events.Paste("hello"))
+            await pilot.pause()
+            assert prompt.value == "hello"
 
     asyncio.run(run())
 
@@ -1308,3 +1473,252 @@ def test_session_costs_uses_recomputed_cost_for_known_model():
     sc = session_costs(_State())
     # fully cached 1M input at $0.01/1M = 0.01, not the SDK's 0.10
     assert sc.total == pytest.approx(0.01, rel=1e-6)
+
+
+# -- periodic session summary ----------------------------------------------
+
+
+def test_session_summary_tallies_work_and_recent_exchanges():
+    """The summary counts user turns, tool calls and touched files, and keeps
+    the last couple of exchanges (oldest first, newest last)."""
+    from napmem.cli.tui.summary import SessionSummary
+
+    s = SessionSummary()
+    s.observe("you", "fix the flaky retry in sync.py")
+    s.observe("assistant", "added a backoff; tests pass now")
+    s.observe("you", "and the docs?")
+    s.observe("assistant", "updated README")
+    s.observe_action("terminal")                   # a command has no path
+    s.observe_action("file_editor", "src/napmem/sync.py")
+    s.observe_action("file_editor", "src/napmem/sync.py")  # same file twice
+    s.observe_action("file_editor", "README.md")
+
+    assert s.requests == 2
+    assert sum(s.actions.values()) == 4
+    assert len(s.files) == 2                       # deduped paths
+    assert s.work_phrase() == "4 tool calls, 2 files"
+    # Only the last two exchanges are retained, in order.
+    assert s.recent == [
+        ("you", "and the docs?"),
+        ("assistant", "updated README"),
+    ]
+
+
+def test_render_summary_is_none_when_empty():
+    from napmem.cli.tui.summary import SessionSummary, render_summary
+
+    assert render_summary(SessionSummary()) is None
+
+
+def test_render_summary_plain_text_has_heading_and_exchanges():
+    from datetime import datetime
+    from napmem.cli.tui.summary import SessionSummary, render_summary
+
+    s = SessionSummary()
+    s.observe("you", "wire up the summary")
+    s.observe_action("terminal", "pytest")
+    out = render_summary(s, now=datetime(2026, 1, 2, 14, 52), color=False)
+    text = out.plain
+    assert "14:52" in text
+    assert "1 tool call" in text
+    assert "you ▸ wire up the summary" in text
+    # Colored variant carries styling spans.
+    styled = render_summary(s, now=datetime(2026, 1, 2, 14, 52), color=True)
+    assert styled.spans
+
+
+def test_visualizer_feeds_the_summary():
+    """The visualizer taps messages and tool actions into a SessionSummary."""
+    from napmem.cli.tui.summary import SessionSummary
+
+    summary = SessionSummary()
+    viz = NapmemVisualizer(summary=summary)
+
+    async def run():
+        app = ChatTUI(run_turn=lambda line: None, should_exit=lambda line: False, visualizer=viz)
+        async with app.run_test(size=(100, 30)) as pilot:
+            await pilot.pause()
+            viz.on_event(_message_event("user", "do the thing"))
+            viz.on_event(_action_event("terminal", thought="plan it"))
+            viz.on_event(_message_event("assistant", "done."))
+            await pilot.pause()
+
+    asyncio.run(run())
+    assert summary.requests == 1
+    assert summary.actions["terminal"] == 1
+    assert summary.recent[-1] == ("assistant", "done.")
+
+
+def test_summary_timer_posts_a_blurb_when_window_elapses():
+    """With a tiny summary window, the app fills the pinned bar under the prompt."""
+    from napmem.cli.tui.summary import SessionSummary
+
+    summary = SessionSummary()
+    summary.observe("you", "start something")
+    summary.observe_action("terminal", "ls")
+    viz = NapmemVisualizer(summary=summary)
+
+    async def run():
+        app = ChatTUI(
+            run_turn=lambda line: None,
+            should_exit=lambda line: False,
+            visualizer=viz,
+            summary_window=0.05,
+        )
+        async with app.run_test(size=(100, 30)) as pilot:
+            await pilot.pause(0.3)
+            bar = app.query_one("#summary", Static)
+            assert not bar.has_class("-hidden"), "expected the pinned summary bar to be shown"
+            assert "tool call" in str(bar.render())
+            # It must not also be dumped into the transcript.
+            log = app.query_one("#log")
+            assert not [w for w in log.query(Static) if w.has_class("summary")]
+
+    asyncio.run(run())
+
+
+def test_render_summary_bar_is_one_line_with_time_work_and_last_exchange():
+    from datetime import datetime
+
+    from napmem.cli.tui.summary import SessionSummary, render_summary_bar
+
+    assert render_summary_bar(SessionSummary()) is None
+    s = SessionSummary()
+    s.observe("you", "wire up the summary")
+    s.observe("assistant", "done, pinned under the prompt")
+    s.observe_action("terminal", "ls")
+    out = render_summary_bar(s, now=datetime(2026, 1, 2, 14, 52), color=False)
+    text = str(out)
+    assert "\n" not in text
+    assert "14:52" in text and "tool call" in text
+    assert "agent ▸ done, pinned under the prompt" in text
+
+
+def test_session_summary_snapshot_is_immutable_and_consistent():
+    """Renderers take a snapshot so a UI-thread render can't see a list the
+    turn worker thread is mid-mutation on."""
+    from napmem.cli.tui.summary import SessionSummary, SummarySnapshot
+
+    s = SessionSummary()
+    s.observe("you", "one")
+    s.observe_action("terminal")
+    snap = s.snapshot()
+    assert isinstance(snap, SummarySnapshot)
+    assert snap.requests == 1 and snap.actions == {"terminal": 1}
+    assert snap.recent == (("you", "one"),)
+    # Mutating the live summary afterwards does not change the snapshot.
+    s.observe("assistant", "two")
+    s.observe_action("terminal")
+    assert snap.requests == 1 and snap.actions == {"terminal": 1}
+    assert snap.recent == (("you", "one"),)
+    # And the snapshot is frozen/immutable.
+    with pytest.raises(Exception):
+        snap.requests = 99  # type: ignore[misc]
+
+
+def test_session_summary_concurrent_observe_and_render_does_not_raise():
+    """Concurrent observe (worker thread) + render (UI thread) must never raise
+    (the old bare-list read could hit 'list changed size during iteration')."""
+    import threading
+
+    from napmem.cli.tui.summary import SessionSummary, render_summary_bar, render_summary
+
+    s = SessionSummary()
+    stop = threading.Event()
+    errors = []
+
+    def observer():
+        i = 0
+        try:
+            while not stop.is_set():
+                s.observe("you", f"message {i}")
+                s.observe_action("terminal", f"/tmp/f{i}")
+                render_summary_bar(s, color=True)      # render on the worker too
+                i += 1
+        except Exception as exc:                     # noqa: BLE001
+            errors.append(exc)
+
+    t = threading.Thread(target=observer)
+    t.start()
+    try:
+        for _ in range(500):
+            render_summary_bar(s, color=True)
+            render_summary(s, color=False)
+    finally:
+        stop.set()
+        t.join(timeout=5)
+    assert errors == [], errors
+
+
+def test_summary_bar_starts_hidden_until_there_is_something_to_say():
+    """Before any turns, the pinned bar stays hidden so it takes no space."""
+    from napmem.cli.tui.summary import SessionSummary
+
+    summary = SessionSummary()
+    viz = NapmemVisualizer(summary=summary)
+
+    async def run():
+        app = ChatTUI(
+            run_turn=lambda line: None,
+            should_exit=lambda line: False,
+            visualizer=viz,
+            summary_window=0.05,
+        )
+        async with app.run_test(size=(100, 30)) as pilot:
+            await pilot.pause(0.3)
+            assert app.query_one("#summary", Static).has_class("-hidden")
+
+    asyncio.run(run())
+
+
+def test_summary_timer_is_disabled_by_zero_window():
+    from napmem.cli.tui.summary import SessionSummary
+
+    summary = SessionSummary()
+    summary.observe("you", "hi")
+    viz = NapmemVisualizer(summary=summary)
+
+    async def run():
+        app = ChatTUI(
+            run_turn=lambda line: None,
+            should_exit=lambda line: False,
+            visualizer=viz,
+            summary_window=0,
+        )
+        async with app.run_test(size=(100, 30)) as pilot:
+            await pilot.pause(0.2)
+            assert app._summary_timer is None
+
+    asyncio.run(run())
+
+
+def test_summary_minutes_setting_default_and_parsing():
+    from napmem import settings as settings_mod
+
+    assert settings_mod.DEFAULTS["summary_minutes"] == 5
+    assert settings_mod._coerce("summary_minutes", "10") == 10
+    assert settings_mod._coerce("summary_minutes", "0") == 0
+    assert settings_mod._coerce("summary_minutes", "2.5") == 2.5
+    with pytest.raises(ValueError):
+        settings_mod._coerce("summary_minutes", "abc")
+    with pytest.raises(ValueError):
+        settings_mod._coerce("summary_minutes", "-1")
+    # Non-finite floats parse but are not a usable interval (and int(inf)
+    # raises OverflowError) -- must be rejected as ValueError, not crash.
+    for bad in ("inf", "-inf", "nan", "1e999"):
+        with pytest.raises(ValueError):
+            settings_mod._coerce("summary_minutes", bad)
+
+
+def test_summary_window_seconds_helper():
+    from napmem.cli.main import _summary_window_seconds
+
+    assert _summary_window_seconds({"summary_minutes": 5}) == 300.0
+    assert _summary_window_seconds({"summary_minutes": 0}) == 0.0
+    assert _summary_window_seconds({}) == 300.0           # default
+    assert _summary_window_seconds({"summary_minutes": "bad"}) == 300.0
+    assert _summary_window_seconds({"summary_minutes": -2}) == 0.0
+    # A hand-edited non-finite value falls back to the default, not a nan/inf
+    # set_interval.
+    assert _summary_window_seconds({"summary_minutes": float("inf")}) == 300.0
+    assert _summary_window_seconds({"summary_minutes": float("nan")}) == 300.0

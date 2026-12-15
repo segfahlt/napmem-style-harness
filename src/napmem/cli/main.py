@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import base64
 import json
+import math
 import os
 import subprocess
 import sys
@@ -1106,6 +1107,66 @@ def _resolve_for_chat(
     return resolved
 
 
+def _server_side_web_search_base(resolved: profiles_mod.ResolvedModel) -> Optional[str]:
+    """The base URL for the endpoint's own server-side web search, or None.
+
+    Only Anthropic-native endpoints serve the ``web_search_20250305`` tool: the
+    ``anthropic`` provider's default API (``https://api.anthropic.com``), or a
+    *custom gateway* base URL on an anthropic profile (e.g. abliteration.ai).
+    A non-anthropic provider's ``base_url`` is deliberately ignored -- SubQ and
+    other OpenAI-compatible endpoints 404 an Anthropic-shaped side query, so
+    firing one on every search would just be noise (and would send the key in
+    an ``x-api-key`` header to an endpoint that doesn't speak that API).
+    """
+    if resolved.provider != "anthropic":
+        return None
+    return resolved.base_url or "https://api.anthropic.com"
+
+
+def _maybe_web_search_tool(resolved: profiles_mod.ResolvedModel) -> Optional[str]:
+    """Register the WebSearch tool for this model and return its tool name, or None.
+
+    Gated by the ``web_search`` setting:
+
+    - ``off``: never add the tool.
+    - ``auto`` (default): add it best-effort -- if the SDK extra is missing or
+      registration fails, skip the tool silently (the session still runs).
+    - ``on``: add it, and say so on stderr if it couldn't be registered (so
+      "on" never silently becomes "no web search").
+
+    The executor prefers the endpoint's own server-side search when the
+    provider speaks Anthropic's Messages API (see
+    :func:`_server_side_web_search_base`), and otherwise runs a keyless
+    DuckDuckGo lookup, so the tool works with any model napmem can talk to.
+    """
+    try:
+        from napmem import settings as settings_mod
+
+        mode = str(settings_mod.load().get("web_search", "auto")).lower()
+    except Exception:  # noqa: BLE001 - a broken settings file must not break a launch
+        mode = "auto"
+    if mode == "off":
+        return None
+    try:
+        from napmem import websearch as websearch_mod
+
+        server_side = websearch_mod.server_side_search_fn(
+            base_url=_server_side_web_search_base(resolved),
+            api_key=resolved.api_key,
+            model=resolved.model,
+        )
+        tool_cls = websearch_mod.build_websearch_tool(server_side=server_side)
+        return tool_cls.name
+    except Exception as exc:  # noqa: BLE001 - no SDK / registration trouble: just skip search
+        if mode == "on":
+            typer.echo(
+                f"web_search is on, but the WebSearch tool could not be registered "
+                f"({type(exc).__name__}: {exc}); continuing without it",
+                err=True,
+            )
+        return None
+
+
 def _build_openhands_agent(resolved: profiles_mod.ResolvedModel) -> Any:
     """Build a real OpenHands ``Agent`` (LLM + terminal/file-editor tools)
     from an already-resolved model/profile. Raises ``typer.Exit`` with a
@@ -1147,6 +1208,11 @@ def _build_openhands_agent(resolved: profiles_mod.ResolvedModel) -> Any:
         typer.echo(str(exc), err=True)
         raise typer.Exit(code=1)
     tools = [Tool(name=TerminalTool.name), Tool(name=FileEditorTool.name)]
+    # WebSearch (client-side tool; the endpoint's own server-side search when
+    # available) -- works with any model, gated by the `web_search` setting.
+    web_search_tool = _maybe_web_search_tool(resolved)
+    if web_search_tool is not None:
+        tools.append(Tool(name=web_search_tool))
     if resolved.system_prompt is not None:
         typer.echo("using a custom system prompt -- OpenHands' built-in instructions are fully replaced")
     return Agent(
@@ -1217,6 +1283,21 @@ def demo_openhands(
 
 
 _CHAT_HELP_TEXT = chat_input.help_text()
+
+
+def _summary_window_seconds(saved: dict) -> float:
+    """The TUI's periodic-summary interval in seconds; 0 disables the blurb.
+
+    Comes from the ``summary_minutes`` setting (default 5); a bad/negative/
+    non-finite value falls back to the default rather than killing the session.
+    """
+    try:
+        minutes = float(saved.get("summary_minutes", 5))
+    except (TypeError, ValueError):
+        minutes = 5
+    if not math.isfinite(minutes):
+        minutes = 5
+    return max(0.0, minutes) * 60.0
 
 
 def _run_host_command(command: str, cwd: Path) -> None:
@@ -1576,13 +1657,16 @@ def chat(
     if tui:
         try:
             from napmem.cli.tui.visualizer import NapmemVisualizer
+            from napmem.cli.tui.summary import SessionSummary
         except ImportError:
             typer.echo(
                 "--tui needs the 'napmem[tui]' extra: `uv sync --extra openhands --extra tui`",
                 err=True,
             )
             raise typer.Exit(code=1)
-        tui_visualizer = NapmemVisualizer(activity=activity_log, color=color_enabled)
+        tui_visualizer = NapmemVisualizer(
+            activity=activity_log, color=color_enabled, summary=SessionSummary()
+        )
 
     with captured_conversation(
         agent=agent,
@@ -1793,6 +1877,7 @@ def chat(
                 on_model_change=_on_tui_model_change,
                 apply_mode=_apply_mode,
                 current_mode=lambda: _mode_holder["name"],
+                summary_window=_summary_window_seconds(saved),
             )
         else:
             prompt = chat_input.stamped_prompt(color=color_enabled)
@@ -1889,6 +1974,17 @@ def chat(
                         "auto-resume will start fresh here next time "
                         "(undo: `napmem sessions archive <id> --unarchive`)"
                     )
+                    continue
+                if stripped == "/rename" or stripped.startswith("/rename "):
+                    title = stripped[len("/rename"):].strip()
+                    if not title:
+                        typer.echo("usage: /rename <title>")
+                    else:
+                        from napmem.cli.termtitle import set_terminal_title
+                        if set_terminal_title(title):
+                            typer.echo(f"terminal title set to: {title}")
+                        else:
+                            typer.echo("terminal title not supported here (not a TTY or TERM=dumb)")
                     continue
                 if stripped.split(" ", 1)[0] in chat_input.SIGNAL_COMMANDS:
                     chat_signals_cmd.handle(stripped, home, session.session_id, incognito, read_line)

@@ -15,6 +15,7 @@ back to defaults rather than failing a launch.
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 from typing import Any, Optional
 
@@ -32,6 +33,8 @@ DEFAULTS: dict[str, Any] = {
     "resume": "ask",         # "ask" | "auto" | "never"
     "activity": "auto",      # "auto" (NAPMEM_HOME/activity/<session>.log) | "off" | an explicit path
     "color": True,           # colorize the transcript (user vs assistant vs markdown)
+    "summary_minutes": 5,    # TUI: post a "what we're doing" blurb every N minutes (0 = off)
+    "web_search": "auto",    # WebSearch tool: "auto" (best-effort) | "on" (warn if it can't register) | "off"
 }
 
 # Allowed values for the enum-ish settings (for validation in /settings).
@@ -39,6 +42,7 @@ _CHOICES = {
     "tui": {True, False},
     "resume": {"ask", "auto", "never"},
     "color": {True, False},
+    "web_search": {"auto", "on", "off"},
 }
 
 
@@ -97,6 +101,11 @@ def _coerce(key: str, value: str) -> Any:
         if v not in _CHOICES["resume"]:
             raise ValueError(f"resume must be one of ask|auto|never, got {value!r}")
         return v
+    if key == "web_search":
+        v = value.strip().lower()
+        if v not in _CHOICES["web_search"]:
+            raise ValueError(f"web_search must be one of auto|on|off, got {value!r}")
+        return v
     if key == "activity":
         v = value.strip()
         if not v:
@@ -106,6 +115,19 @@ def _coerce(key: str, value: str) -> Any:
         return str(Path(v).expanduser())
     if key == "workspace":
         return str(Path(value).expanduser()) if value.strip() else None
+    if key == "summary_minutes":
+        try:
+            minutes = float(value)
+        except ValueError:
+            raise ValueError(f"summary_minutes must be a number of minutes, got {value!r}") from None
+        # ``inf``/``nan`` parse as floats but are not a usable interval (and
+        # ``int(inf)`` raises OverflowError), so reject them as bad input.
+        if not math.isfinite(minutes):
+            raise ValueError(f"summary_minutes must be a finite number of minutes, got {value!r}")
+        if minutes < 0:
+            raise ValueError("summary_minutes must be >= 0 (0 turns the blurb off)")
+        # Keep whole minutes as ints so the settings file stays tidy.
+        return int(minutes) if minutes == int(minutes) else minutes
     return value
 
 
@@ -146,7 +168,8 @@ def handle_command(arg: str, home: Optional[Path], say) -> None:
             say(f"  {k} = {cur.get(k)!r}")
         say("change with: /settings <key> <value>   "
             "(tui: on|off, resume: ask|auto|never, workspace: <path>, "
-            "activity: auto|off|<file>, color: on|off)")
+            "activity: auto|off|<file>, color: on|off, summary_minutes: <n>, "
+            "web_search: auto|on|off)")
         return
     key = parts[0]
     if len(parts) == 1:

@@ -112,6 +112,17 @@ from inside a session (they apply to the *next* start):
 /settings workspace ~/proj
 ```
 
+**A pinned "what we're doing" bar.** In the TUI, a short dim line sits just
+under the input box (above the info bar) -- a timestamp, the work done so far
+(tool calls, files touched) and the last exchange -- refreshed every few
+minutes and kept visible however far the transcript has scrolled, so a long
+session stays legible at a glance. Tune the interval (minutes; `0` turns it off):
+
+```text
+/settings summary_minutes 5   # default: every 5 minutes
+/settings summary_minutes 0   # off
+```
+
 `--tui`/`--no-tui` and `--new`/`--resume` on the command line override the saved values
 for that run.
 
@@ -188,6 +199,9 @@ In-session commands let you inspect things without leaving the session:
   agent action).
 - `/archive` -- park this session so auto-resume stops offering it (undo:
   `napmem sessions archive <id> --unarchive`)
+- `/rename <title>` -- set the terminal tab/window title (OSC 0). Works in line
+  mode and the TUI wherever the terminal supports it; reports when it does not
+  (non-TTY, `TERM=dumb`)
 - `/mode [default|plan|code|learn|chat]` -- switch the agent's stance (`docs/modes.md`);
   `/system-prompt` shows the effective instructions
 - `/train on|off` -- when on, asks you to grade each answer right after it
@@ -277,6 +291,25 @@ fresh), and `uv run napmem sessions archive <session_id>` does the same from
 outside. It's a pure, reversible metadata bit -- the raw events, OpenHands
 persistence, and any episode all stay on disk:
 `uv run napmem sessions archive <session_id> --unarchive` restores it.
+
+### Web search (the `WebSearch` tool)
+
+The agent always gets a built-in **`WebSearch`** tool (`query`, plus optional
+`allowed_domains` / `blocked_domains`) that works with **any** model, not just
+Claude. Its executor prefers the endpoint's own server-side search when the
+provider serves Anthropic's messages API (the `anthropic` provider -- Anthropic
+itself, or a gateway base URL on an anthropic profile), and otherwise runs a
+keyless DuckDuckGo lookup -- so it works out of the box with no API key.
+Toggle it with the setting:
+
+```text
+/settings web_search auto   # default: add the tool on a best-effort basis
+/settings web_search on     # add it, and warn if it cannot be registered
+/settings web_search off    # don't offer the tool
+```
+
+This mirrors what Claude Code does: a client-side tool the model calls, backed
+by the provider's native web search when it has one.
 
 ### Attaching MCP servers
 

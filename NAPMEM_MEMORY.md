@@ -29,7 +29,7 @@ Repo root (dev machine): `/home/segfahlt/development/napmem-style-harness`
 - `mcp.json` — MCP server config (`napmem.mcp`): `napmem mcp add/list/remove`.
   Attached to every agent as `mcp_config`; reconnected on resume.
 - `settings.json` — saved `/settings` defaults (`napmem.settings`: tui, workspace, resume,
-  activity, color).
+  activity, color, summary_minutes, web_search).
 - `sessions.json` — resume registry (`napmem.session_registry`): napmem session_id ->
   {openhands_conversation_id, workspace, persistence_dir}. Written by `chat` on session
   open; `chat --resume <session_id>` reopens it (`sessions list` marks resumable ones).
@@ -42,11 +42,19 @@ Repo root (dev machine): `/home/segfahlt/development/napmem-style-harness`
   `from openhands.sdk.mcp.config import MCPServer`.
 
 ## chat in-session commands
-- The full list (names + help text + completion menu) is `COMMANDS` in
+- The full list (names + help text + completion menu) is `CHAT_COMMANDS` in
   `src/napmem/cli/chat_input.py`. Line mode handles them in the `chat` loop in
   `src/napmem/cli/main.py`; the TUI (`nsh` / `--tui`) has its own handler,
   `_handle_line` in `src/napmem/cli/tui/session.py`, which refuses the feedback
   commands, `/model` and `!` (line-mode only) and adds TUI-only `/label`.
+- `/rename <title>` sets the terminal tab/window title via OSC 0
+  (`napmem.cli.termtitle.set_terminal_title`), handled in both line mode and the
+  TUI. In the TUI it routes the OSC through `ChatTUI.write_terminal_sequence`,
+  which marshals the driver write onto the UI thread (`call_from_thread`; the
+  TUI handler runs on the turn worker thread) so it is ordered with the rendered
+  frames; line mode writes to `sys.__stdout__` (Textual swaps `sys.stdout`).
+  Only writes when the stream is a TTY and `TERM != dumb`; C0/C1 control chars
+  are stripped so the title can't inject escapes. `/rename` with no arg prints usage.
 - All are napmem-handled and never sent to the agent.
 - TUI `/` completion is an **inline, non-focusable** list (`CommandSuggest`, an
   `OptionList` with `can_focus=False`, id `#commands-suggest`) shown above the
@@ -88,6 +96,96 @@ Repo root (dev machine): `/home/segfahlt/development/napmem-style-harness`
   session's dir (`~/napmem` by default) — the "no workspaces yet" branch is effectively
   unreachable mid-session.
 - Anything else (non-`/`, non-`!`) is sent to the agent via `conversation.send_message`.
+
+## TUI periodic session summary
+- ``src/napmem/cli/tui/summary.py``: ``SessionSummary`` (a running tally: user
+  turns, tool-call counts, distinct files touched, last 2 exchanges) and two
+  renderers: ``render_summary_bar`` (one line for the pinned bar: ``⏱ HH:MM ·
+  N tool calls, M files │ agent ▸ <last exchange>``) and ``render_summary``
+  (multi-line ``── HH:MM · … ──`` + two quoted exchanges, for posting into a
+  transcript if wanted). Fed live by the visualizer
+  (``NapmemVisualizer(summary=...)``): ``_render_message`` -> ``observe``,
+  ``_render_action`` -> ``observe_action`` (path read by ``_action_path``, which
+  reads the ``path`` attr first and only dumps the action as a fallback).
+  **Thread-safety:** ``observe``/``observe_action`` run on the turn worker
+  thread while the TUI timer renders on the UI thread, so ``SessionSummary``
+  guards its state with an ``RLock`` and renderers take a consistent
+  ``session_summary.snapshot()`` (``SummarySnapshot``, immutable); the renderers
+  accept either a ``SessionSummary`` (snapshotted internally) or a snapshot.
+- ``ChatTUI`` has a **pinned bar**: ``Static(id="summary", classes="-hidden")``
+  in ``#bottom`` between ``#prompt`` and ``#infobar`` (CSS ``height: 1``;
+  ``-hidden`` -> ``display: none`` so it takes no space until there's something
+  to say). A ``set_interval`` timer (``summary_window`` seconds, default 300)
+  started in ``on_mount`` calls ``_post_summary``, which **updates the bar in
+  place** via ``render_summary_bar`` -- it does NOT scroll away with ``#log``
+  (earlier version mounted into the transcript; changed 2026-12-14). 0/None
+  disables it. Interval comes from the ``summary_minutes`` setting (default 5,
+  ``0`` = off) via ``main._summary_window_seconds(saved)`` ->
+  ``run_tui_session(summary_window=)`` -> ``ChatTUI(summary_window=)``. Built
+  from what the UI saw, no disk I/O.
+- Tests: ``tests/unit/test_tui.py`` (``*summary*``) -- tally, render (plain +
+  styled), ``render_summary_bar`` one-liner, visualizer-feeds-summary, timer
+  fills the pinned bar (and not the log), bar starts hidden, zero window
+  disables, settings coercion, ``_summary_window_seconds``.
+
+## Web search (``napmem.websearch``) — "both" approaches
+- How Claude Code does it (traced 2026-12-14): a **client-side** ``WebSearch`` tool
+  the model calls, whose executor fires a *side query* — a plain ``/v1/messages``
+  POST to the same ANTHROPIC_BASE_URL with ONLY the Anthropic-native server tool
+  ``{"type":"web_search_20250305","name":"web_search","max_uses":N}`` and a
+  "run a web search for another Claude model…" system prompt — then reads
+  ``web_search_tool_result`` blocks back. Works against a 3rd-party endpoint
+  (abliteration.ai) only because that endpoint serves the server-side tool
+  (returns ``server_tool_use``/``web_search_tool_result`` + ``usage.server_tool_use``).
+- ``src/napmem/websearch.py`` implements **both**:
+  - **client-side** ``WebSearchTool`` (OpenHands ``ToolDefinition``, registered as
+    ``web_search``): action ``query``/``allowed_domains``/``blocked_domains``;
+    executor prefers ``server_side`` then falls back to a keyless local backend.
+    **The Action/Observation/Tool classes are module-level (guarded SDK import),
+    NOT local classes inside a factory** — the SDK persists ``kind: <ClassName>``
+    and a ``<locals>`` class can't be deserialized on resume, so the event file
+    becomes an unreadable ``ConversationErrorEvent`` stand-in (and a lost
+    ``SystemPromptEvent`` makes ``init_state`` fail every turn: "Unexpected state:
+    user message exists before SystemPromptEvent"). Per-process backends live in
+    ``_WEBSEARCH_BACKEND`` for ``WebSearchTool.create()`` to pick up.
+  - **server-side** ``server_side_search()`` / ``server_side_search_fn()``: the
+    side-query above (urllib POST to ``<base_url>/v1/messages``; parses
+    ``web_search_tool_result`` title/url, trailing text as snippet).
+  - **local backend** ``duckduckgo_search()``: ``lite.duckduckgo.com/lite/`` HTML
+    (no key, no TLS impersonation), parsed by ``_parse_ddg_lite`` (``result-link``
+    anchors → ``uddg=`` decode; ``result-snippet`` sibling). Injected via
+    ``build_websearch_tool(search=…)`` for tests.
+  - Executor applies domain filters + ``max_results`` to server-side results too;
+    a failed search → ``is_error`` observation (never raises out of the tool).
+- Wiring: ``main._maybe_web_search_tool(resolved)`` (gated by the ``web_search``
+  setting, default ``auto``) is called in ``_build_openhands_agent`` and appends
+  ``Tool(name="web_search")``. ``off`` = never; ``auto`` = best-effort (skip
+  silently if the SDK/registration fails); ``on`` = add it and warn on stderr if
+  it can't be registered. Server-side base comes from
+  ``main._server_side_web_search_base(resolved)`` = ``resolved.base_url`` or
+  ``https://api.anthropic.com`` **only when the provider is `anthropic`**; every
+  other provider (SubQ's OpenAI-compatible base_url included) is deliberately
+  ignored and falls back to DuckDuckGo (a non-Anthropic endpoint just 404s the
+  side query). The tool registers once at module import; ``build_websearch_tool``
+  only configures the per-process backends (``_WEBSEARCH_BACKEND``).
+- Note: OpenHands' ``LLM`` uses litellm's OpenAI-shaped chat route for everything,
+  and mixing a native ``web_search_20250305`` tool with function tools through
+  litellm's ``anthropic/`` chat path fails (``_map_tools`` KeyError). litellm's
+  ``integrations/websearch_interception`` is proxy/router-oriented. So napmem
+  does the client tool + a hand-rolled side query rather than injecting the native
+  tool into the main request.
+- **Resume pitfall (general, 2026-12-14):** any OpenHands ``Action``/``Observation``/
+  ``ToolDefinition`` subclass napmem adds must be a *module-level* class in a module
+  imported before a conversation's events are loaded. Local classes inside a factory
+  (``<locals>``) persist fine but cannot be deserialized on resume: their event file
+  becomes an unreadable ``ConversationErrorEvent`` stand-in, and when the
+  ``SystemPromptEvent`` (which embeds the tool defs) is affected ``agent.init_state``
+  raises "Unexpected state: user message exists before SystemPromptEvent" on every
+  turn — `nsh` "resume" then errors on any prompt. This was the `WebSearch` bug.
+- Tests: ``tests/unit/test_websearch.py`` (DDG parse/filters, side-query parse,
+  tool builder+executor with injected backends, server-side→local fallback,
+  error observation, ``web_search`` setting coercion). Live e2e verified with
+  DeepSeek (local DDG) and abliteration.ai (server-side side query).
 
 ## Segment sweep safety (DATA-LOSS BUG, fixed)
 - `napmem doctor` calls bare `recover_orphaned_segments(events_root, device)` which, before

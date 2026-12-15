@@ -50,6 +50,7 @@ from napmem.cli.tui.widgets import Collapsible
 
 if TYPE_CHECKING:
     from napmem.activity import ActivityLog
+    from napmem.cli.tui.summary import SessionSummary
     from openhands.sdk.conversation.base import ConversationStateProtocol
     from textual.app import App
     from textual.containers import VerticalScroll
@@ -94,12 +95,14 @@ class NapmemVisualizer(ConversationVisualizerBase):
         app: App | None = None,
         activity: "ActivityLog | None" = None,
         color: bool = True,
+        summary: "SessionSummary | None" = None,
     ) -> None:
         super().__init__()
         self._container = container
         self._app = app
         self._activity = activity
         self._color = color
+        self._summary = summary
         self._ui_thread = threading.get_ident()
 
     def attach(self, container: VerticalScroll, app: App) -> None:
@@ -183,9 +186,13 @@ class NapmemVisualizer(ConversationVisualizerBase):
         msg = getattr(event, "llm_message", None)
         body = self._message_text(msg)
         if source == "user":
+            if self._summary is not None:
+                self._summary.observe("you", body)
             self._mount(Static(user_line(body, color=self._color), markup=False))
         else:
             # Assistant turn: colorized Markdown (the actual answer text).
+            if self._summary is not None and body.strip():
+                self._summary.observe("assistant", body)
             if body.strip():
                 self._mount(Static(assistant_answer(body, color=self._color), markup=False))
 
@@ -199,6 +206,8 @@ class NapmemVisualizer(ConversationVisualizerBase):
                 return
         reasoning = self._reasoning_text(event)
         detail = self._action_title_detail(event)
+        if self._summary is not None:
+            self._summary.observe_action(tool_name, self._action_path(event))
         if self._has_activity:
             # Detail to the file; a single dim marker in the transcript.
             if reasoning.strip():
@@ -270,6 +279,32 @@ class NapmemVisualizer(ConversationVisualizerBase):
                 dumped = action.model_dump(mode="json")
                 value = dumped.get("command") or dumped.get("path") or dumped.get("url") or ""
                 return _truncate(str(value))
+        except Exception:  # noqa: BLE001
+            pass
+        return ""
+
+    @staticmethod
+    def _action_path(event: ActionEvent) -> str:
+        """The file path an action touched, if it has one (for the session tally)."""
+        action = getattr(event, "action", None)
+        if action is None:
+            return ""
+        # Fast path: the action carries the path as a plain attribute
+        # (FileEditorAction.path). Fall back to a JSON dump for actions whose
+        # path is only exposed through the serialized form.
+        for attr in ("path", "file_path"):
+            try:
+                path = getattr(action, attr, None)
+            except Exception:  # noqa: BLE001
+                path = None
+            if isinstance(path, str) and path:
+                return path
+        try:
+            if hasattr(action, "model_dump"):
+                dumped = action.model_dump(mode="json")
+                path = dumped.get("path") or dumped.get("file_path") or ""
+                if path:
+                    return str(path)
         except Exception:  # noqa: BLE001
             pass
         return ""

@@ -587,6 +587,24 @@ def test_chat_slash_workspaces_lists_known_workspaces(napmem_home: Path, monkeyp
     assert "sessions=1" in res.output
 
 
+def test_chat_slash_rename_sets_title_and_warns_when_unsupported(napmem_home: Path, monkeypatch) -> None:
+    titles = []
+    monkeypatch.setattr(
+        "napmem.cli.termtitle.set_terminal_title", lambda title, stream=None: titles.append(title) or True
+    )
+
+    res = _drive_chat_loop(napmem_home, monkeypatch, ["/rename my session", "exit"])
+    assert res.exit_code == 0, res.output
+    assert titles == ["my session"]
+    assert "terminal title set to: my session" in res.output
+
+    # Bare /rename prints usage and writes nothing; a non-writable title is reported.
+    monkeypatch.setattr("napmem.cli.termtitle.set_terminal_title", lambda title, stream=None: False)
+    res = _drive_chat_loop(napmem_home, monkeypatch, ["/rename", "/rename nope", "exit"])
+    assert "usage: /rename <title>" in res.output
+    assert "not supported" in res.output
+
+
 def test_chat_bang_runs_host_command_in_workspace(napmem_home: Path, monkeypatch) -> None:
     res = _drive_chat_loop(napmem_home, monkeypatch, ["!echo hello-from-workspace", "/mcp", "exit"])
     assert res.exit_code == 0, res.output
@@ -750,7 +768,7 @@ def test_chat_feedback_is_refused_in_incognito(napmem_home: Path, monkeypatch) -
 
 def test_chat_help_lists_the_new_commands(napmem_home: Path, monkeypatch) -> None:
     res = _drive_chat_loop(napmem_home, monkeypatch, ["/help", "exit"])
-    for cmd in ("/rate", "/good", "/bad", "/correct", "/accept", "/reject", "/edit", "/signals", "/profile", "/archive", "!<command>"):
+    for cmd in ("/rate", "/good", "/bad", "/correct", "/accept", "/reject", "/edit", "/signals", "/profile", "/archive", "/rename", "!<command>"):
         assert cmd in res.output
 
 

@@ -23,6 +23,38 @@ Repo root (dev machine): `/home/segfahlt/development/napmem-style-harness`
   must be a `uuid.UUID` (adapter converts the stored string). Model/provider may change
   on resume; tool set must match.
 
+## OpenAI-compatible providers: SubQ + Abliteration
+- Custom endpoints that litellm doesn't know are registered in `PROVIDERS`
+  (`src/napmem/cli/onboarding.py`) as `Provider(..., api_prefix="openai",
+  base_url=..., models_url=...)`. `_litellm_model()` (profiles.py) turns the canonical
+  `provider/id` into `openai/id`; `build_llm` passes `base_url` so litellm's `openai/`
+  client hits it. The napmem `provider` label stays the custom name (identity, sidecars,
+  model_params keys, cost grouping via `usage_id_for`).
+- **Abliteration** (`abliteration.ai`): `Provider("abliteration", ..., env_var=
+  "ABLITERATION_API_KEY", models_url="https://api.abliteration.ai/v1/models",
+  api_prefix="openai", base_url="https://api.abliteration.ai/v1")`. Endpoint is
+  OpenAI-compatible chat completions; `GET /v1/models` (needs the key) returns 6 models
+  (`abliterated-model-large-flash-v2`, `-large-v2`, `-large`, `-flash`, `abliterated-model`,
+  `arlen-1`) with context/output caps, sampling params, features (tools/json_mode/
+  structured_outputs/web_search/reasoning) and pricing. Model `abliterated-model-
+  large-flash-v2`: ctx 1,048,576, max output 393,216; $1/M in, $0.10/M cached, $2/M out.
+  Curated `ModelKnowledge` for all 6 in `model_params.KNOWN_MODELS` via
+  `_abliteration_knowledge()` → sets max_input_tokens + cost-per-token so litellm's
+  "isn't mapped yet" cost warning doesn't fire and the info bar shows a real context.
+- **Key gotcha (found 2026-12-28):** an `ABLITERATION_API_KEY` set in the environment
+  was stale and the API **401s** on it; the working key lives in `~/.agent.vars` — use
+  that one (keys themselves are not recorded here). `~/.napmem/profiles.json` +
+  `~/.openhands/profiles/abliteration.json` now hold a saved `abliteration` profile (key
+  stored in the profile, not env).
+- Adding a provider shifts the positional provider menu (`_pick_provider` numbers
+  providers with a key first, then `PROVIDERS` order). Onboarding tests that hardcoded
+  numbers (ollama 8→9, "something else" 9→10) now look the index up by name
+  (`_menu_index`/`_something_else_index` in tests/unit/test_onboarding.py).
+- Tests: `tests/unit/test_cli_profiles.py` (`*abliteration*` — provider registered,
+  build_llm routes `openai/`+base_url, curated context/cost). Verified live: real
+  `llm.completion()` returned PONG; `napmem chat --profile-name abliteration` answered
+  HELLO and assembled an episode.
+
 ## Config sidecars (all under `NAPMEM_HOME`, atomic-write, 0600)
 - `profiles.json` — model/provider/system-prompt sidecar (`napmem.cli.profiles`); actual
   LLM configs stored by OpenHands `LLMProfileStore` under `~/.openhands/profiles/`.
@@ -46,7 +78,8 @@ Repo root (dev machine): `/home/segfahlt/development/napmem-style-harness`
   `src/napmem/cli/chat_input.py`. Line mode handles them in the `chat` loop in
   `src/napmem/cli/main.py`; the TUI (`nsh` / `--tui`) has its own handler,
   `_handle_line` in `src/napmem/cli/tui/session.py`, which refuses the feedback
-  commands, `/model` and `!` (line-mode only) and adds TUI-only `/label`.
+  commands and `/model` (line-mode only), supports `!cmd` (captured into the
+  transcript; Ctrl-C kills the child via `_kill_shell`) and adds TUI-only `/label`.
 - `/rename <title>` sets the terminal tab/window title via OSC 0
   (`napmem.cli.termtitle.set_terminal_title`), handled in both line mode and the
   TUI. In the TUI it routes the OSC through `ChatTUI.write_terminal_sequence`,
@@ -97,6 +130,47 @@ Repo root (dev machine): `/home/segfahlt/development/napmem-style-harness`
   unreachable mid-session.
 - Anything else (non-`/`, non-`!`) is sent to the agent via `conversation.send_message`.
 
+## Cancelling a running turn + queueing a correction (chat/nsh)
+- Motivation: a turn is one blocking `conversation.run()`; there was no way to stop it
+  (Ctrl-C quit the whole app, typing while busy was refused). A typo meant waiting out
+  the model or losing the session.
+- `src/napmem/cli/cancel.py`: `request_cancel(conversation)` -> `conversation.interrupt()`
+  (best-effort, returns bool), plus `execution_status`/`is_running` helpers. The OpenHands
+  SDK `interrupt()` sets the run's `CancellationToken` and cancels an in-flight `arun()`;
+  on the **sync** `run()` used here it falls back to `pause()`, which sets the token and
+  breaks the run loop at the **next step boundary**. So cancellation is cooperative: a
+  blocking non-streaming model call (default `stream=False`) can't be interrupted
+  mid-request, so a cancel may take up to the rest of that call (bounded by the SDK's
+  request `timeout`, 300s). What it guarantees: the run stops instead of finishing its
+  remaining steps, the conversation is left **PAUSED**, and `send_message()` + a later
+  `run()` resumes cleanly (verified against the SDK: PAUSED -> new message -> FINISHED).
+- **TUI (`nsh`)**: `ChatTUI` bound `ctrl+c` -> `action_cancel_or_quit` (was `quit_session`):
+  while `_busy` it calls `request_cancel()` and stays; when idle it quits. `cancel_turn`
+  (a `() -> bool|"shell"`) is passed into `ChatTUI` from `run_tui_session`; `"shell"`
+  means a `!cmd` child was killed (the conversation wasn't touched). A message typed
+  while `_busy` is **queued** (`_queued_line`) and sent by `_drain_queue()` from
+  `_finish_turn`/`_fail_turn` (both run on the UI thread *after* the turn worker has
+  returned, so the next worker is safe to spawn). `_finish_turn` drains only when `/train`
+  is off; with `/train on` the grade modal goes up first and its dismiss callback drains
+  the queue (a queued message must not start a turn *under* the modal). `_cancel_wanted`
+  is consumed by `_note_cancel()`, called from **both** finish *and* fail paths: a
+  cancelled turn can end by raising (the SDK raises on an interrupted call), and leaking
+  the flag would make the next normal turn print "turn cancelled — the conversation is
+  paused". A `/` command other than `/cancel` typed while busy can't be queued (it acts on
+  the session) — the status says "'<cmd>' was not run" instead of dropping it silently.
+  `/cancel` typed while busy routes to the same cancel; typed idle it says
+  "nothing to cancel". `/cancel` is in `CHAT_COMMANDS` (completion + help).
+- **Line mode** (`main.chat` loop): `KeyboardInterrupt` during `_run_conversation()` is
+  caught, calls `request_cancel(conversation)` and echoes "turn cancelled — conversation
+  paused". A raw KeyboardInterrupt otherwise leaves the SDK state stuck `RUNNING`; the
+  `interrupt()`/`pause()` settles it to PAUSED so the next message resumes. `/cancel` at
+  the line prompt just says nothing is running (the loop blocks during a turn; Ctrl-C is
+  the mechanism).
+- Tests: `tests/unit/test_cancel.py` (request_cancel/status helpers);
+  `tests/unit/test_tui.py` (`*ctrl_c*`, `*queued*`, `*slash_cancel*`) -- Ctrl-C cancels
+  and stays, idle Ctrl-C quits, a message typed while busy is queued and sent next,
+  `/cancel` cancels vs. "nothing to cancel".
+
 ## TUI periodic session summary
 - ``src/napmem/cli/tui/summary.py``: ``SessionSummary`` (a running tally: user
   turns, tool-call counts, distinct files touched, last 2 exchanges) and two
@@ -113,7 +187,8 @@ Repo root (dev machine): `/home/segfahlt/development/napmem-style-harness`
   ``session_summary.snapshot()`` (``SummarySnapshot``, immutable); the renderers
   accept either a ``SessionSummary`` (snapshotted internally) or a snapshot.
 - ``ChatTUI`` has a **pinned bar**: ``Static(id="summary", classes="-hidden")``
-  in ``#bottom`` between ``#prompt`` and ``#infobar`` (CSS ``height: 1``;
+  in ``#bottom`` between ``#prompt`` and ``#infobar`` (CSS ``height: auto;
+  max-height: 7`` so an LLM-written summary can wrap to a few lines;
   ``-hidden`` -> ``display: none`` so it takes no space until there's something
   to say). A ``set_interval`` timer (``summary_window`` seconds, default 300)
   started in ``on_mount`` calls ``_post_summary``, which **updates the bar in
@@ -123,10 +198,27 @@ Repo root (dev machine): `/home/segfahlt/development/napmem-style-harness`
   ``0`` = off) via ``main._summary_window_seconds(saved)`` ->
   ``run_tui_session(summary_window=)`` -> ``ChatTUI(summary_window=)``. Built
   from what the UI saw, no disk I/O.
+- **LLM summary**: with a ``summarize`` callable (``main.chat`` passes
+  ``make_summarizer(lambda: _active_holder["resolved"])`` -- looked up per call so
+  a mid-session /profile switch is picked up), ``_post_summary`` spawns a worker
+  when ``needs_llm_summary()`` is true (>=2 messages and new history since the
+  last summary). ``set_llm_summary(text, covered=n)`` stamps ``_llm_summary_at =
+  covered`` -- the history length the summary was **written from**, captured on
+  the UI thread before the worker starts, *not* the length at store time (else
+  exchanges that arrived during the model call are wrongly treated as covered and
+  the bar never refreshes). The summary LLM is a separate client (usage_id
+  "summary") so its spend is not in the conversation's cost total. There is a
+  ``_summary_in_flight`` guard so one summary runs at a time.
+- ``_flatten`` snippet: strips Markdown (headings/bullets/fences/emphasis) but
+  keeps ``snake_case`` and ``__dunder__`` identifiers (a ``_`` run flanked by word
+  chars is code, not emphasis; ``__x__`` is protected from stripping). Skips a
+  filler lead-in ("Sure.", "Let me check.") to open with the first real sentence;
+  a sentence that merely *starts* with a filler opener + content is kept.
 - Tests: ``tests/unit/test_tui.py`` (``*summary*``) -- tally, render (plain +
   styled), ``render_summary_bar`` one-liner, visualizer-feeds-summary, timer
   fills the pinned bar (and not the log), bar starts hidden, zero window
-  disables, settings coercion, ``_summary_window_seconds``.
+  disables, settings coercion, ``_summary_window_seconds``, plus LLM-summary /
+  ``needs_llm_summary`` / covered-stamp / ``_flatten`` identifier+filler cases.
 
 ## Web search (``napmem.websearch``) — "both" approaches
 - How Claude Code does it (traced 2026-12-14): a **client-side** ``WebSearch`` tool

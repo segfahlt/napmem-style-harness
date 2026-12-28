@@ -1361,3 +1361,60 @@ def test_system_prompt_report_shows_override_and_builtin_note():
 
     out2 = system_prompt_report(NoOverride())
     assert "OpenHands' built-in system prompt template" in out2
+
+
+def test_chat_keyboard_interrupt_cancels_the_turn_and_keeps_the_session(
+    napmem_home: Path, monkeypatch, tmp_path: Path
+) -> None:
+    """Ctrl-C mid-turn (KeyboardInterrupt out of run()) cancels the run instead of
+    killing the session, and the conversation is asked to interrupt so its state
+    settles (a bare KeyboardInterrupt leaves the SDK state stuck RUNNING)."""
+    import builtins
+
+    _feed = iter(["first", "second", "exit"])
+
+    def typed(prompt: str = "") -> str:
+        try:
+            return next(_feed)
+        except StopIteration:
+            raise EOFError from None
+
+    monkeypatch.setattr(builtins, "input", typed)
+    monkeypatch.setattr("napmem.cli.main._build_openhands_agent", lambda resolved: object())
+    monkeypatch.setattr(
+        "napmem.cli.main.assemble_new_events",
+        lambda *a, **k: (_ for _ in ()).throw(ValueError("boom")),
+    )
+
+    calls = {"run": 0, "interrupt": 0, "sent": []}
+
+    class _Conv:
+        def __init__(self, agent=None, workspace=None, callbacks=None, **kw):
+            self.state = _FakeState("conv")
+            self.cb = list(callbacks or [])
+
+        def send_message(self, text, *a, **k):
+            calls["sent"].append(text)
+
+        def run(self):
+            calls["run"] += 1
+            if calls["run"] == 1:
+                raise KeyboardInterrupt   # the user hit Ctrl-C during the model call
+
+        def interrupt(self):
+            calls["interrupt"] += 1
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr("openhands.sdk.Conversation", _Conv)
+    res = runner.invoke(
+        cli_main.app,
+        ["chat", "--no-extract", "--new", "--model", "deepseek/deepseek-chat",
+         "--workspace", str(tmp_path / "ws")],
+    )
+    assert res.exit_code == 0, res.output
+    assert "turn cancelled" in res.output
+    # the interrupted conversation was told to interrupt, and the loop went on
+    assert calls["interrupt"] == 1
+    assert calls["sent"] == ["first", "second"]

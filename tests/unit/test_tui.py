@@ -7,13 +7,14 @@ Skipped entirely if the ``napmem[tui]`` extra (``textual``) or the
 from __future__ import annotations
 
 import asyncio
+import threading
 
 import pytest
 
 pytest.importorskip("textual")
 openhands_sdk = pytest.importorskip("openhands.sdk")
 
-from textual.widgets import Static  # noqa: E402
+from textual.widgets import Input, Static  # noqa: E402
 
 from napmem.cli.tui.app import ChatTUI  # noqa: E402
 from napmem.cli.tui.visualizer import COLORS, NapmemVisualizer  # noqa: E402
@@ -1429,6 +1430,79 @@ def test_train_off_does_not_prompt():
     asyncio.run(run())
 
 
+def test_queued_message_waits_for_the_grade_modal_then_goes_out():
+    """With /train on, a message queued during a turn must not start the next
+    turn under the grade modal; it goes out once the grade is chosen."""
+    import threading
+
+    calls: list[str] = []
+    started = threading.Event()
+    release = threading.Event()
+    grades: list[str] = []
+
+    def run_turn(line: str) -> None:
+        calls.append(line)
+        if len(calls) == 1:
+            started.set()
+            release.wait(timeout=5)
+
+    class _API:
+        def info(self):
+            from napmem.cli.tui.infobar import InfoFields
+            return InfoFields(provider="p", model="m")
+        def mode_name(self):
+            return "default"
+        def menu(self, kind, provider=None):
+            return ("t", [], "")
+        def on_menu_choice(self, value):
+            pass
+        def train_on(self):
+            return True
+        def grade(self, choice):
+            grades.append(choice)
+
+    async def run():
+        app = ChatTUI(run_turn=run_turn, should_exit=lambda line: line == "exit", api=_API())
+        async with app.run_test(size=(100, 30)) as pilot:
+            await pilot.pause()
+            prompt = app.query_one("#prompt", Input)
+            prompt.value = "first"
+            await pilot.press("enter")
+            for _ in range(200):
+                await pilot.pause(0.02)
+                if app._busy:
+                    break
+            prompt.value = "second"
+            await pilot.press("enter")
+            await pilot.pause()
+            release.set()
+            for _ in range(200):
+                await pilot.pause(0.02)
+                if not app._busy:
+                    break
+            await pilot.pause()
+            from napmem.cli.tui.menu import MenuScreen
+            assert isinstance(app.screen, MenuScreen)
+            assert app._queued_line == "second"
+            assert calls == ["first"]          # not started under the modal
+            app.screen.dismiss("good")
+            for _ in range(200):
+                await pilot.pause(0.02)
+                if len(calls) >= 2:
+                    break
+            assert calls == ["first", "second"]
+            assert grades == ["good"]
+            for _ in range(200):
+                await pilot.pause(0.02)
+                if not app._busy:
+                    break
+            prompt.value = "exit"
+            await pilot.press("enter")
+            await pilot.pause()
+
+    asyncio.run(run())
+
+
 def test_recompute_cost_prices_cache_hits_at_cached_rate():
     """The SDK prices cache hits at the full input rate (no cached-cost field),
     over-counting heavily-cached sessions. For a known model we recompute from
@@ -1577,7 +1651,7 @@ def test_summary_timer_posts_a_blurb_when_window_elapses():
     asyncio.run(run())
 
 
-def test_render_summary_bar_is_one_line_with_time_work_and_last_exchange():
+def test_render_summary_bar_shows_time_work_and_last_exchanges():
     from datetime import datetime
 
     from napmem.cli.tui.summary import SessionSummary, render_summary_bar
@@ -1588,10 +1662,93 @@ def test_render_summary_bar_is_one_line_with_time_work_and_last_exchange():
     s.observe("assistant", "done, pinned under the prompt")
     s.observe_action("terminal", "ls")
     out = render_summary_bar(s, now=datetime(2026, 1, 2, 14, 52), color=False)
-    text = str(out)
-    assert "\n" not in text
-    assert "14:52" in text and "tool call" in text
-    assert "agent ▸ done, pinned under the prompt" in text
+    text = out.plain
+    lines = text.splitlines()
+    assert "14:52" in lines[0] and "tool call" in lines[0]
+    assert "you" in text and "wire up the summary" in text
+    assert "agent" in text and "done, pinned under the prompt" in text
+
+
+def test_render_summary_bar_wraps_a_long_answer_instead_of_clipping_it():
+    """A wordy answer must read across lines, not be cut at a fixed column.
+
+    The old bar was a single line cut at 68 characters; the whole point of the
+    change is that the meaningful sentence survives (wrapped), not ellipsised
+    in the middle of the first phrase.
+    """
+    from datetime import datetime
+
+    from napmem.cli.tui.summary import SessionSummary, render_summary_bar
+
+    answer = (
+        "Wow, I see what you mean! Right now the summary is a single line that "
+        "shows only the first 68 characters, which gets truncated before the "
+        "sentence even finishes."
+    )
+    s = SessionSummary()
+    s.observe("you", "the summary gets cut off")
+    s.observe("assistant", answer)
+    out = render_summary_bar(s, now=datetime(2026, 1, 2, 14, 52), color=False, width=80)
+    text = out.plain
+    lines = text.splitlines()
+    assert len(lines) >= 3, "expected the answer to wrap onto more than one line"
+    # The filler lead-in ("Wow, I see what you mean!") is skipped, and the real
+    # sentence is present in full (whitespace-normalised across the wrap).
+    assert "Wow" not in text
+    squashed = " ".join(text.split())
+    assert "shows only the first 68 characters" in squashed
+    assert "before the sentence even finishes" in squashed
+
+
+def test_render_summary_bar_stays_bounded_for_a_very_long_answer():
+    """Whatever the answer's length, the bar's height stays capped."""
+    from datetime import datetime
+
+    from napmem.cli.tui.summary import SessionSummary, render_summary_bar
+
+    s = SessionSummary()
+    s.observe("you", "go")
+    s.observe("assistant", " ".join(["a very long sentence about nothing."] * 40))
+    out = render_summary_bar(s, now=datetime(2026, 1, 2, 14, 52), color=False, width=60,
+                             max_lines=7)
+    assert len(out.plain.splitlines()) <= 7
+
+
+def test_summary_snippet_strips_markdown_and_filler_openers():
+    from napmem.cli.tui.summary import _flatten
+
+    assert _flatten("## Heading\n- bullet one\n- bullet two") == "Heading bullet one bullet two"
+    assert _flatten("**Bold lead:** the answer is 42.") == "Bold lead: the answer is 42."
+    assert _flatten("Sure. I'll widen the bar.") == "I'll widen the bar."
+    # A terse single line is kept verbatim (no content lost).
+    assert _flatten("done.") == "done."
+    # A real sentence starting with "So" is not mistaken for a filler opener.
+    assert _flatten("So the fix is to re-order the checks.") == "So the fix is to re-order the checks."
+
+
+def test_summary_snippet_keeps_identifiers_and_dunders():
+    """Underscores inside a word are code (`snake_case`, `__init__`), not Markdown."""
+    from napmem.cli.tui.summary import _flatten
+
+    assert _flatten("Fix `sync_retry_loop()` in sync.py") == "Fix sync_retry_loop() in sync.py"
+    assert _flatten("set self.max_retries to 3") == "set self.max_retries to 3"
+    assert _flatten("the __init__ method") == "the __init__ method"
+    assert _flatten("__dict__ lookup") == "__dict__ lookup"
+    # Real *_delimiter*_ emphasis is stripped (underscore-bold is deliberately
+    # left alone -- it is indistinguishable from a dunder name; models use **).
+    assert _flatten("_italic_ and **bold** here") == "italic and bold here"
+
+
+def test_summary_snippet_skips_a_short_lead_in_and_keeps_the_answer():
+    from napmem.cli.tui.summary import _flatten
+
+    assert _flatten("Let me check. The retry loop never resets its backoff counter.") == (
+        "The retry loop never resets its backoff counter."
+    )
+    # A sentence that merely *starts* with an opener + real content is content.
+    assert _flatten("Here's what I found: the bug is in sync.py.") == (
+        "Here's what I found: the bug is in sync.py."
+    )
 
 
 def test_session_summary_snapshot_is_immutable_and_consistent():
@@ -1692,6 +1849,243 @@ def test_summary_timer_is_disabled_by_zero_window():
     asyncio.run(run())
 
 
+# -- LLM-written session summary --------------------------------------------
+
+
+def test_summarize_history_prompts_an_llm_with_recent_exchanges():
+    from napmem.cli.tui.summary import SessionSummary, summarize_history
+
+    s = SessionSummary()
+    for i in range(20):                       # more than the _HISTORY window
+        s.observe("you", f"request {i}")
+        s.observe("assistant", f"reply {i}")
+
+    seen = {}
+
+    def stub(system_prompt, transcript):
+        seen["system"] = system_prompt
+        seen["transcript"] = transcript
+        return "Summary: you are doing X; state is Y."
+
+    out = summarize_history(s, stub)
+    assert out == "you are doing X; state is Y."        # "Summary:" prefix stripped
+    # The transcript is the bounded window (not all 40 messages), labelled.
+    assert "User: request 19" in seen["transcript"]
+    assert "Agent: reply 19" in seen["transcript"]
+    assert "request 0" not in seen["transcript"]
+    # The prompt asks for a short prose summary and forbids headings/bullets.
+    assert "2-3 sentence" in seen["system"]
+    assert "no headings" in seen["system"].lower()
+
+
+def test_summarize_history_is_best_effort_on_failure():
+    from napmem.cli.tui.summary import SessionSummary, summarize_history
+
+    s = SessionSummary()
+    s.observe("you", "hi")
+    s.observe("assistant", "hello")
+
+    def boom(system_prompt, transcript):
+        raise RuntimeError("provider down")
+
+    assert summarize_history(s, boom) == ""            # never raises
+    assert summarize_history(SessionSummary(), lambda a, b: "x") == ""  # empty history
+
+
+def test_needs_llm_summary_tracks_new_history():
+    from napmem.cli.tui.summary import SessionSummary
+
+    s = SessionSummary()
+    assert not s.needs_llm_summary()                   # nothing to summarise
+    s.observe("you", "hi")
+    assert not s.needs_llm_summary()                   # one-sided: not yet
+    s.observe("assistant", "hello")
+    assert s.needs_llm_summary()
+    s.set_llm_summary("a summary")
+    assert not s.needs_llm_summary()                   # nothing new since
+    s.observe("you", "more")
+    assert s.needs_llm_summary()                       # history moved on
+
+
+def test_set_llm_summary_stamps_the_covered_history_not_the_current_length():
+    """The summary runs on a worker while history keeps growing: stamping
+    ``len(history)`` at store time would mark the exchanges that arrived during
+    the call as covered, and ``needs_llm_summary`` would never ask again."""
+    from napmem.cli.tui.summary import SessionSummary
+
+    s = SessionSummary()
+    s.observe("you", "a")
+    s.observe("assistant", "b")
+    assert s.needs_llm_summary()
+    covered = len(s.snapshot().history)                # 2, taken before the call
+    s.observe("you", "c")                              # arrives while "in flight"
+    s.observe("assistant", "d")
+    s.set_llm_summary("summary of a/b", covered=covered)
+    assert s.needs_llm_summary()                       # c/d still need covering
+    # Without an explicit count the old "everything so far" behaviour is kept.
+    s.set_llm_summary("summary of a/b/c/d")
+    assert not s.needs_llm_summary()
+
+
+def test_summary_bar_shows_the_llm_summary_when_present():
+    from datetime import datetime
+
+    from napmem.cli.tui.summary import SessionSummary, render_summary_bar
+
+    s = SessionSummary()
+    s.observe("you", "fix the flaky retry")
+    s.observe("assistant", "done")
+    s.set_llm_summary("You are hardening the retry loop in sync.py; the fix works and tests pass.")
+    out = render_summary_bar(s, now=datetime(2026, 1, 2, 14, 52), color=False, width=80)
+    text = " ".join(out.plain.split())
+    assert "You are hardening the retry loop in sync.py" in text
+    # It shows the summary, not the raw snippets, once the LLM has written one.
+    assert "you │ fix the flaky retry" not in out.plain
+
+
+def test_app_summarizes_with_llm_when_summarizer_supplied():
+    """The summary timer runs the injected summarizer off the UI thread and the
+    bar then shows its prose instead of the last-exchange snippets."""
+    from napmem.cli.tui.summary import SessionSummary, summarize_history
+
+    summary = SessionSummary()
+    summary.observe("you", "please summarise the retry work")
+    summary.observe("assistant", "done with the retry work")
+    summary.observe("you", "and the docs?")
+    summary.observe("assistant", "updated the docs too")
+    viz = NapmemVisualizer(summary=summary)
+
+    calls = {"n": 0}
+
+    def summarize(state):
+        calls["n"] += 1
+        return summarize_history(state, lambda sysp, t: "You are finishing a retry fix and docs.")
+
+    async def run():
+        app = ChatTUI(
+            run_turn=lambda line: None, should_exit=lambda line: False,
+            visualizer=viz, summary_window=0.05, summarize=summarize,
+        )
+        async with app.run_test(size=(100, 30)) as pilot:
+            await pilot.pause(0.4)
+            bar = app.query_one("#summary", Static)
+            text = " ".join(bar.render().plain.split())
+            assert "You are finishing a retry fix and docs." in text
+            assert calls["n"] == 1
+            assert not summary.needs_llm_summary()
+
+    asyncio.run(run())
+
+
+def test_app_stamps_the_summary_with_the_history_it_actually_covered():
+    """A summary written while the conversation keeps moving must record the
+    history length it was given, not the (larger) one at store time -- otherwise
+    the exchange that arrived mid-call is treated as covered forever."""
+    import threading
+
+    from napmem.cli.tui.summary import SessionSummary
+
+    summary = SessionSummary()
+    summary.observe("you", "one")
+    summary.observe("assistant", "two")
+    viz = NapmemVisualizer(summary=summary)
+
+    started = threading.Event()
+    release = threading.Event()
+
+    def slow_summarize(state):
+        started.set()
+        release.wait(timeout=5)
+        return "summary of one/two"
+
+    async def run():
+        app = ChatTUI(
+            run_turn=lambda line: None, should_exit=lambda line: False,
+            visualizer=viz, summary_window=0.05, summarize=slow_summarize,
+        )
+        async with app.run_test(size=(100, 30)) as pilot:
+            for _ in range(200):
+                await pilot.pause(0.02)
+                if started.is_set():
+                    break
+            assert started.is_set()
+            # More history lands while the summary call is in flight.
+            summary.observe("you", "three")
+            summary.observe("assistant", "four")
+            app._summary_timer.stop()            # no second summary can race us
+            release.set()
+            await pilot.pause(0.1)
+            assert summary.llm_summary == "summary of one/two"
+            # The stamp records the 2-message history it summarised, not the 4
+            # that exist now -- so the new exchange still asks for a summary.
+            assert summary._llm_summary_at == 2
+            assert summary.needs_llm_summary()
+
+    asyncio.run(run())
+
+
+def test_app_falls_back_to_snippets_when_summarizer_fails():
+    from napmem.cli.tui.summary import SessionSummary
+
+    summary = SessionSummary()
+    summary.observe("you", "hello there")
+    summary.observe("assistant", "hi back")
+    viz = NapmemVisualizer(summary=summary)
+
+    def summarize(state):
+        return ""                                      # e.g. provider error earlier
+
+    async def run():
+        app = ChatTUI(
+            run_turn=lambda line: None, should_exit=lambda line: False,
+            visualizer=viz, summary_window=0.05, summarize=summarize,
+        )
+        async with app.run_test(size=(100, 30)) as pilot:
+            await pilot.pause(0.4)
+            bar = app.query_one("#summary", Static)
+            text = " ".join(bar.render().plain.split())
+            assert "hello there" in text and "hi back" in text
+
+    asyncio.run(run())
+
+
+def test_make_summarizer_uses_current_model_and_is_best_effort(monkeypatch):
+    """The production summariser resolves the model per call (so a /profile
+    switch is picked up) and swallows any failure."""
+    from napmem.cli.tui import summary as smod
+    from napmem.cli.tui.summary import SessionSummary, make_summarizer
+
+    s = SessionSummary()
+    s.observe("you", "do the thing")
+    s.observe("assistant", "did the thing")
+
+    state = {"resolved": object(), "calls": 0}
+
+    def fake_complete(resolved):
+        def _go(sys_prompt, transcript):
+            state["calls"] += 1
+            assert resolved is state["resolved"]
+            return "Summary text."
+        return _go
+
+    monkeypatch.setattr(smod, "make_llm_complete", fake_complete)
+
+    summarize = make_summarizer(lambda: state["resolved"])
+    assert summarize(s) == "Summary text."
+    # A different resolved model -> a new llm_complete is built and used.
+    state["resolved"] = object()
+    assert summarize(s) == "Summary text."
+    assert state["calls"] == 2
+
+    # No model resolvable -> empty string, no raise.
+    assert make_summarizer(lambda: None)(s) == ""
+
+    def boom():
+        raise RuntimeError("no active model")
+
+    assert make_summarizer(boom)(s) == ""
+
+
 def test_summary_minutes_setting_default_and_parsing():
     from napmem import settings as settings_mod
 
@@ -1722,3 +2116,621 @@ def test_summary_window_seconds_helper():
     # set_interval.
     assert _summary_window_seconds({"summary_minutes": float("inf")}) == 300.0
     assert _summary_window_seconds({"summary_minutes": float("nan")}) == 300.0
+
+
+# -- right-click copies the selection ---------------------------------------
+
+def _right_click(app, pilot, x, y):
+    """Deliver a real right-click (press then release) at screen coords.
+
+    ``pilot.click`` bypasses ``App.on_event``, so its synthetic MouseUp never
+    becomes a Click widget-side; going through ``on_event`` is what a terminal
+    driver does. Button 3 is Textual's mapping for the right mouse button.
+    """
+    from textual import events as ev
+
+    async def send():
+        for cls in (ev.MouseDown, ev.MouseUp):
+            await app.on_event(cls(
+                None, float(x), float(y), 0, 0, 3, False, False, False,
+                screen_x=float(x), screen_y=float(y),
+                style=app.screen.get_style_at(x, y),
+            ))
+            await pilot.pause()
+
+    return send()
+
+
+def _select_first_transcript_line(app, pilot):
+    """Drag-select the first five characters of the first transcript line."""
+    from textual.containers import VerticalScroll
+
+    async def select():
+        line = list(app.query_one("#log", VerticalScroll).query(Static))[0]
+        await pilot.mouse_down(line, offset=(0, 0), button=1)
+        await pilot.pause()
+        await pilot.mouse_up(line, offset=(5, 0))
+        await pilot.pause()
+        return line
+
+    return select()
+
+
+def test_right_click_copies_selected_transcript_text():
+    """Right-click on a selection copies it, like Windows Terminal."""
+
+    async def run():
+        app = ChatTUI(run_turn=lambda line: None, should_exit=lambda line: line == "exit")
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            app.write_line("hello world foo bar")
+            await pilot.pause()
+            line = await _select_first_transcript_line(app, pilot)
+            assert app.screen.get_selected_text() == "hello "
+            await _right_click(app, pilot, line.region.x + 2, line.region.y)
+            assert app.clipboard == "hello "
+
+    asyncio.run(run())
+
+
+def test_right_click_without_selection_leaves_clipboard_alone():
+    async def run():
+        app = ChatTUI(run_turn=lambda line: None, should_exit=lambda line: line == "exit")
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            app.write_line("hello world foo bar")
+            await pilot.pause()
+            app.copy_to_clipboard("keep-me")
+            await _right_click(app, pilot, 4, 0)
+            assert app.clipboard == "keep-me"
+
+    asyncio.run(run())
+
+
+def test_right_click_copies_over_collapsible_cell():
+    """A transcript cell swallows left-clicks (it toggles); right-click still copies."""
+    from textual.containers import VerticalScroll
+
+    async def run():
+        app = ChatTUI(run_turn=lambda line: None, should_exit=lambda line: line == "exit")
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            cell = Collapsible("body text here", title="t", collapsed=False)
+            app.query_one("#log", VerticalScroll).mount(cell)
+            await pilot.pause()
+            body = cell.query_one(Static)
+            await pilot.mouse_down(body, offset=(0, 0), button=1)
+            await pilot.pause()
+            await pilot.mouse_up(body, offset=(2, 0))
+            await pilot.pause()
+            selected = app.screen.get_selected_text()
+            assert selected
+            title = cell.query_one("CollapsibleTitle")
+            await _right_click(app, pilot, title.region.x + 1, title.region.y)
+            assert app.clipboard == selected
+
+    asyncio.run(run())
+
+
+def test_left_click_does_not_copy():
+    async def run():
+        app = ChatTUI(run_turn=lambda line: None, should_exit=lambda line: line == "exit")
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            app.write_line("hello world foo bar")
+            await pilot.pause()
+            line = await _select_first_transcript_line(app, pilot)
+            app.copy_to_clipboard("sentinel")
+            await pilot.mouse_down(line, offset=(2, 0), button=1)
+            await pilot.pause()
+            await pilot.mouse_up(line, offset=(2, 0))
+            await pilot.pause()
+            assert app.clipboard == "sentinel"
+
+    asyncio.run(run())
+
+
+
+
+
+# -- cancelling a running turn + queueing a correction ----------------------
+
+
+def _blocking_turn(started: "threading.Event", release: "threading.Event", calls: list):
+    """A ``run_turn`` that blocks like a model call until ``release`` is set."""
+    def run_turn(line: str) -> None:
+        calls.append(line)
+        started.set()
+        release.wait(timeout=10)
+    return run_turn
+
+
+def test_ctrl_c_during_a_turn_cancels_it_and_stays_in_the_session():
+    """Ctrl-C on a running turn cancels it instead of quitting the app."""
+    import threading
+
+    started, release = threading.Event(), threading.Event()
+    calls: list[str] = []
+    asked: list[bool] = []
+
+    async def run():
+        app = ChatTUI(
+            run_turn=_blocking_turn(started, release, calls),
+            should_exit=lambda line: line == "exit",
+            cancel_turn=lambda: asked.append(True) or True,
+        )
+        async with app.run_test(size=(100, 30)) as pilot:
+            await pilot.pause()
+            prompt = app.query_one("#prompt", Input)
+            prompt.value = "helo typo"
+            await pilot.press("enter")
+            for _ in range(200):
+                await pilot.pause(0.02)
+                if app._busy:
+                    break
+            assert app._busy is True
+
+            await pilot.press("ctrl+c")
+            await pilot.pause()
+            # the session was asked to cancel, the app is still here, and the
+            # turn hasn't finished unwinding yet
+            assert asked == [True]
+            assert app.is_running
+            assert app._busy is True
+            # the app tells you what's going on rather than quitting
+            status = str(app.query_one("#status", Static).render())
+            assert "cancel" in status.lower()
+
+            release.set()
+            for _ in range(200):
+                await pilot.pause(0.02)
+                if not app._busy:
+                    break
+            assert app._busy is False
+            # the cancelled turn is noted in the transcript
+            assert any("cancelled" in str(c.render()).lower()
+                       for c in app.query_one("#log").query(Static))
+
+            prompt = app.query_one("#prompt", Input)
+            prompt.value = "exit"
+            await pilot.press("enter")
+            await pilot.pause()
+
+    asyncio.run(run())
+    assert calls == ["helo typo"]
+
+
+def test_ctrl_c_when_idle_quits_the_session():
+    async def run():
+        app = ChatTUI(run_turn=lambda line: None, should_exit=lambda line: False)
+        async with app.run_test(size=(100, 30)) as pilot:
+            await pilot.pause()
+            await pilot.press("ctrl+c")
+            await pilot.pause()
+            assert not app.is_running
+
+    asyncio.run(run())
+
+
+def test_a_message_typed_while_busy_is_queued_and_sent_next():
+    """Typing a correction during a turn queues it; it goes out when the turn ends."""
+    import threading
+
+    started, release = threading.Event(), threading.Event()
+    calls: list[str] = []
+
+    async def run():
+        app = ChatTUI(
+            run_turn=_blocking_turn(started, release, calls),
+            should_exit=lambda line: line == "exit",
+            cancel_turn=lambda: True,
+        )
+        async with app.run_test(size=(100, 30)) as pilot:
+            await pilot.pause()
+            prompt = app.query_one("#prompt", Input)
+            prompt.value = "first"
+            await pilot.press("enter")
+            for _ in range(200):
+                await pilot.pause(0.02)
+                if app._busy:
+                    break
+            assert app._busy is True
+
+            # type the correction while the model is still working
+            prompt.value = "second"
+            await pilot.press("enter")
+            await pilot.pause()
+            assert calls == ["first"]       # not sent yet — turn still running
+            assert app._queued_line == "second"
+
+            # let the first turn finish; the queued line should be sent next
+            release.set()
+            for _ in range(300):
+                await pilot.pause(0.02)
+                if len(calls) >= 2:
+                    break
+            assert calls == ["first", "second"]
+
+            # and that second turn blocks too; finish it so the app can exit
+            release.set()
+            for _ in range(200):
+                await pilot.pause(0.02)
+                if not app._busy:
+                    break
+            prompt = app.query_one("#prompt", Input)
+            prompt.value = "exit"
+            await pilot.press("enter")
+            await pilot.pause()
+
+    asyncio.run(run())
+
+
+def test_slash_cancel_during_a_turn_requests_cancel():
+    """`/cancel` (the slash command) while busy cancels rather than queueing."""
+    import threading
+
+    started, release = threading.Event(), threading.Event()
+    calls: list[str] = []
+    asked: list[bool] = []
+
+    async def run():
+        app = ChatTUI(
+            run_turn=_blocking_turn(started, release, calls),
+            should_exit=lambda line: line == "exit",
+            cancel_turn=lambda: asked.append(True) or True,
+        )
+        async with app.run_test(size=(100, 30)) as pilot:
+            await pilot.pause()
+            prompt = app.query_one("#prompt", Input)
+            prompt.value = "first"
+            await pilot.press("enter")
+            for _ in range(200):
+                await pilot.pause(0.02)
+                if app._busy:
+                    break
+            prompt.value = "/cancel"
+            await pilot.press("enter")
+            await pilot.pause()
+            assert asked == [True]
+            assert app._queued_line is None
+            release.set()
+            for _ in range(200):
+                await pilot.pause(0.02)
+                if not app._busy:
+                    break
+            prompt = app.query_one("#prompt", Input)
+            prompt.value = "exit"
+            await pilot.press("enter")
+            await pilot.pause()
+
+    asyncio.run(run())
+
+
+def test_slash_cancel_when_idle_says_nothing_is_running():
+    async def run():
+        app = ChatTUI(run_turn=lambda line: None, should_exit=lambda line: False)
+        async with app.run_test(size=(100, 30)) as pilot:
+            await pilot.pause()
+            prompt = app.query_one("#prompt", Input)
+            prompt.value = "/cancel"
+            await pilot.press("enter")
+            await pilot.pause()
+            status = str(app.query_one("#status", Static).render())
+            assert "nothing to cancel" in status.lower()
+
+    asyncio.run(run())
+
+
+def test_a_cancelled_turn_that_fails_does_not_mark_the_next_turn_cancelled():
+    """If Ctrl-C is pressed and the interrupted turn ends by *raising* (as the
+    SDK can on an interrupted call), the pending-cancel flag must be cleared on
+    the failure path too -- the next normal turn must not claim it was cancelled."""
+    import threading
+
+    release = threading.Event()
+    calls: list[str] = []
+
+    def run_turn(line: str) -> None:
+        calls.append(line)
+        release.wait(timeout=5)
+        if line == "boom":
+            raise RuntimeError("interrupted call raised")
+
+    async def run():
+        app = ChatTUI(run_turn=run_turn, should_exit=lambda line: line == "exit",
+                      cancel_turn=lambda: True)
+        async with app.run_test(size=(100, 30)) as pilot:
+            await pilot.pause()
+            prompt = app.query_one("#prompt", Input)
+            prompt.value = "boom"
+            await pilot.press("enter")
+            for _ in range(200):
+                await pilot.pause(0.02)
+                if app._busy:
+                    break
+            await pilot.press("ctrl+c")       # cancel the turn
+            await pilot.pause()
+            assert app._cancel_wanted == "turn"
+            release.set()                     # the cancelled turn now *raises*
+            for _ in range(200):
+                await pilot.pause(0.02)
+                if not app._busy:
+                    break
+            assert app._cancel_wanted is None or app._cancel_wanted is False
+            # A following normal turn must not print the cancelled notice.
+            def _cancelled_notices() -> int:
+                rendered = [str(c.render()).lower() for c in app.query_one("#log").query(Static)]
+                return sum("turn cancelled" in t for t in rendered)
+
+            before = _cancelled_notices()
+            prompt.value = "normal"
+            await pilot.press("enter")
+            for _ in range(200):
+                await pilot.pause(0.02)
+                if not app._busy:
+                    break
+            await pilot.pause()
+            assert _cancelled_notices() == before   # the normal turn adds none
+            assert calls == ["boom", "normal"]
+            prompt.value = "exit"
+            await pilot.press("enter")
+            await pilot.pause()
+
+    asyncio.run(run())
+
+
+def test_a_slash_command_typed_while_busy_says_it_was_not_run():
+    """A `/` command can't be queued (it acts on the session); the status line
+    must say it was dropped instead of clearing the prompt in silence."""
+    import threading
+
+    release = threading.Event()
+
+    def run_turn(line: str) -> None:
+        release.wait(timeout=5)
+
+    async def run():
+        app = ChatTUI(run_turn=run_turn, should_exit=lambda line: line == "exit",
+                      cancel_turn=lambda: True)
+        async with app.run_test(size=(100, 30)) as pilot:
+            await pilot.pause()
+            prompt = app.query_one("#prompt", Input)
+            prompt.value = "first"
+            await pilot.press("enter")
+            for _ in range(200):
+                await pilot.pause(0.02)
+                if app._busy:
+                    break
+            prompt.value = "/help"
+            await pilot.press("enter")
+            await pilot.pause()
+            assert app._queued_line is None
+            status = str(app.query_one("#status", Static).render()).lower()
+            assert "/help" in status and "not run" in status
+            release.set()
+            for _ in range(200):
+                await pilot.pause(0.02)
+                if not app._busy:
+                    break
+            prompt.value = "exit"
+            await pilot.press("enter")
+            await pilot.pause()
+
+    asyncio.run(run())
+
+
+def _tui_shell_session(workdir, *, shell_proc=None):
+    """A minimal ``_Session`` for exercising ``!cmd`` without the SDK stack."""
+    from napmem.cli.tui.session import _Session
+
+    class _App:
+        def __init__(self):
+            self.lines = []
+
+        def write_line(self, text):
+            self.lines.append(text)
+
+    class _Conv:
+        def send_message(self, *a, **k):
+            raise AssertionError("a shell command must not reach the agent")
+
+        def run(self):
+            raise AssertionError("a shell command must not reach the agent")
+
+    s = _Session(conversation=_Conv(), home=workdir, workdir=workdir, profiles_mod=None,
+                 mcp_mod=None, list_known_workspaces=lambda: [], mark_session_archived=lambda *a, **k: None)
+    s.app = _App()
+    s.shell_proc = shell_proc
+    return s
+
+
+def test_tui_bang_command_runs_in_workspace_and_shows_output(tmp_path):
+    """`!cmd` in the TUI runs the command in the session workspace, reports its
+    output and exit status in the transcript, and never reaches the agent."""
+    from napmem.cli.tui.session import _handle_line
+
+    s = _tui_shell_session(tmp_path)
+    _handle_line(s, "!echo hello-from-tui")
+    assert any("$ echo hello-from-tui" in line for line in s.app.lines)
+    assert any("hello-from-tui" in line for line in s.app.lines)
+    assert not any("line-mode only" in line for line in s.app.lines)
+
+    s2 = _tui_shell_session(tmp_path)
+    _handle_line(s2, "!sh -c 'exit 3'")
+    assert any("exit status 3" in line for line in s2.app.lines)
+
+    s3 = _tui_shell_session(tmp_path)
+    _handle_line(s3, "!pwd")
+    assert any(str(tmp_path) in line for line in s3.app.lines)
+
+
+def test_tui_bang_empty_command_says_so(tmp_path):
+    from napmem.cli.tui.session import _handle_line
+
+    s = _tui_shell_session(tmp_path)
+    _handle_line(s, "!")
+    assert any("(empty command)" in line for line in s.app.lines)
+    assert not any(line.startswith("$ ") for line in s.app.lines)
+
+
+def test_tui_bang_command_output_is_truncated_with_a_note(tmp_path):
+    from napmem.cli.tui.session import _handle_line, _SHELL_OUTPUT_LINE_LIMIT
+
+    s = _tui_shell_session(tmp_path)
+    _handle_line(s, f"!seq 1 {_SHELL_OUTPUT_LINE_LIMIT + 100}")
+    assert any("output truncated" in line for line in s.app.lines)
+
+
+def test_tui_ctrl_c_kills_a_running_shell_command(tmp_path, monkeypatch):
+    """Ctrl-C during `!cmd` kills the child via the session's cancel hook, and
+    the transcript notes the cancel rather than a conversation turn cancel."""
+    import threading
+
+    import napmem.cli.tui.session as tui_session
+
+    started, release = threading.Event(), threading.Event()
+    killed: list[int] = []
+
+    class _FakeProc:
+        returncode = None
+
+        def __init__(self):
+            self.pid = 4242
+
+        def wait(self, timeout=None):
+            started.set()
+            release.wait(timeout=10)
+            self.returncode = -15
+            return -15
+
+        def poll(self):
+            return self.returncode
+
+        def terminate(self):
+            killed.append(self.pid)
+            release.set()
+
+        def kill(self):
+            self.terminate()
+
+    proc = _FakeProc()
+    monkeypatch.setattr(tui_session.subprocess, "Popen", lambda *a, **k: proc)
+
+    s = _tui_shell_session(tmp_path)
+    out: list[str] = []
+
+    class _App:
+        def write_line(self, text):
+            out.append(text)
+
+    s.app = _App()
+    t = threading.Thread(target=tui_session._run_shell_command, args=(s, "sleep 60"), daemon=True)
+    t.start()
+    assert started.wait(timeout=5)
+    assert tui_session._kill_shell(s) is True
+    t.join(timeout=5)
+    assert not t.is_alive()
+    assert killed == [4242]
+    assert any("(!) cancelled" in line for line in out)
+    assert s.shell_proc is None
+
+
+def test_tui_bang_command_end_to_end_in_chat_tui(tmp_path):
+    """Submitting `!echo ...` to the real ChatTUI routes it through a turn worker
+    and lands the command's output in the transcript."""
+    from napmem.cli.tui.session import _handle_line
+
+    s = _tui_shell_session(tmp_path)
+
+    async def run():
+        app = ChatTUI(
+            run_turn=lambda line: _handle_line(s, line),
+            should_exit=lambda line: line.strip() in {"exit", "quit"},
+        )
+        s.app = app
+        async with app.run_test(size=(100, 30)) as pilot:
+            await pilot.pause()
+            prompt = app.query_one("#prompt", Input)
+            prompt.value = "!echo tui-e2e-ok"
+            await pilot.press("enter")
+            for _ in range(300):
+                await pilot.pause(0.02)
+                if not app._busy:
+                    break
+            assert app._busy is False
+            rendered = [str(c.render()) for c in app.query_one("#log").query(Static)]
+            assert any("tui-e2e-ok" in text for text in rendered)
+            assert any("$ echo tui-e2e-ok" in text for text in rendered)
+            prompt = app.query_one("#prompt", Input)
+            prompt.value = "exit"
+            await pilot.press("enter")
+            await pilot.pause()
+
+    asyncio.run(run())
+
+
+def test_tui_kill_shell_unblocks_a_real_pipeline(tmp_path):
+    """A real `!sh -c 'sleep ... | cat'` still unblocks promptly on cancel: the
+    child runs in its own process group and the whole group is signalled."""
+    import sys
+    import time
+
+    import napmem.cli.tui.session as tui_session
+
+    if sys.platform == "win32":
+        pytest.skip("process groups are POSIX-only")
+
+    s = _tui_shell_session(tmp_path)
+    s.app.write_line = lambda text: None
+    t = threading.Thread(
+        target=tui_session._run_shell_command, args=(s, "sleep 60 | cat"), daemon=True
+    )
+    t.start()
+    for _ in range(200):
+        time.sleep(0.02)
+        if s.shell_proc is not None:
+            break
+    assert s.shell_proc is not None
+    assert tui_session._kill_shell(s) is True
+    t.join(timeout=10)
+    assert not t.is_alive()
+
+
+def test_shell_cancel_does_not_claim_the_conversation_paused():
+    """A Ctrl-C that kills a `!cmd` child returns "shell"; the app must not print
+    the conversation-paused notice for it."""
+    import threading
+
+    started, release = threading.Event(), threading.Event()
+    calls: list[str] = []
+
+    async def run():
+        app = ChatTUI(
+            run_turn=_blocking_turn(started, release, calls),
+            should_exit=lambda line: line == "exit",
+            cancel_turn=lambda: "shell",
+        )
+        async with app.run_test(size=(100, 30)) as pilot:
+            await pilot.pause()
+            prompt = app.query_one("#prompt", Input)
+            prompt.value = "!sleep 60"
+            await pilot.press("enter")
+            for _ in range(200):
+                await pilot.pause(0.02)
+                if app._busy:
+                    break
+            await pilot.press("ctrl+c")
+            await pilot.pause()
+            release.set()
+            for _ in range(200):
+                await pilot.pause(0.02)
+                if not app._busy:
+                    break
+            rendered = [str(c.render()) for c in app.query_one("#log").query(Static)]
+            assert not any("conversation is paused" in text.lower() for text in rendered)
+            prompt = app.query_one("#prompt", Input)
+            prompt.value = "exit"
+            await pilot.press("enter")
+            await pilot.pause()
+
+    asyncio.run(run())

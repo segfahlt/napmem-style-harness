@@ -137,7 +137,7 @@ class ChatTUI(CollapsibleNavigationMixin, App):
     #log { height: 1fr; padding: 0 1; }
     .recap { background: $boost; border-left: thick $accent; padding: 0 1; margin: 0 0 1 0; }
     .summary { color: $text-muted; padding: 0 1; margin: 0 0 1 0; }
-    #summary { height: 1; padding: 0 0; color: $text-muted; }
+    #summary { height: auto; max-height: 7; padding: 0 0; color: $text-muted; }
     #summary.-hidden { display: none; }
     #activity {
         height: 40%;
@@ -172,7 +172,7 @@ class ChatTUI(CollapsibleNavigationMixin, App):
         ("ctrl+a", "toggle_activity", "Activity log"),
         ("ctrl+p", "command_palette", "Commands"),
         ("ctrl+t", "tune_model", "Tune model"),
-        ("ctrl+c", "quit_session", "Quit"),
+        ("ctrl+c", "cancel_or_quit", "Cancel turn / quit"),
     ]
 
     def __init__(
@@ -188,9 +188,12 @@ class ChatTUI(CollapsibleNavigationMixin, App):
         api: Any | None = None,
         recap: Any | None = None,
         summary_window: float = 300.0,
+        summarize: Any | None = None,
+        cancel_turn: Callable[[], Any] | None = None,
     ) -> None:
         super().__init__()
         self._run_turn = run_turn
+        self._cancel_turn = cancel_turn
         self._should_exit = should_exit
         self._banner = banner
         self._on_quit = on_quit
@@ -205,9 +208,22 @@ class ChatTUI(CollapsibleNavigationMixin, App):
         self._summary_window = summary_window
         self._summary_timer = None
         self._summary_state = None
+        # Optional ``summarize(summary_snapshot) -> str``: asks an LLM (usually
+        # the active chat model) for a 2-3 sentence session summary. Runs off the
+        # UI thread when the timer fires; without it the bar just quotes the last
+        # couple of exchanges.
+        self._summarize = summarize
+        self._summary_in_flight = False
         self._busy = False
+        # A message typed while a turn is in flight: held here and sent as soon
+        # as the turn unwinds, so you can correct yourself (or move on) without
+        # waiting the model out. ``_cancel_wanted`` remembers that the in-flight
+        # turn was cancelled, so its finish reads as "cancelled" not "thinking".
+        self._queued_line: str | None = None
+        self._cancel_wanted = False
         self._ui_thread_id: int | None = None
         self._suppress_suggest: str | None = None
+        self._right_click_selection: str | None = None
 
     def compose(self) -> ComposeResult:
         yield VerticalScroll(id="log")
@@ -250,20 +266,66 @@ class ChatTUI(CollapsibleNavigationMixin, App):
         self.query_one("#prompt", Input).focus()
 
     def _post_summary(self) -> None:
-        """Refresh the pinned "what we're doing" bar under the input box."""
+        """Refresh the pinned "what we're doing" bar under the input box.
+
+        If a summariser was supplied and the conversation has moved on since the
+        last LLM summary, kick one off on a worker thread (so the UI never
+        blocks on the model call) and refresh again when it lands.
+        """
+        if self._summary_state is None:
+            return
+        self._refresh_summary_bar()
+        if (
+            self._summarize is not None
+            and not self._summary_in_flight
+            and getattr(self._summary_state, "needs_llm_summary", lambda: False)()
+        ):
+            self._spawn_summary()
+
+    def _spawn_summary(self) -> None:
+        """Run the (blocking) LLM summary off the UI thread."""
+        self._summary_in_flight = True
+        # Snapshot now, on the UI thread: the history length this summary is
+        # written from (exchanges that arrive while the model call is in flight
+        # must not be marked as covered -- see SessionSummary.set_llm_summary).
+        covered = len(self._summary_state.snapshot().history)
+
+        def _work() -> None:
+            try:
+                text = self._summarize(self._summary_state)
+                if text:
+                    self._summary_state.set_llm_summary(text, covered=covered)
+            except Exception:  # noqa: BLE001 - a summary is a nicety, never fatal
+                pass
+            finally:
+                self._summary_in_flight = False
+                try:
+                    self.call_from_thread(self._refresh_summary_bar)
+                except Exception:  # noqa: BLE001 - app shutting down
+                    pass
+
+        self.run_worker(_work, thread=True, name="session-summary")
+
+    def _refresh_summary_bar(self) -> None:
+        """Re-render the summary bar from the current summary state."""
         if self._summary_state is None:
             return
         from napmem.cli.tui.summary import render_summary_bar
 
         try:
-            rendered = render_summary_bar(
-                self._summary_state, color=getattr(self._visualizer, "_color", True)
-            )
-        except Exception:  # noqa: BLE001 - a summary is a nicety, never fatal
-            return
-        try:
             bar = self.query_one("#summary", Static)
         except Exception:  # noqa: BLE001
+            return
+        # Wrap to the bar's own width so a long answer reads across a couple of
+        # lines instead of being clipped mid-word by a fixed column.
+        width = max(40, bar.size.width or self.size.width)
+        try:
+            rendered = render_summary_bar(
+                self._summary_state,
+                color=getattr(self._visualizer, "_color", True),
+                width=width,
+            )
+        except Exception:  # noqa: BLE001 - a summary is a nicety, never fatal
             return
         if rendered is None:
             bar.set_class(True, "-hidden")
@@ -553,6 +615,32 @@ class ChatTUI(CollapsibleNavigationMixin, App):
         suggest.remove_class("-visible")
         prompt.focus()
 
+    def on_mouse_down(self, event: events.MouseDown) -> None:
+        """Right-button press: snapshot the selection while it still exists.
+
+        Windows Terminal copies the selected text on right-click. Textual's
+        mouse parser numbers the right button 3, and Textual clears a selection
+        on the *mouse-up* that ends a click -- before that click's own event is
+        posted. So the text has to be read here, at the press.
+        """
+        if event.button == 3:
+            self._right_click_selection = self.screen.get_selected_text()
+
+    def on_mouse_up(self, event: events.MouseUp) -> None:
+        """Right-button release: copy the selection snapshotted on press.
+
+        Handled on the mouse events rather than ``Click`` because a transcript
+        cell (the ``Collapsible`` title) swallows clicks via ``stop()``, while
+        the verbose mouse-down/up events still bubble to the App -- so
+        right-click copies over the whole transcript, not just plain text.
+        """
+        if event.button != 3:
+            return
+        text = self._right_click_selection
+        self._right_click_selection = None
+        if text:
+            self.copy_to_clipboard(text)
+
     def on_key(self, event: events.Key) -> None:
         # Drive the inline command menu from the prompt's own key presses so the
         # input keeps focus. Up/Down highlight, Tab/Enter accept, Esc hides.
@@ -583,12 +671,34 @@ class ChatTUI(CollapsibleNavigationMixin, App):
         prompt = self.query_one("#prompt", Input)
         prompt.value = ""
         if self._busy:
-            self._set_status("busy — wait for the current turn to finish")
+            # A turn is in flight. `/cancel` stops it; any other message is
+            # queued and sent the moment the turn unwinds (so a correction
+            # reaches the model instead of waiting for the answer you already
+            # know is wrong). A *command* (other than /cancel) can't be queued
+            # -- it acts on the session, not the conversation -- so say plainly
+            # that it was dropped rather than clearing the prompt in silence.
+            stripped = line.strip()
+            if stripped == "/cancel":
+                self.action_cancel_or_quit()
+                return
+            if stripped and not stripped.startswith("/"):
+                self._queued_line = line
+                self._set_status("queued — sent when this turn finishes (Ctrl-C cancels it)")
+            elif stripped.startswith("/"):
+                self._set_status(
+                    f"busy — '{stripped.split(' ', 1)[0]}' was not run; "
+                    "wait for the turn to finish, or Ctrl-C to cancel it"
+                )
+            else:
+                self._set_status("busy — wait for the current turn to finish, or Ctrl-C to cancel")
             return
         if self._should_exit(line):
             self.exit()
             return
         if not line.strip():
+            return
+        if line.strip() == "/cancel":
+            self._set_status("nothing to cancel")
             return
         if line.strip() == "/label" and self._api is not None and hasattr(self._api, "label_items"):
             # Opens a modal (UI thread) -- don't route to the turn worker.
@@ -622,18 +732,89 @@ class ChatTUI(CollapsibleNavigationMixin, App):
 
     def _fail_turn(self, detail: str) -> None:
         self._busy = False
+        self._note_cancel()
         self.write_line(f"✗ {detail}")
         self._set_status(detail)
+        self._drain_queue()
+
+    def _note_cancel(self) -> None:
+        """Consume a pending cancel request: say so, and clear the flag.
+
+        Both turn-exit paths run this. A cancelled turn can end by *raising*
+        (the SDK raises on an interrupted call) as well as by returning, so the
+        flag must be cleared on the failure path too -- otherwise the next,
+        perfectly normal, turn would claim it was cancelled.
+        """
+        if not self._cancel_wanted:
+            return
+        if self._cancel_wanted == "turn":
+            # A killed `!command` is reported by the shell runner itself (and
+            # the conversation wasn't touched); an interrupted conversation
+            # turn is noted here.
+            self.write_line("✗ turn cancelled — the conversation is paused; your next message continues from here")
+        self._cancel_wanted = False
 
     def _finish_turn(self) -> None:
         self._busy = False
+        self._note_cancel()
         self._set_status("")
         if self._activity_visible:
             self._poll_activity()
         # /train on: after each turn, ask for a grade (a modal over the prompt --
         # "blocking" in that you must grade or skip before your next message).
+        # Ask *before* draining the queue: a queued message must not start a new
+        # turn while the grade modal for the previous answer is still up.
         if self._api is not None and getattr(self._api, "train_on", lambda: False)():
             self._open_grade_menu()
+        else:
+            self._drain_queue()
+
+    def _drain_queue(self) -> None:
+        """Send a message the user typed while the last turn was still running."""
+        line = self._queued_line
+        if not line:
+            return
+        self._queued_line = None
+        self._set_status("thinking…")
+        self._busy = True
+        self._spawn_turn(line)
+
+    def action_cancel_or_quit(self) -> None:
+        """Ctrl-C: stop the running turn if there is one, else quit the session.
+
+        A turn is a blocking model call; quitting the app over a typo (the
+        reason this exists) loses the whole session. So while busy this cancels
+        the turn and leaves you at the prompt, ready to send the correction.
+        """
+        if self._busy:
+            self.request_cancel()
+            return
+        self.action_quit_session()
+
+    def request_cancel(self) -> None:
+        """Ask the session to stop the in-flight turn (and say so in the UI)."""
+        if not self._busy:
+            return
+        if self._cancel_turn is None:
+            self._set_status("this session can't cancel a running turn")
+            return
+        try:
+            asked = self._cancel_turn()
+        except Exception:  # noqa: BLE001 - a cancel is best-effort
+            asked = False
+        if asked:
+            # ``cancel_turn`` returns False when nothing could be cancelled,
+            # "shell" when a `!command` child was killed (the shell runner
+            # reports that itself; the conversation wasn't touched), or True
+            # when a conversation turn was interrupted (the transcript gets
+            # "turn cancelled" when the worker unwinds).
+            if asked == "shell":
+                self._cancel_wanted = "shell"
+            else:
+                self._cancel_wanted = "turn"
+            self._set_status("cancelling…")
+        else:
+            self._set_status("nothing to cancel")
 
     def _open_grade_menu(self) -> None:
         from napmem.cli.tui.menu import MenuItem, MenuScreen
@@ -645,9 +826,17 @@ class ChatTUI(CollapsibleNavigationMixin, App):
             MenuItem("4", value="4"), MenuItem("5", value="5"),
             MenuItem("skip", value="skip"),
         ]
+
+        def _graded(value: Optional[str]) -> None:
+            if value and value != "skip":
+                self._api.grade(value)
+            # The modal is up for as long as the user takes to grade; a message
+            # queued during the last turn goes out now, not under the modal.
+            self._drain_queue()
+
         self.push_screen(
             MenuScreen("Grade the last answer", items, hint="training-capture is on (/train off to stop)"),
-            lambda value: self._api.grade(value) if value and value != "skip" else None,
+            _graded,
         )
 
     def _set_status(self, text: str) -> None:

@@ -84,6 +84,21 @@ inside WSL, set the key in WSL (e.g. `~/.bashrc`); setting it in PowerShell won'
 a WSL shell unless you forward it via `WSLENV`. If a key is missing, `napmem` prints these
 exact instructions instead of failing opaquely.
 
+**OpenAI-compatible providers** (SubQ, Abliteration) are routed through litellm's
+`openai/` client with their own base URL, so you address them with napmem's canonical
+name (`subq/subq-savant-1.4`, `abliteration/abliterated-model-large-flash-v2`) and key
+(`SUBQ_API_KEY`, `ABLITERATION_API_KEY`). For example, to use abliteration.ai:
+
+```bash
+export ABLITERATION_API_KEY=...                     # from ~/.agent.vars or your shell
+uv run napmem profile save abliteration \
+  --model abliteration/abliterated-model-large-flash-v2
+uv run napmem profile use abliteration
+```
+
+Or pick **Abliteration** in `/model` / first-run setup and it lists the models the
+endpoint serves.
+
 ### The short daily command: `nsh`
 
 `nsh` is `napmem chat` with the full-screen TUI on by default, so day-to-day use is one
@@ -95,9 +110,11 @@ nsh
 ```
 
 **The TUI does not take the feedback commands** (`/good`, `/bad`, `/rate`, `/correct`,
-`/accept`, `/reject`, `/edit`, `/signals`), `/model` or `!command`: those work only in
+`/accept`, `/reject`, `/edit`, `/signals`) or `/model`: those work only in
 line mode (`napmem chat --no-tui`, `nsh --no-tui`, or `/settings tui off`; plain
-`napmem chat` is line mode unless you saved `/settings tui on`). The TUI switches
+`napmem chat` is line mode unless you saved `/settings tui on`). `!command` shell commands
+work in both interfaces (in the TUI the output is captured and shown in the transcript;
+Ctrl-C kills a long-running command). The TUI switches
 models through the provider/model chips under the prompt. Full comparison: `setup.md`,
 "TUI or line mode?".
 
@@ -112,11 +129,15 @@ from inside a session (they apply to the *next* start):
 /settings workspace ~/proj
 ```
 
-**A pinned "what we're doing" bar.** In the TUI, a short dim line sits just
+**A pinned "what we're doing" bar.** In the TUI, a short dim block sits just
 under the input box (above the info bar) -- a timestamp, the work done so far
-(tool calls, files touched) and the last exchange -- refreshed every few
-minutes and kept visible however far the transcript has scrolled, so a long
-session stays legible at a glance. Tune the interval (minutes; `0` turns it off):
+(tool calls, files touched), and a 2-3 sentence *summary of what the session is
+about*, written by the active model from the last ~15 exchanges (falling back to
+quoting the last couple of exchanges before the first summary lands or if the
+model call fails). It wraps to the bar's width and is capped in height, and is
+refreshed every few minutes and kept visible however far the transcript has
+scrolled, so a long session stays legible at a glance. Tune the interval
+(minutes; `0` turns it off):
 
 ```text
 /settings summary_minutes 5   # default: every 5 minutes
@@ -210,6 +231,22 @@ In-session commands let you inspect things without leaving the session:
 - `/label-web` -- open the local labelling page (`docs/labelling.md`); the TUI also
   has `/label`, a review screen
 - `/help` -- full list
+
+**Stop a turn you regret starting.** A turn is one blocking model call, so a typo used
+to mean waiting it out (or quitting the session). Now in the TUI (`nsh`) **Ctrl-C while
+the model is running cancels that turn** instead of quitting -- you stay at the prompt,
+and the conversation is left *paused* so your next message continues from there. Typing
+a message while a turn is running **queues it**: it is sent the moment the turn finishes
+(or straight after a cancel), so a correction reaches the model without waiting for the
+answer you already know is wrong. `/cancel` does the same as Ctrl-C while a turn runs.
+Ctrl-C at an idle prompt still quits. In line mode Ctrl-C during a turn cancels it the
+same way.
+
+Cancellation is cooperative: the model is asked to stop and the run stops at the next
+step boundary, so it can still take up to the rest of the current model call (a
+synchronous, non-streaming call is one HTTP request with no in-process interruption
+point). What it guarantees is that the run stops instead of continuing through its
+remaining steps, and the conversation is resumable.
 
 In line mode, typing `/` in an interactive terminal opens a menu of these commands (arguments
 such as profile names complete too). It needs `prompt-toolkit` (installed with the

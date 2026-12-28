@@ -73,6 +73,15 @@ PROVIDERS: tuple[Provider, ...] = (
              api_prefix="openai", base_url="https://api.subq.ai/v1",
              skip_words=("snap",),   # Snap is a decisions model, not chat completions
              fallback_models=("subq-savant-1.4", "subq-savant-latest")),
+    # abliteration.ai (abliterated models): OpenAI-compatible chat completions
+    # at https://api.abliteration.ai/v1/chat/completions, so route it through
+    # litellm's `openai/` client with this base URL, keeping "abliteration" as
+    # the napmem provider identity.
+    Provider("abliteration", "Abliteration", "ABLITERATION_API_KEY",
+             "https://api.abliteration.ai/v1/models",
+             api_prefix="openai", base_url="https://api.abliteration.ai/v1",
+             fallback_models=("abliterated-model-large-flash-v2",
+                              "abliterated-model-large-v2", "abliterated-model")),
     Provider("ollama", "Ollama (local, no key)", None, None),
 )
 _BY_NAME = {p.name: p for p in PROVIDERS}

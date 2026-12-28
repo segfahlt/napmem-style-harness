@@ -23,7 +23,7 @@ The sidecar stores only *preferences* (no keys), is written atomically at
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Optional
 
@@ -177,6 +177,84 @@ KNOWN_MODELS: dict[str, ModelKnowledge] = {
         output_cost_per_token=5.0e-7,
     ),
 }
+
+
+# abliteration.ai's published per-token prices ($1/M input, $0.10/M cached
+# input, $2/M output). The endpoint's /v1/models quotes one price list, so all
+# its models share these; pass different numbers to _abliteration_knowledge if
+# the endpoint ever starts pricing them separately.
+_ABLIT_IN = 1.0e-6
+_ABLIT_CACHED_IN = 1.0e-7
+_ABLIT_OUT = 2.0e-6
+
+
+def _abliteration_params() -> list[ParamSpec]:
+    """The tunable knobs abliteration accepts, derived from ``CATALOG``.
+
+    Built from the shared catalog (so the labels/help/minima can't drift out of
+    sync with every other model) with the two deliberate provider differences:
+    its reasoning-effort has no ``xhigh``, and it takes ``max_tokens`` (not
+    ``max_completion_tokens``). ``seed`` is accepted, so its ``needle`` is None
+    (always offered) rather than gated on litellm's ``seed`` support.
+    """
+    overrides = {
+        "max_output_tokens": {"needle": "max_tokens"},
+        "reasoning_effort": {"needle": None, "choices": ("none", "low", "medium", "high")},
+        "seed": {"needle": None},
+    }
+    out: list[ParamSpec] = []
+    for key in ("temperature", "top_p", "top_k", "max_output_tokens",
+                "reasoning_effort", "seed"):
+        spec = _BY_KEY[key]
+        changes = overrides.get(key)
+        out.append(replace(spec, **changes) if changes else spec)
+    return out
+
+
+def _abliteration_knowledge(
+    context: int,
+    max_output: int,
+    *,
+    input_cost: float = _ABLIT_IN,
+    cached_input_cost: float = _ABLIT_CACHED_IN,
+    output_cost: float = _ABLIT_OUT,
+) -> ModelKnowledge:
+    """Curated spec for abliteration.ai's OpenAI-compatible models.
+
+    They are not in litellm's model table (so cost lookup would log "isn't
+    mapped yet"), but the endpoint's ``/v1/models`` advertises the context,
+    sampling params and pricing: temperature 0-2, top_p, top_k, penalties,
+    seed, tools, json_mode, structured output, reasoning and web_search.
+    """
+    return ModelKnowledge(
+        parameters=_abliteration_params(),
+        capabilities={
+            "reasoning": True,
+            "function_calling": True,
+            "max_input_tokens": context,
+            "max_output_tokens": max_output,
+        },
+        llm_defaults={
+            "max_input_tokens": context,
+            "input_cost_per_token": input_cost,
+            "output_cost_per_token": output_cost,
+        },
+        input_cost_per_token=input_cost,
+        cached_input_cost_per_token=cached_input_cost,
+        output_cost_per_token=output_cost,
+    )
+
+
+KNOWN_MODELS.update({
+    # abliteration.ai (https://api.abliteration.ai/v1): OpenAI-compatible.
+    # Contexts/output caps are from the endpoint's /v1/models.
+    "abliteration/abliterated-model-large-flash-v2": _abliteration_knowledge(1_048_576, 393_216),
+    "abliteration/abliterated-model-large-flash": _abliteration_knowledge(1_048_576, 262_144),
+    "abliteration/abliterated-model-large-v2": _abliteration_knowledge(1_000_000, 999_990),
+    "abliteration/abliterated-model-large": _abliteration_knowledge(1_000_000, 999_990),
+    "abliteration/abliterated-model": _abliteration_knowledge(262_144, 262_134),
+    "abliteration/arlen-1": _abliteration_knowledge(1_048_576, 1_048_576),
+})
 
 
 # -- discovery ---------------------------------------------------------------

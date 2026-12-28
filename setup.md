@@ -50,9 +50,10 @@ home (see "Where things live" below). The OpenHands SDK may print a banner box; 
 
 ### 4. Your API key
 
-napmem supports DeepSeek, OpenAI, Anthropic, OpenRouter, Groq, Mistral, SubQ, and local
-Ollama (no key). The key is read from `<PROVIDER>_API_KEY` (e.g. `DEEPSEEK_API_KEY`,
-`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`), or from a profile you save during first-run setup.
+napmem supports DeepSeek, OpenAI, Anthropic, OpenRouter, Groq, Mistral, SubQ,
+Abliteration, and local Ollama (no key). The key is read from `<PROVIDER>_API_KEY`
+(e.g. `DEEPSEEK_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`,
+`ABLITERATION_API_KEY`), or from a profile you save during first-run setup.
 
 **You can skip this step**: the first `chat` asks for a key and offers to save it. To set
 it in the environment instead:
@@ -112,7 +113,7 @@ lock.
 | Chat, `/profile`, `/mode`, `/settings`, `/archive`, ... | yes | yes |
 | Switch model | the provider/model chips under the prompt (providers whose key is already set) | `/model` (can also ask for a new key) |
 | Feedback: `/good /bad /rate /correct /accept /reject /edit /signals` | **no** (line mode only) | yes |
-| `!command` (run a shell command) | no | yes (`cmd.exe` on Windows) |
+| `!command` (run a shell command) | yes (output shown in the transcript; Ctrl-C kills it) | yes (`cmd.exe` on Windows) |
 | Label review screen `/label` | yes | no (use `/label-web`) |
 | Grade-after-each-answer `/train on` | yes | yes |
 

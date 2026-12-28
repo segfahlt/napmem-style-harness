@@ -12,9 +12,10 @@ file's path so you can ``tail -f`` it in another terminal.
 
 Scope (v1): conversation turns plus the **read-only** slash commands
 (``/help``, ``/profiles``, ``/mcp``, ``/workspaces``, ``/archive``, ``/rename``,
-``/profile <name>``, ``/activity``). Interactive sub-flows that need a second
-prompt (``/model`` provider picker, ``/correct`` multi-line entry) and host
-``!cmd`` are line-mode features; here they print a short "use line mode" note.
+``/profile <name>``, ``/activity``) and host ``!cmd`` shell commands (run in the
+session workspace, output shown in the transcript). Interactive sub-flows that
+need a second prompt (``/model`` provider picker, ``/correct`` multi-line entry)
+are line-mode features; here they print a short "use line mode" note.
 This keeps the TUI's input model simple while preserving the important daily
 behaviour (chat + capture + read-only introspection).
 
@@ -26,7 +27,11 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
+import signal
+import subprocess
 import sys
+import threading
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterator, Optional
 
@@ -88,12 +93,17 @@ _HELP_TUI = (
     "  /archive         park this session (auto-resume skips it)\n"
     "  /rename <title>  set your terminal tab/window title\n"
     "  /settings        view/change saved defaults (tui, resume, workspace)\n"
-    "  exit / quit / Ctrl-C   end the session\n"
+    "  !<command>       run a shell command here in the workspace (output is shown\n"
+    "                   below; Ctrl-C cancels a long-running command)\n"
+    "  exit / quit / Ctrl-C   end the session (Ctrl-C cancels a running turn first)\n"
+    "  Ctrl-C           cancel the turn the model is running now (press again to quit)\n"
+    "  /cancel          same as Ctrl-C while a turn is running\n"
+    "  typing while a turn runs queues the message -- sent as soon as it finishes\n"
     "  Ctrl-A           show/hide the activity panel (tool calls, output, reasoning)\n"
     "  Ctrl-O           expand/collapse all\n"
-    "  (every few minutes a short summary of the session is posted into the transcript;\n"
-    "   tune with /settings summary_minutes <n>, 0 turns it off)\n"
-    "  (feedback /model /correct / !cmd are line-mode only: run without --tui)"
+    "  (a pinned bar under the prompt shows a short summary of the session, refreshed\n"
+    "   every few minutes; tune with /settings summary_minutes <n>, 0 turns it off)\n"
+    "  (feedback /model /correct are line-mode only: run without --tui)"
 )
 
 
@@ -129,6 +139,9 @@ class _Session:
         # only asks it to apply a mode and to report the current one.
         self.apply_mode = apply_mode
         self.current_mode = current_mode or (lambda: "default")
+        # The child process of a `!command` in flight (if any), so Ctrl-C /
+        # /cancel can kill it without touching the conversation.
+        self.shell_proc: Optional[subprocess.Popen] = None
         # /train on|off capture prompt (per-session): when on, the app asks for a
         # grade after each turn. Kept here so both /train and the post-turn prompt
         # read the same flag.
@@ -383,6 +396,125 @@ def run_menu_choice(session: _Session, value: str) -> None:
         _save_and_switch_model(session, provider_name, f"{provider_name}/{model_id}")
 
 
+_SHELL_OUTPUT_LINE_LIMIT = 500
+_SHELL_OUTPUT_CHAR_LIMIT = 20000
+
+
+def _shell_kwargs() -> dict:
+    # POSIX: the user's $SHELL (or /bin/sh). Windows has neither -- shell=True
+    # with no executable uses %COMSPEC% (cmd.exe) so `!dir` works; POSIX-isms
+    # like `!ls | grep x` are the user's to adapt.
+    return {} if os.name == "nt" else {"executable": os.environ.get("SHELL") or "/bin/sh"}
+
+
+def _kill_shell(session: _Session) -> bool:
+    """Kill a `!command` child in flight. Returns True if one was running.
+
+    Called from the UI thread (Ctrl-C / /cancel). The turn worker is blocked in
+    ``proc.wait()`` and unblocks when the child dies, so it can't be killed from
+    its own thread; killing the process from here is what stops it promptly.
+    The child runs in its own process group (see ``_run_shell_command``), so
+    signal the group -- that also takes out pipeline/orphan grandchildren.
+    """
+    proc = session.shell_proc
+    if proc is None or proc.poll() is not None:
+        return False
+    try:
+        if os.name == "nt":
+            proc.terminate()
+        else:
+            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+    except Exception:  # noqa: BLE001 - best-effort kill
+        with contextlib.suppress(Exception):
+            proc.terminate()
+    return True
+
+
+def _run_shell_command(session: _Session, command: str) -> None:
+    """Run ``!command`` from the TUI in the session workspace (worker thread).
+
+    Line mode lets the child write straight to the terminal, which would corrupt
+    the full-screen TUI's rendered frames. Here stdout and stderr are merged
+    and captured on the worker thread, then mounted into the transcript as one
+    plain block when the command finishes. While it runs, Ctrl-C (or ``/cancel``)
+    kills the child process via ``_kill_shell``; the conversation is untouched.
+    """
+    command = command.strip()
+    if not command:
+        _write(session, "(empty command)")
+        return
+    _write(session, f"$ {command}")
+    try:
+        proc = subprocess.Popen(
+            command,
+            shell=True,
+            cwd=session.workdir,
+            # POSIX: own process group so Ctrl-C can kill the whole pipeline
+            # (`!sleep 60 | cat` leaves readline blocked on the grandchild pipe
+            # if only the shell wrapper gets SIGTERM). Windows: a new process
+            # group so terminate takes the child down too.
+            start_new_session=(os.name != "nt"),
+            creationflags=(getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                           if os.name == "nt" else 0),
+            **_shell_kwargs(),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+    except OSError as exc:
+        _write(session, f"(!) could not run command: {exc}")
+        return
+
+    session.shell_proc = proc
+    collected: list[str] = []
+    truncated = [False]
+
+    def _reader() -> None:
+        total = 0
+        try:
+            for raw in iter(proc.stdout.readline, ""):
+                if truncated[0]:
+                    continue          # over the cap: keep draining so the child never blocks on a full pipe
+                line = raw.rstrip("\r\n")
+                if len(collected) >= _SHELL_OUTPUT_LINE_LIMIT or total >= _SHELL_OUTPUT_CHAR_LIMIT:
+                    truncated[0] = True
+                    continue
+                collected.append(line)
+                total += len(line) + 1
+        except Exception:  # noqa: BLE001 - a read error just stops capturing
+            pass
+        finally:
+            with contextlib.suppress(Exception):
+                proc.stdout.close()
+
+    reader = threading.Thread(target=_reader, daemon=True)
+    reader.start()
+    try:
+        proc.wait()
+    finally:
+        # Once the child has exited the pipe hits EOF, so the reader finishes on
+        # its own; only a stuck read (a grandchild holding the pipe) is timed out.
+        reader.join(timeout=2.0)
+        if session.shell_proc is proc:
+            session.shell_proc = None
+
+    # Copy under the reader's lock-free state: on a join timeout the reader may
+    # still be appending, so snapshot the list before rendering it.
+    output = list(collected)
+    over_cap = truncated[0]
+    if output:
+        _write(session, "\n".join(output))
+    if over_cap:
+        _write(session, f"(!) output truncated at {len(output)} lines (use line mode for full output)")
+    if proc.returncode is not None and proc.returncode < 0:
+        _write(session, "(!) cancelled")
+    elif proc.returncode:
+        _write(session, f"(!) exit status {proc.returncode}")
+
+
 def _handle_line(session: _Session, line: str) -> None:
     """Process one input line: a conversation turn, or a read-only command."""
     stripped = line.strip()
@@ -504,7 +636,7 @@ def _handle_line(session: _Session, line: str) -> None:
         _write(session, "feedback commands are line-mode only (run `napmem chat` without --tui)")
         return
     if stripped.startswith("!"):
-        _write(session, "! shell commands are line-mode only (run `napmem chat` without --tui)")
+        _run_shell_command(session, stripped[1:].lstrip())
         return
 
     # Default: a real conversation turn.
@@ -721,6 +853,7 @@ def run_tui_session(
     current_mode: Optional[Any] = None,
     recap: Optional[Any] = None,
     summary_window: float = 300.0,
+    summarize: Optional[Any] = None,
 ) -> None:
     """Drive an interactive TUI session until the user exits.
 
@@ -731,7 +864,9 @@ def run_tui_session(
     visualizer writes working traffic to and the app tails in its panel; its
     ``path`` is handed to the app so ``Ctrl-A`` can find it. ``run_conversation``
     runs one turn (the caller passes a wrapper that diverts the first turn's MCP
-    stderr); it defaults to ``conversation.run``.
+    stderr); it defaults to ``conversation.run``. ``summarize`` (if given) is a
+    ``summary -> str`` callable the app runs off the UI thread to write the
+    pinned bar's LLM summary; without it the bar quotes the last exchanges.
     """
     session = _Session(
         conversation=conversation, home=home, workdir=workdir,
@@ -778,6 +913,18 @@ def run_tui_session(
         with _redirect_stray_output(stray_path):
             turn(line)
 
+    def cancel_turn() -> Any:
+        """Stop the running turn from the UI thread (Ctrl-C / /cancel).
+
+        A `!command` in flight is a child process: kill it and return "shell"
+        (the conversation is not involved). Otherwise ask the SDK to interrupt
+        the conversation turn.
+        """
+        from napmem.cli.cancel import request_cancel
+        if _kill_shell(session):
+            return "shell"
+        return request_cancel(session.conversation)
+
     app = ChatTUI(
         run_turn=run_turn_quiet,
         should_exit=should_exit,
@@ -787,6 +934,8 @@ def run_tui_session(
         api=api,
         recap=recap,
         summary_window=summary_window,
+        summarize=summarize,
+        cancel_turn=cancel_turn,
     )
     session.app = app
     app.run()

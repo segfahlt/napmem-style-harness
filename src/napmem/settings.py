@@ -33,7 +33,7 @@ DEFAULTS: dict[str, Any] = {
     "resume": "ask",         # "ask" | "auto" | "never"
     "activity": "auto",      # "auto" (NAPMEM_HOME/activity/<session>.log) | "off" | an explicit path
     "color": True,           # colorize the transcript (user vs assistant vs markdown)
-    "summary_minutes": 5,    # TUI: post a "what we're doing" blurb every N minutes (0 = off)
+    "summary_minutes": 5,    # TUI: refresh the "what we're doing" summary every N minutes (0 = off)
     "web_search": "auto",    # WebSearch tool: "auto" (best-effort) | "on" (warn if it can't register) | "off"
 }
 

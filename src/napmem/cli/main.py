@@ -1857,8 +1857,13 @@ def chat(
 
         if tui:
             from napmem.cli.tui.session import run_tui_session
+            from napmem.cli.tui.summary import make_summarizer
             banner = (f"workspace={workdir}  model={active.model}"
-                      "  (TUI: 'exit'/Ctrl-C to end, /help for commands, Ctrl-A for agent activity)")
+                      "  (TUI: 'exit' ends, Ctrl-C cancels a running turn / Ctrl-C again quits,"
+                      " /help for commands, Ctrl-A for agent activity)")
+            # A real (LLM-written) session summary for the pinned bar: reuses the
+            # active model (looked up per call, since /profile can switch it).
+            summarize = make_summarizer(lambda: _active_holder["resolved"])
             run_tui_session(
                 conversation=conversation,
                 visualizer=tui_visualizer,
@@ -1878,6 +1883,7 @@ def chat(
                 apply_mode=_apply_mode,
                 current_mode=lambda: _mode_holder["name"],
                 summary_window=_summary_window_seconds(saved),
+                summarize=summarize,
             )
         else:
             prompt = chat_input.stamped_prompt(color=color_enabled)
@@ -1899,6 +1905,12 @@ def chat(
                     continue
                 if stripped == "/help":
                     typer.echo(_CHAT_HELP_TEXT)
+                    continue
+                if stripped == "/cancel":
+                    # A turn blocks this loop, so there is never a turn to cancel
+                    # *from here* -- Ctrl-C is the way to stop one (it cancels the
+                    # run and drops you back at the prompt).
+                    typer.echo("nothing is running right now (Ctrl-C during a turn cancels it)")
                     continue
                 if stripped == "/system-prompt" or stripped.startswith("/system-prompt "):
                     from napmem.adapters.openhands import system_prompt_report
@@ -2031,6 +2043,14 @@ def chat(
                 try:
                     with _thinking_indicator("Thinking"):
                         _run_conversation()
+                except KeyboardInterrupt:
+                    # Ctrl-C mid-turn: stop the run instead of killing the session
+                    # (the #1 reason to reach for Ctrl-C is a mistyped message).
+                    # The interrupt settles the conversation to PAUSED so the next
+                    # message you type resumes it.
+                    from napmem.cli.cancel import request_cancel
+                    request_cancel(conversation)
+                    typer.echo("\nturn cancelled — conversation paused; your next message continues from here")
                 except Exception as exc:  # noqa: BLE001 - one failed turn must not end the session
                     typer.echo(f"turn failed: {type(exc).__name__}: {exc}", err=True)
                 else:

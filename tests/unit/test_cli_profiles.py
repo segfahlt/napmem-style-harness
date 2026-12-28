@@ -248,3 +248,43 @@ def test_resaving_profile_clears_previous_system_prompt(napmem_home: Path, store
 
     resolved = p.resolve_llm(home=napmem_home, profile_name="mine", profile_store_dir=store_dir)
     assert resolved.system_prompt is None
+
+
+def test_abliteration_provider_is_registered_as_openai_compatible():
+    """abliteration.ai is not in litellm's provider table, so it must be routed
+    through litellm's `openai/` client with a custom base_url (same shape as SubQ)."""
+    pytest.importorskip("openhands.sdk")
+    from napmem.cli import onboarding as onb
+
+    prov = onb.provider_for("abliteration")
+    assert prov is not None
+    assert prov.env_var == "ABLITERATION_API_KEY"
+    assert prov.api_prefix == "openai"
+    assert prov.base_url == "https://api.abliteration.ai/v1"
+    assert prov.models_url == "https://api.abliteration.ai/v1/models"
+
+
+def test_build_llm_routes_abliteration_with_openai_prefix_and_base_url(napmem_home: Path):
+    pytest.importorskip("openhands.sdk")
+    resolved = p.resolve_llm(napmem_home, model="abliteration/abliterated-model-large-flash-v2",
+                             api_key="k")
+    assert resolved.provider == "abliteration"
+    assert resolved.base_url == "https://api.abliteration.ai/v1"
+    llm = p.build_llm(resolved)
+    # litellm form: openai/<id> against the abliteration base URL
+    assert llm.model == "openai/abliterated-model-large-flash-v2"
+    assert llm.base_url == "https://api.abliteration.ai/v1"
+
+
+def test_abliteration_model_knowledge_sets_context_and_cost():
+    from napmem import model_params
+
+    spec = model_params.describe("abliteration", "abliterated-model-large-flash-v2")
+    assert spec.known is True
+    assert spec.capabilities["max_input_tokens"] == 1_048_576
+    kwargs: dict = {}
+    model_params.apply_to_kwargs("abliteration", "abliterated-model-large-flash-v2", kwargs)
+    assert kwargs["max_input_tokens"] == 1_048_576
+    # pricing from the endpoint's /v1/models: $1/M in, $0.10/M cached, $2/M out
+    assert kwargs["input_cost_per_token"] == 1.0e-6
+    assert kwargs["output_cost_per_token"] == 2.0e-6

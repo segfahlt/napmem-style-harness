@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import stat
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -188,19 +189,39 @@ def test_choose_model_by_exact_name_ambiguous_match_and_unlisted_name():
     s = Script(["zzz", "n", "3"]);              assert O.choose_model(models, s.io()) == "beta"
 
 
+def _menu_index(provider_name: str, env=None) -> str:
+    """The number the provider menu offers for ``provider_name`` (1-based).
+
+    The menu lists providers that already have a key first, so the number
+    depends on ``env`` -- look it up rather than hardcoding (adding a provider
+    used to shift everyone below it).
+    """
+    statuses = O.provider_statuses(Path(tempfile.mkdtemp()), env or {})
+    ordered = [s for s in statuses if s.key] + [s for s in statuses if not s.key]
+    names = [s.provider.name for s in ordered]
+    return str(names.index(provider_name) + 1)
+
+
+def _something_else_index(env=None) -> str:
+    statuses = O.provider_statuses(Path(tempfile.mkdtemp()), env or {})
+    return str(len(statuses) + 1)
+
+
 def test_ollama_needs_no_key_and_uses_the_given_url(napmem_home: Path, store: Path):
     calls: list = []
-    name, s = run(napmem_home, store, ["8", "http://gpu-box:11434", "1"], {}, fake_fetch({"models": [{"name": "qwen2.5:7b"}]}, calls))
+    name, s = run(napmem_home, store, [_menu_index("ollama"), "http://gpu-box:11434", "1"], {},
+                  fake_fetch({"models": [{"name": "qwen2.5:7b"}]}, calls))
     assert s.secrets_asked == [] and calls[0][0] == "http://gpu-box:11434/api/tags"
     r = P.resolve_llm(napmem_home, profile_store_dir=store)
     assert r.model == "ollama/qwen2.5:7b" and r.ollama_base_url == "http://gpu-box:11434"
 
 
 def test_something_else_accepts_a_litellm_name(napmem_home: Path, store: Path):
-    name, s = run(napmem_home, store, ["9", "togetherai/meta-llama-3", "tk"], {})
+    other = _something_else_index()
+    name, s = run(napmem_home, store, [other, "togetherai/meta-llama-3", "tk"], {})
     assert name == "togetherai" and P.resolve_llm(napmem_home, profile_store_dir=store).model == "togetherai/meta-llama-3"
     with pytest.raises(O.SetupCancelled):
-        run(napmem_home, store, ["9", "no-slash"], {})
+        run(napmem_home, store, [other, "no-slash"], {})
 
 
 def test_existing_profiles_are_never_overwritten(napmem_home: Path, store: Path):

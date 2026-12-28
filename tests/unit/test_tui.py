@@ -2547,6 +2547,8 @@ def _tui_shell_session(workdir, *, shell_proc=None):
 def test_tui_bang_command_runs_in_workspace_and_shows_output(tmp_path):
     """`!cmd` in the TUI runs the command in the session workspace, reports its
     output and exit status in the transcript, and never reaches the agent."""
+    import os
+
     from napmem.cli.tui.session import _handle_line
 
     s = _tui_shell_session(tmp_path)
@@ -2555,12 +2557,15 @@ def test_tui_bang_command_runs_in_workspace_and_shows_output(tmp_path):
     assert any("hello-from-tui" in line for line in s.app.lines)
     assert not any("line-mode only" in line for line in s.app.lines)
 
+    # Exit status: `sh -c` on POSIX; `cmd /c` on Windows (there is no `sh`).
     s2 = _tui_shell_session(tmp_path)
-    _handle_line(s2, "!sh -c 'exit 3'")
+    _handle_line(s2, "!sh -c 'exit 3'" if os.name != "nt" else "!cmd /c exit 3")
     assert any("exit status 3" in line for line in s2.app.lines)
 
+    # It runs *in the workspace*: print the cwd (`pwd` on POSIX, bare `cd` in
+    # cmd.exe prints the current directory -- there is no `pwd` on Windows).
     s3 = _tui_shell_session(tmp_path)
-    _handle_line(s3, "!pwd")
+    _handle_line(s3, "!pwd" if os.name != "nt" else "!cd")
     assert any(str(tmp_path) in line for line in s3.app.lines)
 
 
